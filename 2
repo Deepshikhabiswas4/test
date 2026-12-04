@@ -1,86 +1,267 @@
-package com.tcs.CrsUserGuideService.service;
+# Technical Specification Document 
 
-import com.tcs.CrsUserGuideService.repository.UserGuideRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.stereotype.Service;
+[Project / System Name] 
 
-import java.util.*;
+ 
 
-/**
- * @author : v1018405
- * @description : Get User Guide Data in the required format from DB
- */
-@Service("UserGuideService")
-public class UserGuideServiceImpl implements UserGuideService {
+## Document Control 
 
-    private static final Logger log = LoggerFactory.getLogger(UserGuideServiceImpl.class);
+| Field            | Value                          | 
 
-    @Autowired
-    private UserGuideRepository userGuideRepository;
+|------------------|--------------------------------| 
 
-    @Override
-    public Map<String, Object> getUserGuideData(Map<String, Object> payload) {
-        Map<String, Object> result = new LinkedHashMap<>();
-        List> userGuideData = new ArrayList<>();
+| Document Number  | [Unique ID]                    | 
 
-        try {
-            List> records = userGuideRepository.getUserGuideData();
-            int recordCount = (records != null) ? records.size() : 0;
-            log.info("userGuide records fetched from DB: {}", recordCount);
+| Version          | [x.y]                          | 
 
-            Map<String, Map<String, Map<String, Map<String, List<String>>>>> optionMap = new LinkedHashMap<>();
+| Status           | Draft / In Review / Approved   | 
 
-            if (records != null) {
-                for (Map<String, Object> record : records) {
-                    if (record == null) {
-                        continue;
-                    }
+| Owner            | [Name / Team]                  | 
 
-                    String option = Objects.toString(record.get("OPTION_NAME"), "");
-                    String head = Objects.toString(record.get("HEAD_NAME"), "");
-                    String subhead = Objects.toString(record.get("SUBHEAD_NAME"), "");
-                    Object rawValues = record.get("SUBHEAD_VALUES");
+| Reviewers        | [Names, roles]                 | 
 
-                    List<String> valuesToAdd = new ArrayList<>();
-                    if (rawValues != null) {
-                        String subheadValuesString = rawValues.toString();
-                        if (!subheadValuesString.isBlank()) {
-                            valuesToAdd.addAll(Arrays.asList(subheadValuesString.split(",\\s*")));
-                        }
-                    }
+| Last Reviewed    | [Date]                         | 
 
-                    optionMap
-                            .computeIfAbsent(option, k -> new LinkedHashMap<>())
-                            .computeIfAbsent(head, k -> new LinkedHashMap<>())
-                            .computeIfAbsent("subhead", k -> new LinkedHashMap<>())
-                            .computeIfAbsent(subhead, k -> new ArrayList<>())
-                            .addAll(valuesToAdd);
-                }
-            }
+| Approval Date    | [Date]                         | 
 
-            optionMap.forEach((option, headMap) -> {
-                Map<String, Object> entry = new LinkedHashMap<>();
-                entry.put("option", option);
-                entry.put("head", headMap);
-                userGuideData.add(entry);
-            });
+ 
 
-            result.put("userGuideData", userGuideData);
-            result.put("status", true);
-            log.info("Data added to the result successfully : {}", result);
-        } catch (Exception e) {
-            log.error("Exception occurred while fetching user guide data: {}", e.getMessage(), e);
-            result.put("userGuideData", userGuideData);
-            result.put("status", false);
-        }
+### Revision History 
 
-        return result;
-    }
+| Version | Date       | Author(s)  | Description of Changes | 
 
-    @Override
-    public List> getUserFaq() {
-        return userGuideRepository.getFaqs();
-    }
-}
+|---------|------------|------------|------------------------| 
+
+| 0.1     | YYYY-MM-DD | [Name]     | Initial draft          | 
+
+ 
+
+--- 
+
+ 
+
+## 1. Introduction 
+
+- **1.1 Purpose** — Why this document exists; what problem the software solves. 
+
+- **1.2 Scope** — What is in scope and explicitly out of scope (prevents scope creep). 
+
+- **1.3 Intended Audience** — Developers, QA, stakeholders, ops, end users. 
+
+- **1.4 Definitions / Glossary** — Domain terms, acronyms, naming conventions. 
+
+- **1.5 References** — Related documents, standards, prior specs. 
+
+ 
+
+## 2. Executive Summary 
+
+- Business context, target users, key success criteria. 
+
+- High-level problem → solution mapping. 
+
+ 
+
+## 3. Stakeholders & Roles 
+
+| Role              | Responsibility          | 
+
+|-------------------|-------------------------| 
+
+| Product Owner     | Approves requirements   | 
+
+| Tech Lead         | Architecture decisions  | 
+
+| QA Lead           | Test strategy           | 
+
+| Dev Team          | Implementation          | 
+
+| Ops / SRE         | Deployment, monitoring  | 
+
+ 
+
+## 4. Assumptions & Dependencies 
+
+- Third-party systems, internal services, APIs, hardware. 
+
+- Known constraints (budget, timeline, regulatory, tech-stack). 
+
+- External teams or vendors involved. 
+
+ 
+
+## 5. Functional Requirements 
+
+> Each requirement gets a **unique ID** and follows the EARS pattern: 
+
+> `[ID]: [System/Subject] shall [action] [response] where [trigger/constraint].` 
+
+ 
+
+| ID       | Requirement                     | Priority (MoSCoW) | 
+
+|----------|---------------------------------|-------------------| 
+
+| FR-001   | The system shall authenticate users via OAuth 2.0 | Must | 
+
+| FR-002   | The system shall allow users to export reports as CSV | Should | 
+
+ 
+
+### Use Cases (for key workflows) 
+
+- **Actor**, **Trigger**, **Main Flow**, **Alternate Flows**, **Exceptions** 
+
+ 
+
+## 6. Non-Functional Requirements 
+
+| Category    | Requirement                                  | Measurement Method | 
+
+|-------------|----------------------------------------------|--------------------| 
+
+| Performance | API p95 response < 200 ms                    | Load test          | 
+
+| Security    | All data in transit encrypted (TLS 1.3)      | Pen test           | 
+
+| Reliability | 99.9% uptime SLA                             | Monitoring         | 
+
+| Scalability | Support 10× current load                     | Stress test        | 
+
+| Usability   | WCAG 2.1 AA accessibility                    | Audit              | 
+
+| Compliance  | GDPR / SOC 2 / industry-specific             | Review             | 
+
+ 
+
+## 7. System Architecture 
+
+- **7.1 High-Level Design** — Component diagram, data flow diagram. 
+
+- **7.2 Technology Stack** — Languages, frameworks, databases, infra (cloud/on-prem). 
+
+- **7.3 Detailed Component Design** — For each major component: 
+
+  - Responsibility 
+
+  - Interfaces (REST, gRPC, message queue, etc.) 
+
+  - Internal structure 
+
+  - Dependencies 
+
+  - Key design decisions (link to ADRs) 
+
+- **7.4 Data Architecture** — ER diagram, database schema, data migration strategy, volume estimates. 
+
+- **7.5 Integration Points** — External APIs, protocols, formats, error handling. 
+
+ 
+
+## 8. API Specifications 
+
+> Link to OpenAPI/Swagger where available. 
+
+ 
+
+| Endpoint        | Method | Purpose          | Auth     | 
+
+|-----------------|--------|------------------|----------| 
+
+| /v1/users       | GET    | List users       | Bearer   | 
+
+| /v1/auth/login  | POST   | Authenticate     | None     | 
+
+ 
+
+- Request / response schemas 
+
+- Rate limits, pagination, error codes 
+
+- Example request/response snippets 
+
+ 
+
+## 9. Security Considerations 
+
+- Authentication & authorization model 
+
+- Data encryption (at rest, in transit) 
+
+- Input validation & injection prevention 
+
+- Secrets management 
+
+- Audit logging 
+
+ 
+
+## 10. Testing Strategy 
+
+- Unit / integration / E2E test plan 
+
+- Acceptance criteria per requirement 
+
+- Test environments 
+
+- Performance & security testing approach 
+
+ 
+
+## 11. Deployment & Operations 
+
+- Deployment pipeline (CI/CD) 
+
+- Environment plan (dev, staging, prod) 
+
+- Monitoring, alerting, logging 
+
+- Rollback procedure 
+
+- Runbooks & escalation contacts 
+
+ 
+
+## 12. Project Plan 
+
+| Milestone      | Target Date | Deliverable         | 
+
+|----------------|-------------|---------------------| 
+
+| Design Review  | YYYY-MM-DD  | Approved SDD        | 
+
+| MVP            | YYYY-MM-DD  | Core features live  | 
+
+| GA Release     | YYYY-MM-DD  | Full release        | 
+
+ 
+
+## 13. Risks & Mitigations 
+
+| Risk                    | Likelihood | Impact | Mitigation               | 
+
+|-------------------------|------------|--------|--------------------------| 
+
+| Third-party API changes | Medium     | High   | Abstraction layer + SLA  | 
+
+| Scope creep             | High       | Medium | Change control process   | 
+
+ 
+
+## 14. Open Questions & Decision Log 
+
+| Question / Decision | Owner | Decision Date | Status | 
+
+|---------------------|-------|---------------|--------| 
+
+ 
+
+## 15. Appendix 
+
+- A. Detailed diagrams 
+
+- B. Data dictionary 
+
+- C. Reference links 
+
+- D. Acronym list    
