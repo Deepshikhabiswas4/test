@@ -1,1452 +1,382 @@
 
-#ETL+1 pipeline
-
-import sys
+import datetime
 from datetime import datetime, timedelta
-from pyspark.sql import functions as F
-from pyspark.sql.functions import col, lit, concat, substring, broadcast, when, coalesce, round, sum
-from pyspark.sql.types import DateType, DecimalType
-from delta.tables import DeltaTable 
-
-from common.log_etl_modified import log_etl
-from common.logger import setup_logger
-from common.properties import get_oracle_properties
-from common.dateUtil import get_etl_date
-from common.fileUtil import paths_for_read
-from common.processRun import get_run_id, get_process_run_id
+from pyspark.sql import SparkSession, functions as F
+from pyspark.sql.functions import col, lit, coalesce, when, collect_list, struct
+import traceback
+import sys
 from common.createSpark import create_spark_session
 from common.fileUtil import get_hdfs_base
-from common.fileUtil import tables_to_read
-from common.read_write_oracle import read_oracle, write_oracle,overwrite_oracle
-from common.constants import Process
-from common.provision import reverse_provision
-from common.check_monthend import check_MonthEnd_minus1
-from common.PPF_FCNB import interest_cap_func,get_financial_month
-from common.batch_journal_id import get_batch_id
-from common.batch_journal_id import get_journal_id
-# ==========================================================
-# Spark & ETL setup
-# ==========================================================
-HDFS_BASE = get_hdfs_base()
-spark = create_spark_session("GLIF_Transfer[ETL+1]_PIPELINE", HDFS_BASE)
-
-# db_date_str = "28-FEB-26"
-# today = datetime.strptime(db_date_str, "%d-%b-%y")
-# etl_plus_1_date = today + timedelta(days=1)
-# posting_date_str = today.strftime("%Y-%m-%d")        # "2025-11-21"
-# etl_plus_1_str = etl_plus_1_date.strftime("%Y-%m-%d") # "2025-11-22"
-
-today = get_etl_date(spark)
-etl_plus_1_date = today + timedelta(days=1)
-
-posting_date_str = today.strftime("%Y-%m-%d")
-etl_plus_1_str = etl_plus_1_date.strftime("%Y-%m-%d")
-
-date_var=today.strftime("%d-%m-%Y")
-
-BATCH_ID_LITERAL = get_batch_id(spark)
-
-
-
-try:
-     journal_id = get_journal_id(spark)
-except Exception as e:
-     print(f"Error fetching JOURNAL_SEQ via JDBC in gl : {e}")
-     spark.stop()
-     sys.exit(1)
-
-date_query= f"(select * from interest_capitalisation_date) e"
-
-date_obj = datetime.strptime(posting_date_str, "%Y-%m-%d")    
-year = date_obj.strftime("%Y")
-month = date_obj.strftime("%m")
-day = date_obj.strftime("%d")
-interest_date = read_oracle(spark,date_query)
-interest_date.show()
-Freq = interest_date.select("FREQUENCY").first()[0]
-Interest_cap_day =  interest_date.select("DAY").first()[0]
-print(Freq)
-print(Interest_cap_day)
-print(day)
-print(today)
-interest_cap = False
-
-if(str(Interest_cap_day) == day):
-    print("Interest Capitalisation Execution")
-    interest_cap = get_financial_month(Freq,month)
-    print(interest_cap)
-print(interest_cap) 
-
-
-PROCESS_ID = Process.ETL_PLUS_ONE
-RUN_ID = get_run_id(spark, posting_date_str, PROCESS_ID)
-logger = setup_logger("GLIF_DATA_TRANSFER", RUN_ID, posting_date_str)
-
-process_run_id = (
-    sys.argv[1] if len(sys.argv) > 1
-    else get_process_run_id(spark, PROCESS_ID, posting_date_str)
-)
-
-logger.info(f"=== GLIF DATA TRANSFER STARTED FOR {posting_date_str} ===")
-log_etl(spark, process_run_id, "gl_data_transfer_started", 1, "JOB STARTED")
-
-hdfs_paths = paths_for_read("glif",today,posting_date_str)
-GL_DATALAKE_PATH = hdfs_paths["GL_DATALAKE_PATH"]
-oracle_tables = tables_to_read("glif")
-TRANSACTIONS = oracle_tables["TRANSACTIONS"]
-BALANCE = oracle_tables["BALANCE"]
-
-if(RUN_ID>1):
-        log_etl(spark, process_run_id, "GLIF_deletion_oracle", 1, "In GLIF deletion started")
-        try:
-            oracle_properties=get_oracle_properties()
-            oracle_url = oracle_properties["url"]
-            oracle_user = oracle_properties["user"]
-            oracle_password = oracle_properties["password"]
-            oracle_driver = oracle_properties["driver"]
-            conn = spark._sc._gateway.jvm.java.sql.DriverManager.getConnection(oracle_url,oracle_user,oracle_password)
-       
-            sql_query=f"""
-            Delete from {BALANCE} where BALANCE_DATE = to_date('{etl_plus_1_str}','yyyy-mm-dd')
-            """
-            conn.setAutoCommit(False)             
-            statement = conn.createStatement()
-            print("stmt")
-            logger.info(f"===== ORACLE GLIF DATA DELETION FOR {BALANCE} ETL DATE {etl_plus_1_str}")
-            statement.execute(sql_query)
-            conn.commit()
-            logger.info(f"Deleted from GLIF table successfully")
-            log_etl(spark, process_run_id, "GLIF_deletion_oracle", 2, "In GLIF deletion success")
-        except Exception as e:
-            logger.error(f"error {e} while deleting from GLIF table")
-            log_etl(spark, process_run_id, "GLIF_deletion_oracle", 3, "In GLIF deletion failed")
-            spark.stop()
-            sys.exit(1)
-            
-        try:
-            sql_query=f"""
-                  DELETE FROM {TRANSACTIONS}
-                  WHERE TRANSACTION_DATE = TO_DATE('{etl_plus_1_str}', 'yyyy-mm-dd')
-                    AND SOURCE_FLAG IN ('I')
-                  """
-            conn.setAutoCommit(False)             
-            statement = conn.createStatement()
-            print("stmt")
-            statement.execute(sql_query)
-            conn.commit()
-        
-        except Exception as e :
-            logger.error(f"error {e} while deleting from GL_Transactions table")
-            spark.stop()
-            sys.exit(1)
-
-        except Exception as e:
-            logger.error(f"error {e} while deleting from GLIF table")
-            log_etl(spark, process_run_id, "GLIF_deletion_oracle", 3, "In GLIF deletion failed")
-            spark.stop()
-            sys.exit(1)
-        # try:
-        #     log_etl(spark, process_run_id, "GLIF_deletion_datalake", 1, "In GLIF deletion datalake started")
-        #     delta_table = DeltaTable.forPath(spark, GL_DATALAKE_PATH)
-        #     delta_table.delete(f"BALANCE_DATE = '{etl_plus_1_str}'")
-        #     log_etl(spark, process_run_id, "GLIF_deletion_datalake", 2, "Diffrence deletion datalake completed")
-        #     logger.info(f"===== DATALAKE GLIF DATA DELETION FOR {BALANCE} ETL DATE {etl_plus_1_str}")
-        # except Exception as e:
-        #     logger.info(f"Error during saving in datalake  {e}")
-        #     log_etl(spark, process_run_id, "GLIF_deletion_datalake", 3, "Error in Diffrence deletion")
-        #     log_etl(spark,process_run_id , "file_reading_Started",3,"Error in deleting diffrence  to delta lake ")
-        #     log_etl(spark, process_run_id, "glif_started",3,"Error in Glif ETL process")
-        #     spark.stop()
-        #     sys.exit(1)
-
-# ==========================================================
-# STEP 1: Read closing balance
-# ==========================================================
-log_etl(spark, process_run_id, "reading_closing_balance", 1, "Reading from GL BALANCE")
-gl_balance_query = f"""
-(
-    SELECT CGL, CURRENCY, BRANCH_CODE, BALANCE, INR_BALANCE
-    FROM {BALANCE}
-    WHERE BALANCE_DATE = TO_DATE('{posting_date_str}', 'YYYY-MM-DD')
-) T1
-"""
-# gl_balance_query = f"""
-# (
-#     SELECT CGL, CURRENCY, BRANCH_CODE, BALANCE, INR_BALANCE
-#     FROM GL_BALANCE
-#     WHERE BALANCE_DATE = (SELECT MAX(BALANCE_DATE) FROM GL_BALANCE)
-# ) T1
-# """
-try:
-    
-    logger.info(f"=== step 1: reading closing balance for {posting_date_str} ===")
-    log_etl(spark, process_run_id, "reading_closing_balance", 1, "Reading from GLIF Delta Lake")
-    path_config = paths_for_read("glif", today, posting_date_str)
-    gl_delta_path = path_config["GL_DATALAKE_PATH"]
-    closing_balance_df = spark.read.format("delta").load(gl_delta_path) \
-    .filter(col("BALANCE_DATE") == lit(posting_date_str)).withColumns({ 
-        "BRANCH_CODE": substring(col("glcc"), 1, 5),
-        "CURRENCY": substring(col("glcc"), 6, 3),
-        "CGL": substring(col("glcc"), 9, 10),
-    }).select("BRANCH_CODE","CURRENCY","CGL","BALANCE_DATE",col("CLOSING_BALANCE").alias("BALANCE"),"INR_BALANCE")
-    logger.info(f"=== closing balance read successfully.")
-    log_etl(spark, process_run_id, "reading_closing_balance", 2, f"Read records from Delta")
- 
-except Exception as e:
-    print(f"Error {e} while fetching data from {BALANCE} Table")
-    # ==========================================================
-    # Reading closing balance from GLIF DELTA LAKE
-    # ==========================================================
-    try:
-        closing_balance_df = read_oracle(spark, gl_balance_query)
-    #     closing_balance_df.show(20,False)
-        log_etl(spark, process_run_id, "reading_closing_balance", 2, "Reading from GL BALANCE")
-
-    except Exception as e:
-        logger.error(f"error reading closing balance: {e}")
-        log_etl(spark, process_run_id, "reading_closing_balance", 3, "Error reading from Delta")
-        spark.stop()
-        exit(1)
-
-closing_balance_df.cache()
-
-
-# ==========================================================
-# STEP 2: Normal day fast path
-# ==========================================================
-is_year_end = (today.month == 3 and today.day == 31)
-
-
-if not is_year_end:
-
-    logger.info("=== Normal day processing ===")
-    log_etl(spark, process_run_id, "creating_opening_bal", 1, "Creating opening balance")
-    
-    if interest_cap==True: 
-       opening_balance_df = interest_cap_func(spark,closing_balance_df,etl_plus_1_str,journal_id,BATCH_ID_LITERAL)
-       opening_balance_df = opening_balance_df.withColumn(
-        "BALANCE_DATE",
-        lit(etl_plus_1_str).cast(DateType())
-            ) 
-
-    
-    else:   
-        opening_balance_df = closing_balance_df.withColumn(
-        "BALANCE_DATE",
-        lit(etl_plus_1_str).cast(DateType())
-            ) 
-    
-    log_etl(spark, process_run_id, "creating_opening_bal", 2, "Opening balance created")
-
-
-    if(check_MonthEnd_minus1()):
-          try:
-              if(RUN_ID>1):
-                  print(f"Deleting the Reversed Transactions for {etl_plus_1_str} from {TRANSACTIONS} Table")
-                  sql_query=f"""
-                  DELETE FROM {TRANSACTIONS}
-                  WHERE TRANSACTION_DATE = TO_DATE('{etl_plus_1_str}', 'yyyy-mm-dd')
-                    AND SOURCE_FLAG IN ('R','S')
-                  """
-                  conn.setAutoCommit(False)             
-                  statement = conn.createStatement()
-                  print("stmt")
-                  statement.execute(sql_query)
-                  conn.commit()
-              log_etl(spark,process_run_id , "reverse_provision",1,"Reverse Provision Start")
-              logger.info("Reverse Provision Started")
-              final_df = reverse_provision(spark,TRANSACTIONS).withColumn("TRANSACTION_DATE", F.to_date(F.lit(etl_plus_1_str), "yyyy-MM-dd"))
-              #final_df.show(20, False)
-            #   print("============================= reverse df============================")
-              try:
-                print(f"Writing to {TRANSACTIONS} table")
-                write_oracle(final_df,TRANSACTIONS)
-              except Exception as e:
-                  log_etl(spark,process_run_id , "reverse_provision",3,"Error in Reverse Provision transaction level")
-                  logger.info(f"Error {e} while writing into GL_TRANSACTIONS")
-
-              final_df = final_df.withColumn("BALANCE_DATE",F.to_date(F.lit(etl_plus_1_str), "yyyy-MM-dd")).withColumn("BALANCE", col("DEBIT_AMOUNT")+col("CREDIT_AMOUNT"))
-          
-              
-              try:
-                    
-                    #   ====================================================================
-                    currency_query = f"""(select * from currency_master)e"""
-                    currency_list = read_oracle(spark, currency_query)
-                    df_converted = (
-                    final_df.join(
-                        broadcast(currency_list),
-                        final_df["CURRENCY"] == currency_list["CURRENCY_CODE"],
-                        "left"
-                    ).select(
-                        col("BRANCH_CODE"),
-                        col("CURRENCY"),
-                        col("CGL"),
-                        col("BALANCE_DATE"),
-                        col("BALANCE"),
-                        col("CURRENCY_RATE")  
-                    ).withColumn(
-                        "APPLIED_RATE",
-                        when(col("CURRENCY") == "INR", lit(1))
-                        .otherwise(coalesce(col("CURRENCY_RATE"), lit(1)))
-                    ).withColumn(
-                        "INR_BALANCE",
-                        round(col("BALANCE") * col("APPLIED_RATE"),2).cast(DecimalType(25, 2))
-                    )
-                    )
-                    
-                    final_df = df_converted.select(
-                    "CGL",
-                    "CURRENCY",
-                    "BRANCH_CODE",
-                    "BALANCE",
-                    "INR_BALANCE",
-                    "BALANCE_DATE"
-                    )
-                    opening_balance_df = opening_balance_df.unionByName(final_df)
-                    opening_balance_df= opening_balance_df.groupBy("CGL","CURRENCY", "BRANCH_CODE").agg(
-                        sum(col("BALANCE")).alias("BALANCE"),
-                        sum(col("INR_BALANCE")).alias("INR_BALANCE"),
-                        F.first(col("BALANCE_DATE")).alias("BALANCE_DATE")                        
-                    )
-
-                    # opening_balance_df.show(20, False)
-
-                    # spark.stop()
-                    # sys.exit()
-                    # # print("============================= opening balance df============================")
-
-                #   ====================================================================
-                    log_etl(spark,process_run_id , "reverse_provision",2,"Reverse Provision completed")
-
-              except Exception as e:
-                  logger.info(f"Error {e} while merging reversal transactions ")  
-                  log_etl(spark,process_run_id , "reverse_provision",3,"Error in Reverse Provision transaction level")
-                  
-          except Exception as e:
-              log_etl(spark,process_run_id , "reverse_provision",3,"Error in Reverse Provision")
-              logger.error(f"Error {e} while loading or writing of reversed provision transactions")
-
-
-
-# ==========================================================
-# STEP 3: Year-end logic (only on March 31)
-# ==========================================================
-else:
-    logger.info("=== Year-end detected ===")
-    try:
-        cal_active_df = read_oracle(spark, "(SELECT 1 FROM CALENDER_CONFIG WHERE ACTIVE_FLAG = 1) T1")
-        if cal_active_df.isEmpty():
-            print(f"Calander config has to be updated.")
-            spark.stop()
-            sys.exit(1)
-    except Exception as e:
-        print(f"Error {e} while loading cal_active_df from CALENDER_CONFIG Table")
-
-    if not cal_active_df.isEmpty():
-
-        # if interest_cap==True: 
-        #     interest_cap_func(spark,closing_balance_df,etl_plus_1_str,journal_id,BATCH_ID_LITERAL)
-        logger.info("=== Active financial year found ===")
-        log_etl(spark, process_run_id, "year_end_rule", 1, "Active financial year found")
-        log_etl(spark, process_run_id, "creating_opening_bal", 1, "Creating opening balance")
-
-        # Base Data: Setting the new date
-        base_df = closing_balance_df.withColumn("BALANCE_DATE", lit(etl_plus_1_str).cast("date"))
-        #base_df.show(20,False)
-        base_df.cache()
-        # 1. Load Masters for Filtering
-        cgl_master_df = read_oracle(spark, "(SELECT CGL_NUMBER FROM CGL_MASTER WHERE BAL_FWD = 1) T1")
-        circle_master_df = read_oracle(spark, "(SELECT DISTINCT BRANCH_CODE FROM CIRCLE_MASTER WHERE BRANCH_CODE IS NOT NULL) T1")
-
-        # 2. Only keeping CGLs where BAL_FWD = 1
-        # Doing this first to ensure no other logic runs on excluded CGLs
-        fwd_base_df = base_df.join(F.broadcast(cgl_master_df), 
-                                    F.trim(F.col("CGL")) == F.trim(F.col("CGL_NUMBER")), 
-                                    "inner").select("CGL","CURRENCY","BRANCH_CODE","BALANCE","INR_BALANCE","BALANCE_DATE")  
-        #fwd_base_df.show(20,False)   
-        
-        # ---  CGL 7 & 8 RULE ---
-        rule_78_base = base_df.filter(F.col("CGL").rlike("^[78]"))
-        original_78 = rule_78_base.filter(F.trim(F.col("CURRENCY")) != "INR").distinct()
-
-        # Creating the INR Offset rows
-        offset_78 = original_78.withColumn("CURRENCY", F.lit("INR")) \
-                                .withColumn("BALANCE", F.negate(F.col("INR_BALANCE"))) \
-                                .withColumn("INR_BALANCE", F.negate(F.col("INR_BALANCE")))
-
-        # Union (1 Foreign + 1 INR = 2 rows)
-        df_78_final = original_78.unionByName(offset_78)
-        #df_78_final.show(20,False)
-        # --- CGL 2110505001 rule (Circle Branches) ---
-        # Now automatically respects BAL_FWD=1 because it uses fwd_base_df
-        df_circle_final = fwd_base_df.filter(F.col("CGL") == "2110505001") \
-                                        .join(F.broadcast(circle_master_df), "BRANCH_CODE", "inner")
-        
-        # --- General rule ---
-        # Excluding the 7/8 and Circle CGLs
-        df_general_final = fwd_base_df.filter(
-            (~(F.col("CGL").cast("string").rlike("^[78]"))) & 
-            (F.col("CGL").cast("string") != "2110505001")
-        )
-        
-        # ==========================================================
-        # CGL 5xxxx aggregation
-        # ==========================================================
-        df_5_base = read_oracle(spark, f"""(SELECT * FROM {BALANCE} WHERE BALANCE_DATE = TO_DATE('{posting_date_str}', 'YYYY-MM-DD') 
-                                and cgl like '5%' and cgl in (select cgl_number from cgl_master where bal_fwd='1')) T1""")
-        print(f"MEMO RAW DATAFRAME =====================================")
-        #df_5_base.show(20,False)
-
-        df_5_final = df_5_base.groupBy("BRANCH_CODE", "CURRENCY" ) \
-            .agg(
-                F.sum("BALANCE").alias("BALANCE"),
-                F.sum("INR_BALANCE").alias("INR_BALANCE")
-            ) \
-            .withColumn("CGL", F.lit("5000000000")) \
-            .withColumn("BALANCE", F.negate(F.col("BALANCE"))) \
-            .withColumn("INR_BALANCE", F.negate(F.col("INR_BALANCE"))) \
-            .withColumn("BALANCE_DATE",lit(etl_plus_1_str).cast("date"))
-        #df_5_final.show(20,False)
-        print(f"-----------------> Count of MEMO A/C ==== {df_5_final.count()}")
-        
-
-
-        
-        circle_profit = read_oracle(spark, "(SELECT * FROM p_l_transfer WHERE branch_code  = circle_branch_code) T1")
-        circle_profit = circle_profit.withColumn("CGL",lit("2110505001")) \
-        .withColumn("CURRENCY",lit("INR")) \
-        .withColumn("BALANCE",col("PROFIT_LOSS")) \
-        .withColumn("INR_BALANCE",col("PROFIT_LOSS")) \
-        .withColumn("BALANCE_DATE",lit(etl_plus_1_str).cast("date"))
-    
-        common_cols = ["CGL", "CURRENCY", "BRANCH_CODE", "BALANCE_DATE", "BALANCE", "INR_BALANCE"]
-        
-        print(f"===========================>df_circle_final")
-        #df_circle_final.show(500,False)
-        print(f"===========================>df_general_final")
-        #df_general_final.show(500,False)
-        print(f"===========================>df_5_final")
-        #df_5_final.show(500,False)
-        print(f"===========================>circle_profit")
-        #circle_profit.show(500,False)
-
-        opening_balance_df = df_78_final.select(*common_cols) \
-                                .unionByName(df_circle_final.select(*common_cols)) \
-                                .unionByName(df_general_final.select(*common_cols)) \
-                                .unionByName(df_5_final.select(*common_cols)) \
-                                .unionByName(circle_profit.select(*common_cols))
-
-                                
-        opening_balance_df = opening_balance_df.groupBy("CGL","CURRENCY","BRANCH_CODE").agg(
-            F.sum("BALANCE").alias("BALANCE"),
-            F.sum("INR_BALANCE").alias("INR_BALANCE"),
-        ).withColumn("BALANCE_DATE",lit(etl_plus_1_str).cast("date")).select(*common_cols)
-        opening_balance_df.cache()
-
-        ## opening_balance_df.show(200, False)
-        log_etl(spark, process_run_id, "creating_opening_bal", 2, "Opening balance created")
-    else:
-        logger.info("=== No active financial year. Skipping ===")
-        log_etl(spark, process_run_id, "year_end_rule", 1, "Skipped: Inactive Year")
-
-        
-#  ==========================================================
-# STEP 4: Writing to Delta
-# # ==========================================================
-logger.info(f"=== Writing opening balance to delta for {etl_plus_1_str} ===")
-log_etl(spark, process_run_id, "writing_opening_balance_delta", 1, "Writing to Delta Lake")
-
-delta_final_df = opening_balance_df.select(
-    concat(col("BRANCH_CODE"), col("CURRENCY"), col("CGL")).alias("GLCC"),
-    col("BALANCE").cast(DecimalType(25, 4)).alias("CLOSING_BALANCE"),
-    col("BALANCE_DATE")
-)
-
-delta_final_df.write.format("delta").mode("overwrite") \
-    .option("replaceWhere", f"BALANCE_DATE = '{etl_plus_1_str}'") \
-    .save(GL_DATALAKE_PATH)
-
-logger.info("=== Delta write completed ===")
-log_etl(spark, process_run_id, "writing_opening_balance_delta", 2, "Delta write successful")
-
-
-# ==========================================================
-# STEP 5: Writing to Oracle
-# ==========================================================
-logger.info("=== Writing opening balance to oracle balance table ===")
-log_etl(spark, process_run_id, "writing_opening_balance_oracle", 1, "Writing to Oracle")
-
-write_oracle(
-    opening_balance_df.select(
-        col("CGL"),
-        col("CURRENCY"),
-        col("BRANCH_CODE"),
-        col("BALANCE_DATE"),
-        col("BALANCE").cast(DecimalType(25, 4)),
-        col("INR_BALANCE").cast(DecimalType(25, 2))
-    ),
-    BALANCE
-)
-
-if is_year_end:
-    overwrite_oracle(
-    opening_balance_df.select(
-        col("CGL"),
-        col("CURRENCY"),
-        col("BRANCH_CODE"),
-        col("BALANCE_DATE"),
-        col("BALANCE").cast(DecimalType(25, 4)),
-        col("INR_BALANCE").cast(DecimalType(25, 2))
-    ),
-    "GL_BALANCE_YEAR_END"
-)
-logger.info("=== Oracle write completed ===")
-log_etl(spark, process_run_id, "writing_opening_balance_oracle", 2, "Oracle write successful")
-
-
-# ==========================================================
-# STEP 6: Updating FINCORE_DATE_DEV 
-# ==========================================================
-try:
-    logger.info(f"=== Updating FINCORE_DATE_DEV to {etl_plus_1_str} ===")
-    log_etl(spark, process_run_id, "fincore_date_update", 1, "Updating user's date")
- 
-    oracle_props = get_oracle_properties()
-    url = oracle_props['url']
-    user = oracle_props['user']
-    pwd = oracle_props['password']
-
-    conn = spark._jvm.java.sql.DriverManager.getConnection(url, user, pwd)
-    conn.setAutoCommit(False)
-
-    stmt = conn.createStatement()
-
-    update_sql = f"""
-        UPDATE FINCORE_DATE
-        SET USERS_DATE = TO_DATE('{etl_plus_1_str}', 'YYYY-MM-DD'),
-            LAST_UPDATED_DATE = SYSTIMESTAMP
-        WHERE ROWNUM = 1
-    """
-
-    stmt.executeUpdate(update_sql)
-    conn.commit()
-
-    stmt.close()
-    conn.close()
-
-    logger.info("=== FINCORE_DATE updated successfully ===")
-    log_etl(spark, process_run_id, "fincore_date_update", 2, "User's date advanced")
-
-except Exception as e:
-    logger.error(f"Failed to update FINCORE_DATE: {e}")
-    log_etl(spark, process_run_id, "job_failed", 3, f"Fatal Error: {str(e)[:200]}")
-    spark.stop()
-    sys.exit(1)
-    raise e
-
-logger.info("=== GLIF DATA TRANSFER COMPLETED SUCCESSFULLY ===")
-log_etl(spark, process_run_id, "gl_data_transfer_started", 2, "JOB COMPLETED")
-spark.stop()
-sys.exit(0)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# BGL PIPELINE
-
-import re
-import sys
-import os
-from datetime import datetime, timedelta
-from pathlib import Path
-from py4j.java_gateway import java_import
-from pyspark.sql.functions import col,split,substring,concat,regexp_replace,when,length,lit,count,substring,sum
-from delta.tables import DeltaTable
-from common.createSpark import create_spark_session
-from common.fileUtil import get_hdfs_base
-from common.fileUtil import paths_for_read
+from datetime import timedelta
+import common.constants as constants
 from common.dateUtil import get_etl_date
+from common.sql_deletion import delete_table_data_by_query
+from common.fileUtil import paths_for_read
 from common.processRun import get_process_run_id
-from common.processRun import get_run_id
-from common.constants import Process
-from common.logger import setup_logger
-# from common.log_etl_modified import log_etl
-from common.create_path_if_not_exists import create_path_if_not_exists
 from common.read_write_oracle import read_oracle, write_oracle
+from common.fileUtil import tables_to_read
+from common.date_converter import get_date_formats
 
+def suspense_tracker(spark,BASE_HDFS,etl_date):
+    HDFS_BASE = BASE_HDFS
+    spark = create_spark_session("CNTR_AND_SUSPENSE_TRACKER", HDFS_BASE)
 
-# ==========================================================
-# GET LAST PROCESSED DATE
-# ==========================================================
-def get_last_processed_date(spark):
-
-    query = """
-    (
-        SELECT MAX(FILE_DATE) AS LAST_PROCESSED_DATE
-        FROM BGL_FILE_TRACKER
-        WHERE STATUS='PROCESSED'
-    )
-    """
-    # print("===========================Before oracle read==========================")
-    tracker_df = read_oracle(spark, query)
-    # print("===========================After oracle read==========================")
-    row = tracker_df.collect()[0]
-    return row["LAST_PROCESSED_DATE"]
-
-
-# ==========================================================
-# CHECK IF FILE ALREADY PROCESSED
-# ==========================================================
-
-def is_processed(spark, file_name):
-
-    query = f"""
-    (
-        SELECT COUNT(*) CNT
-        FROM BGL_FILE_TRACKER
-        WHERE FILE_NAME='{file_name}'
-        AND STATUS='PROCESSED'
-    )7
-    """
-    tracker_df = read_oracle(spark, query)
-    return tracker_df.collect()[0]["CNT"] > 0
-
-
-# ==========================================================
-# MAIN_PIPELINE
-# ==========================================================
-try:
-    PROCESS_ID = Process.CBS_ALL_DATA
-    HDFS_BASE = get_hdfs_base()
-    print(f"HDFS_BASE: {HDFS_BASE}")
-    spark = create_spark_session("BGL_PIPELINE", HDFS_BASE)
-
-    today = get_etl_date(spark)
-    posting_date_str = today.strftime("%d-%m-%Y")
-    today_str = posting_date_str
-
-    process_run_id = (
-        sys.argv[1] if len(sys.argv) > 1
-        else get_process_run_id(spark, PROCESS_ID, posting_date_str)
-    )
-    run_id = 1 
-    
-
-    print("====================================================")
-    print("BGL Pipeline Started")
-    print("====================================================")
-    #log_etl(spark,process_run_id,"bgl_pipeline",1,"BGL pipeline started") 
-
-    print(f"Process ID            : {PROCESS_ID}")
-    print(f"HDFS Base Path        : {HDFS_BASE}")
-
-    # ==========================================================
-    # GET LAST PROCESSED DATE
-    # ==========================================================
-    print("Fetching Last Processed Date from BGL_FILE_TRACKER.")
-    last_processed_date = get_last_processed_date(spark)
-    print(f"ETL Date              : {today}") #31st march
-    print(f"Last Processed Date   : {last_processed_date}") #none
-
-    if last_processed_date is None:
-        print(
-            "No previously processed records found. "
-            "Pipeline will start from the ETL Date."
-        )
-        from_date = today #31st march
-    else:
-        from_date = last_processed_date + timedelta(days=1)
-    
-    to_date = today #31st march
-    
-    print(f"From Date             : {from_date}") #31st march
-    print(f"To Date               : {to_date}") #31st march
-
-    # ==========================================================
-    # VALIDATE ETL DATE
-    # ==========================================================
-    if last_processed_date is not None and today <= last_processed_date:
-        print(
-            f"Invalid ETL Date. ETL Date ({today}) must be greater than "
-            f"the Last Processed Date ({last_processed_date})."
-        )
-
-        print(
-            "ETL Date should always be ahead of the Last Processed Date. "
-            "Pipeline execution cannot continue."
-        )
-
-        raise Exception(
-            "ETL Date should always be ahead of the Last Processed Date."
-        )
-
-    print("Date validation completed successfully.")
-    print(f"Pipeline will process files from {from_date} to {to_date}.")
-
-    # ==========================================================
-    # HDFS
-    # ==========================================================  
-    java_import(spark._jvm, "org.apache.hadoop.fs.FileSystem")
-    java_import(spark._jvm, "org.apache.hadoop.fs.Path")
-    fs = spark._jvm.FileSystem.get(spark._jsc.hadoopConfiguration())
-
-    current_date = from_date #31st march
-    
-    while current_date <= to_date: #31st march <= 31st march
-        folder_date = current_date.strftime("%d-%m-%Y") #31st march
-
-
-        input_folder = f"{HDFS_BASE}/CBS-FILES/31-01-2026/misc"
-        # input_folder = f"{HDFS_BASE}/CBS-FILES/{folder_date}/misc"
+    try:
+        oracle_tables = tables_to_read("glif")
         
-    
-        # print(f"\nChecking folder : {input_folder}")
-        print(f"\nChecking folder : {input_folder}")
-        path = spark._jvm.Path(input_folder)
-    
-        # ======================================================
-        # FOLDER NOT PRESENT
-        # ======================================================
-        if not fs.exists(path):
-            print(f"{folder_date} folder not present.") #31st march
-            tracker_df = spark.createDataFrame([("NULL", current_date, "FILE_NOT_PRESENT")],["FILE_NAME", "FILE_DATE", "STATUS"])
-            # tracker_df.show(20,False)
-            write_oracle(tracker_df, "BGL_FILE_TRACKER") #31st march
+        date_str = etl_date
+        today_date = get_date_formats(date_str)
+        yesterday_date = get_date_formats(date_str, -1)
 
-            current_date += timedelta(days=1) #1st april
-            print(current_date) #1st april
-            continue
-    
-        # ======================================================
-        # GET FILES
-        # ======================================================
-        files = fs.listStatus(path)
-        print(f"Files found : {len(files)}")
+        print(today_date)
+        print(yesterday_date)
+        run_date =today_date['date_string']
+        posting_date_str = run_date
+        yesterday = yesterday_date['date_string']
+        print(f"RUN DATE      : {run_date}")
+        print(f"YESTERDAY DATE: {yesterday}")
+        hdfs_paths = paths_for_read("glif",today_date['date_string'],posting_date_str)
+        BALANCE = oracle_tables["BALANCE"]
+        GL_DATALAKE_PATH = hdfs_paths["GL_DATALAKE_PATH"]
 
-        # ======================================================
-        # DATALAKE PATH
-        # ======================================================
-        year = current_date.strftime("%Y")
-        month = current_date.strftime("%b").upper()
-        day = current_date.strftime("%d")
-    
-        output_path = (f"{HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/BANCS24/BGL")
-        summary_output_path = (f"{HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/PRODUCT_WISE/datalake")
-        create_path_if_not_exists(spark, output_path)
-        create_path_if_not_exists(spark, summary_output_path)
-    
-        # ======================================================
-        # LOOP THROUGH FILES
-        # ======================================================
-        for file_status in files:
-            if file_status.isDirectory():
-                continue
-    
-            file_name = file_status.getPath().getName()
-            if not file_name.startswith("BGL_Ext_"):
-                continue
-    
-            input_path = file_status.getPath().toString()
-        
-            print(f"Processing : {file_name}")
-    
-            if is_processed(spark, file_name):
-                print(f"{file_name} already processed.")
-                continue
-    
+        PROCESS_ID = getattr(constants,"DIFFERENCE_PIPELINE_ID",3) 
+ 
+        process_run_id = ( 
+            sys.argv[1] 
+            if len(sys.argv) > 1 
+            else get_process_run_id( 
+                spark, 
+                PROCESS_ID, 
+                run_date 
+            ) 
+        ) 
+        print(f"Process RunId : {process_run_id}") 
+
+        if process_run_id>1:
             try:
-                # ==================================================
-                # READ FILE
-                # ==================================================
-                file_df = spark.read.format("text").load(input_path)
-                file_df.show(20, False)
+                print(f"Deleting {run_date} data from oracle.")
+                sql_query=f"""
+                            Delete from SUSPENSE_TRACKER where BALANCE_DATE = to_date('{posting_date_str}','YYYY-MM-DD')
+                            """
+                delete_table_data_by_query(spark,sql_query)
+            except Exception as e:
+                print(f"Error {e} occured while executing query")
 
 
-                parts = split(col("value"), r"\|")
-    
-                # ==================================================
-                # PARSE FILE
-                # ==================================================
-    
-                parsed_df = file_df.select(
-                    concat(substring(parts.getItem(0), 8, 7),parts.getItem(1)).alias("ACCOUNT_NO"),
-                    parts.getItem(1).alias("BRANCH_CODE"),
-                    parts.getItem(2).alias("PRODUCT"),
-                    parts.getItem(3).alias("SEGMENT"),
-                    parts.getItem(4).alias("AMOUNT"),
-                    parts.getItem(5).alias("GLCC"),
-                    parts.getItem(6).alias("ACCOUNT_NAME"),
-                    when(regexp_replace(parts.getItem(7), "^0+", "") == "","0").otherwise(regexp_replace(parts.getItem(7), "^0+", "")).alias("STATUS")
-                )
-                # parsed_df.cache()
-                l = parsed_df.count()
-                print(f"Rows parsed from {file_name} :{l} ")
-                
-                parsed_df.show(200, False)
-    
-                # ==================================================
-                # WRITE TO DELTA
-                # ==================================================
-    
-                # parsed_df.write \
-                #     .format("delta") \
-                #     .mode("append") \
-                #     .save(output_path)
-    
-                print(f"{file_name} written successfully.")
-                
+        # ======================================================
+        # ======================================================
+        # PART 2 : SUSPENSE TRACKER STARTED
+        # ======================================================
+        # ======================================================
+        try:
 
-                try:
-
-                    type_name = file_name.split("_")[0].upper()
-                    file_date = datetime.strptime(
-                        file_name.split("_")[2],
-                        "%d%m%Y").strftime("%d-%m-%Y")
-                    
-                    summary_df = (parsed_df.withColumn("CGL",substring(col("GLCC"),9,10)).withColumn("CURRENCY",substring(col("GLCC"),6,3)).withColumn("TYPE",lit(type_name)).withColumn("DATE",lit(file_date)).withColumn("AMOUNT",col("AMOUNT").cast("decimal(20,2)")).groupBy("CGL","CURRENCY","PRODUCT","TYPE","DATE").agg(sum("AMOUNT").alias("BALANCE")).select("CGL","CURRENCY","PRODUCT","BALANCE","TYPE","DATE"))
-                    
-                    # summary_count = summary_df.count()
-                    summary_df.show(200, False)
-                    print("Summary dataframe created.")
-                    # print(f"Summary records created : {summary_count}")
+            print("====================================")
+            print("STARTING SUSPENSE_TRACKER")
+            print("====================================")
 
 
-                    if(run_id>1):
-                        print(f"Rerun detected (Run id: {run_id}). "
-                                    f"Deleting existing {type_name} for {file_date}")
-                        delta_table = DeltaTable.forPath(spark, summary_output_path)
-                        delta_table.delete(f"TYPE = '{type_name}' AND DATE = '{file_date}'")
-                        print("Existing summary records deleted successfully.")
+            path_config = paths_for_read("glif", today_date['date_string'], posting_date_str)
+            gl_delta_path = path_config["GL_DATALAKE_PATH"]
 
-
-                    # summary_df.write \
-                    #     .format("delta") \
-                    #     .mode("append") \
-                    #     .save(summary_output_path)
-                    
-                    print(f"Summary written successfully."
-                                f"{type_name} - {file_date}")
-        
-                except Exception as e:
-
-                    print(f"Error processing SUMMARY DF")
-                    spark.stop()
-                    sys.exit()
-
-
-                # ==================================================
-                # UPDATE TRACKER TABLE
-                # ==================================================
-                try:
-
-                    tracker_df = spark.createDataFrame([(file_name,current_date,"PROCESSED",l)],["FILE_NAME","FILE_DATE","STATUS","ROW_COUNT"])
-                    write_oracle(tracker_df,"BGL_FILE_TRACKER")
-                    print(f"{file_name} tracker updated.")
+            target_cgls = [
+                '1111111111', '1111111112', '1260505001', '2148505001',
+                '1148505004', '1148505005', '1148505006', '1148505007',
+                '1148505010', '1148505012', '1148505014', '1148505020',
+                '2148505004', '2148505006', '2148505007', '2148505010',
+                '2148505011', '2148505014', '2148505016', '2148505018',
+                '2148505019', '2148505021', '2148505022', '2148505024',
+                '2148505033', '2148505035', '1260505002', '1260505003'
+            ]
+            cgl_list =  ", ".join([f"'{x}'" for x in target_cgls])
             
-                except Exception as e:
+            # ======================================================
+            # READING TODAY + YESTERDAY 
+            # ======================================================
 
-                    print(f"Error processing tracker df===============================")
-                    spark.stop()
-                    sys.exit()
+            try:
 
-    
+                balance_df = (
+                    spark.read.format("delta")   
+                    .load(gl_delta_path))
+
+                    
+                balance_df =balance_df.filter(
+                        F.col("BALANCE_DATE").isin(
+                            posting_date_str,
+                            yesterday
+                        ).withColumns({
+                        "BRANCH_CODE": F.substring(F.col("glcc"), 1, 5),
+                        "CURRENCY": F.substring(F.col("glcc"), 6, 3),
+                        "CGL": F.substring(F.col("glcc"), 9, 10)
+                    })
+                    .filter(F.col("CGL").isin(target_cgls)))
+                
+
+                today_df = (
+                    balance_df
+                    .filter(
+                        F.col("BALANCE_DATE") == run_date
+                    )
+                    .select(
+                        "BRANCH_CODE",
+                        "CURRENCY",
+                        "CGL",
+                        F.col("CLOSING_BALANCE").alias("T_BAL"),
+                        F.col("INR_BALANCE").alias("T_INR_BAL")
+                    )
+                )
+
+                yest_df = (
+                    balance_df
+                    .filter(
+                        F.col("BALANCE_DATE") == yesterday
+                    )
+                    .select(
+                        "BRANCH_CODE",
+                        "CURRENCY",
+                        "CGL",
+                        F.col("CLOSING_BALANCE").alias("Y_BAL"),
+                        F.col("INR_BALANCE").alias("Y_INR_BAL")
+                    )
+                )
+
             except Exception as e:
 
-                print(f"Error processing {file_name}")
-                print("Exception occured while processing the file.")
+                print(f"Error {e} while fetching data from datalake")
 
-                tracker_df = spark.createDataFrame([(file_name,current_date,"FAILED")],["FILE_NAME","FILE_DATE","STATUS"])
-                write_oracle(tracker_df,"BGL_FILE_TRACKER")
-
-        # ======================================================
-        # MOVE TO NEXT DATE
-        # ======================================================
-        current_date += timedelta(days=1)
-
-    print("==========================================")
-    print("BGL Processing Completed Successfully")
-    print("==========================================")
-    #log_etl(spark,process_run_id,"bgl_pipeline",2,f"BGL pipeline completed successfully.")
-
-except Exception as e:
-    error_message = str(e)
-    print("BGL Pipeline Failed")
-    #log_etl(spark, process_run_id, "bgl_pipeline", 3, error_message)
-    raise
-
-finally:
-
-    try:
-        print("Stopping Spark Session")
-        spark.stop()
-        print("Stopped Spark Session")
-    except:
-        pass
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#PRECHECK PIPELINE
-import logging
-import sys
-import os
-from datetime import timedelta, date, datetime
-from py4j.java_gateway import java_import
-from pyspark.sql import SparkSession, functions as F
-from pyspark.sql.functions import date_format
-from pyspark.sql.functions import (
-    to_date, expr, round, col, when, length, substring, trim,
-    concat, lit, create_map, to_timestamp, sum, broadcast,
-    coalesce, current_timestamp
-)
-from common.glif_balance_migration import run_glif_migration
-from common.difference__migration import run_difference_migration
-from common.check_monthend import check_MonthEnd
-from common.logger import setup_logger
-from common.dateUtil import get_etl_date
-from common.fileUtil import paths_for_read, get_hdfs_base
-from common.createSpark import create_spark_session
-from common.processRun import get_run_id
-from common.properties import get_oracle_properties
-from common.log_etl_modified import log_etl
-from common.processRun import get_process_run_id
-from common.constants import Process
-from common.utilites import create_hdfs_dir
-# =============================================================================
-# create_manifest
-# =============================================================================
-def create_manifest(spark, filename, manifest_base, etl_date, content):
-    """Writes a manifest file to HDFS. Raises RuntimeError if not confirmed."""
-
-    if isinstance(etl_date, str):
-        etl_date_str = etl_date
-    else:
-        etl_date_str = etl_date.strftime("%Y%m%d")
-
-    final_manifest_dir = f"{manifest_base.rstrip('/')}/{etl_date_str}"
-
-    java_import(spark._jvm, "org.apache.hadoop.fs.FileSystem")
-    java_import(spark._jvm, "org.apache.hadoop.fs.Path")
-
-    fs   = spark._jvm.FileSystem.get(spark._jsc.hadoopConfiguration())
-    Path = spark._jvm.Path
-
-    hdfs_dir = Path(final_manifest_dir)
-    if not fs.exists(hdfs_dir):
-        fs.mkdirs(hdfs_dir)
-
-    with open(filename, "w") as f:
-        f.write(content)
-
-    dest_path = Path(f"{final_manifest_dir}/{filename}")
-    fs.copyFromLocalFile(False, True, Path(filename), dest_path)
-
-    if not fs.exists(dest_path):
-        raise RuntimeError(f"Manifest NOT written to HDFS: {dest_path}")
-
-    print(f"Manifest successfully created at: {dest_path}")
-
-
-# =============================================================================
-# delta_table_exists
-# =============================================================================
-def delta_table_exists(spark, path):
-    """Returns True if a Delta table exists at the given HDFS path."""
-    java_import(spark._jvm, "org.apache.hadoop.fs.Path")
-    java_import(spark._jvm, "org.apache.hadoop.fs.FileSystem")
-
-    fs = spark._jvm.FileSystem.get(spark._jsc.hadoopConfiguration())
-    delta_log_path = spark._jvm.Path(f"{path}/_delta_log")
-    return fs.exists(delta_log_path)
-
-
-# =============================================================================
-# run_pipeline_precheck
-# =============================================================================
-def run_pipeline_precheck(pipeline, spark, etl_date, run_id, process_run_id):
-    """
-    log_etl status reference:
-      status=1 → Oracle INSERT → must be called ONCE only, never inside a loop
-      status=2 → Kafka UPDATE only
-      status=3 → Kafka UPDATE only
-    """
-    pipeline = pipeline.lower()
-
-    logger = setup_logger(
-        f"{pipeline.upper()}_PRECHECK",
-        etl_date.strftime("%Y-%m-%d"),
-        run_id
-    )
-
-    if pipeline == "glif":
-        log_etl(spark, process_run_id, "precheck_started_glif", 1,
-                "Glif Precheck Pipeline Started")
-        required_date = [etl_date - timedelta(days=1), etl_date]   # [T-1, T]
-
-    elif pipeline == "difference":
-        log_etl(spark, process_run_id, "precheck_started_difference", 1,
-                "Difference Precheck Pipeline Started")
-        required_date = [etl_date - timedelta(days=1)]              # [T-1]
-
-    else:
-        raise ValueError(f"Unknown pipeline: {pipeline}")
-
-    required_date_str = [d.strftime("%d-%m-%Y") for d in required_date]
-
-    # YYYY-MM-DD strings for Spark string comparison
-    required_date_str_yyyy = [d.strftime("%Y-%m-%d") for d in required_date]
-
-    logger.info(f"PIPELINE      = {pipeline.upper()}")
-    logger.info(f"REQUIRED_DATE = {required_date_str}")
-
-    # ------------------------------------------------------------------
-    # STEP 2 — Path config
-    # ------------------------------------------------------------------
-    cfg = paths_for_read(pipeline, etl_date, required_date_str)
-    datalake_path = cfg["PRECHECK_DATALAKE_PATH"]
-    manifest_base = cfg["MANIFEST_BASE_PATH"]
-
-    manifest_file = (
-        f"{pipeline.upper()}_precheck_successfull"
-        f"_{run_id}"
-        f"_Manifest.txt"
-    )
-
-    logger.info(f"DATALAKE_PATH = {datalake_path}")
-
-    # ------------------------------------------------------------------
-    # STEP 3 — Read delta and find missing dates
-    # ------------------------------------------------------------------
-    log_etl(spark, process_run_id, "source_dir_check", 1, f"checking if source dir : {datalake_path} exists")
-    if not create_hdfs_dir(spark, datalake_path, logger=logger):
-        log_etl(spark, process_run_id, "source_dir_check", 3, f"Could not create or find path: {datalake_path}")
-        spark.stop()
-        os._exit(1)
-    log_etl(spark, process_run_id, "source_dir_check", 2, f"Source dir : {datalake_path} exists")
-
-    try:
-        if not delta_table_exists(spark, datalake_path):
-            logger.info("Delta table not found — all dates require migration.")
-            missing_dates = required_date
-
-        else:
-            if pipeline == "glif":
-                # status=1 → Oracle INSERT — called ONCE (not in loop)
-                log_etl(spark, process_run_id, "glif_datalake_reading", 1,
-                        "GLIF datalake reading started")
-                date_column = "BALANCE_DATE"
-            else:
-                # status=1 → Oracle INSERT — called ONCE (not in loop)
-                log_etl(spark, process_run_id, "difference_datalake_reading", 1,
-                        "DIFFERENCE datalake reading started")
-                date_column = "RECON_DATE"
-
-            delta_df = spark.read.format("delta").load(datalake_path)
-
-
-            existing_date_strings = set(
-                delta_df
-                .filter(
-                    date_format(col(date_column), "yyyy-MM-dd")
-                    .isin(required_date_str_yyyy)
+                balance_df = read_oracle(
+                    spark,
+                    f"""
+                    (
+                        SELECT
+                            BALANCE_DATE,
+                            BRANCH_CODE,
+                            CURRENCY,
+                            CGL,
+                            BALANCE,
+                            INR_BALANCE
+                        FROM {BALANCE}
+                        WHERE CGL IN ({cgl_list})
+                        AND BALANCE_DATE BETWEEN
+                            '{yesterday_date['oracle_string']}'
+                        AND
+                            '{today_date['oracle_string']}'
+                    ) T
+                    """
                 )
-                .select(
-                    date_format(col(date_column), "yyyy-MM-dd").alias("dt")
-                )
-                .distinct()
-                .rdd.flatMap(lambda x: x)
-                .collect()
-            )
+                balance_df.cache()
+                # balance_df.show(20,False)
 
-            missing_dates = [
-                d for d in required_date
-                if d.strftime("%Y-%m-%d") not in existing_date_strings
-            ]
+                # spark.stop()
+                # sys.exit()
+                
 
-            logger.info(f"EXISTING_DATES = {list(existing_date_strings)}")
-            logger.info(f"MISSING_DATES  = {[d.strftime('%d-%m-%Y') for d in missing_dates]}")
-
-    except Exception:
-        logger.error("Failed to read Delta table", exc_info=True)
-        if pipeline == "glif":
-            logger.error("Error reading GLIF datalake")         
-            # status=3 → Kafka only — safe
-            log_etl(spark, process_run_id, "glif_datalake_reading", 3,
-                    "Error reading GLIF datalake")
-        else:
-            logger.error("Error reading DIFFERENCE datalake")    
-            # status=3 → Kafka only — safe
-            log_etl(spark, process_run_id, "difference_datalake_reading", 3,
-                    "Error reading DIFFERENCE datalake")
-        raise   # raise for BOTH pipelines
-
-    # ------------------------------------------------------------------
-    # CASE A — All dates already present → write manifest immediately
-    # ------------------------------------------------------------------
-    if len(missing_dates) == 0:
-
-        if pipeline == "glif":
-            logger.info("Data present in GLIF datalake for all required dates")
-            # status=2 → Kafka only — safe
-            log_etl(spark, process_run_id, "glif_datalake_reading", 2,
-                    "Data present in GLIF datalake for all required dates")
-
-            create_manifest(
-                spark, manifest_file, manifest_base, etl_date,
-                f"GLIF | DATA_ALREADY_PRESENT | DATE={required_date_str}"
-            )
-            logger.info("GLIF STATUS = DATA_ALREADY_PRESENT")
-            # status=2 → Kafka only — safe
-          
-            log_etl(spark, process_run_id, "precheck_started_glif", 2,
-                    "Glif Precheck Pipeline Completed — Data Already Present")
-
-        elif pipeline == "difference":
-            logger.info("Data present in DIFFERENCE datalake for all required dates")
-            # status=2 → Kafka only — safe
-            log_etl(spark, process_run_id, "difference_datalake_reading", 2,
-                    "Data present in DIFFERENCE datalake for all required dates")
-
-            create_manifest(
-                spark, manifest_file, manifest_base, etl_date,
-                f"DIFFERENCE | DATA_ALREADY_PRESENT | DATE={required_date_str}"
-            )
-            logger.info("DIFFERENCE STATUS = DATA_ALREADY_PRESENT")
-            # status=2 → Kafka only — safe
-            
-            log_etl(spark, process_run_id, "precheck_started_difference", 2,
-                    "Difference Precheck Pipeline Completed — Data Already Present")
-
-        return True
-
-    # ------------------------------------------------------------------
-    # CASE B — Some / all dates missing → migrate only missing dates
-    # ------------------------------------------------------------------
-    try:
-        failed_count = 0
-
-        # ── GLIF migration ────────────────────────────────────────────
-        if pipeline == "glif":
-            logger.info("GLIF DATA NOT PRESENT FOR SOME/ALL DATES | MIGRATION REQUIRED")
-            # status=3 → Kafka only — safe
-            log_etl(spark, process_run_id, "glif_datalake_reading", 3,
-                    "GLIF Data not present — migration required")
-
-           
-            log_etl(spark, process_run_id, "glif_migration", 1,
-                    "GLIF Migration Started")
-
-            for dt in missing_dates:
-                logger.info(f"Running GLIF migration for {dt.strftime('%d-%m-%Y')}")
-                success = run_glif_migration(spark, dt, run_id, process_run_id)
-
-                if not success:
-                    failed_count += 1
-                    logger.error(f"GLIF | No Oracle data for date: {dt.strftime('%d-%m-%Y')}")
-                    # status=3 → Kafka only — safe inside loop
-                    log_etl(spark, process_run_id, "glif_migration", 3,
-                            f"No Oracle data for GLIF date {dt.strftime('%d-%m-%Y')}")
-                else:
-                    logger.info(f"GLIF | Migration successful for {dt.strftime('%d-%m-%Y')}")
-
-            logger.info(f"GLIF Migration loop done | failed_count = {failed_count}")
-
-            if failed_count > 0:
-                # status=3 → Kafka only — safe
-                log_etl(spark, process_run_id, "glif_migration", 3,
-                        f"GLIF Migration incomplete — {failed_count} date(s) had no Oracle data")
-                raise RuntimeError(
-                    f"GLIF | {failed_count} date(s) missing in Oracle — manifest NOT written"
+                today_df = (
+                    balance_df
+                    .filter(
+                        F.date_format(
+                            F.col("BALANCE_DATE"),
+                            "yyyy-MM-dd"
+                        ) == run_date
+                    )
+                    .select(
+                        "BRANCH_CODE",
+                        "CURRENCY",
+                        "CGL",
+                        F.col("BALANCE").alias("T_BAL"),
+                        F.col("INR_BALANCE").alias("T_INR_BAL")
+                    )
                 )
 
-            # status=2 → Kafka only — safe, called ONCE after loop
-            log_etl(spark, process_run_id, "glif_migration", 2,
-                    "GLIF Migration Completed for all dates")
-            logger.info("GLIF Migration Completed")
-
-            create_manifest(
-                spark, manifest_file, manifest_base, etl_date,
-                f"GLIF | DATA_MIGRATED | DATE={required_date_str}"
-            )
-            logger.info("GLIF STATUS = DATA_MIGRATED")
-            # status=2 → Kafka only — safe
-            # 
-            log_etl(spark, process_run_id, "precheck_started_glif", 2,
-                    "Glif Precheck Pipeline Completed — Data Migrated")
-
-        # ── DIFFERENCE migration ──────────────────────────────────────
-        elif pipeline == "difference":
-            logger.info("DIFFERENCE DATA NOT PRESENT | MIGRATION REQUIRED")
-            # status=3 → Kafka only — safe
-            log_etl(spark, process_run_id, "difference_datalake_reading", 3,
-                    "DIFFERENCE Data not present — migration required")
-
-           
-            log_etl(spark, process_run_id, "difference_migration", 1,
-                    "DIFFERENCE Migration Started")
-
-            for dt in missing_dates:
-                logger.info(f"Running DIFFERENCE migration for {dt.strftime('%d-%m-%Y')}")
-                success = run_difference_migration(spark, dt, run_id, process_run_id)
-
-                if not success:
-                    failed_count += 1
-                    logger.error(
-                        f"DIFFERENCE | No Oracle data for date: {dt.strftime('%d-%m-%Y')}")
-                    # status=3 → Kafka only — safe inside loop
-                    log_etl(spark, process_run_id, "difference_migration", 3,
-                            f"No Oracle data for DIFFERENCE date {dt.strftime('%d-%m-%Y')}")
-                else:
-                    logger.info(
-                        f"DIFFERENCE | Migration successful for {dt.strftime('%d-%m-%Y')}")
-
-            logger.info(f"DIFFERENCE Migration loop done | failed_count = {failed_count}")
-
-            # Manifest written ONLY if failed_count == 0
-            if failed_count > 0:
-                # status=3 → Kafka only — safe
-                log_etl(spark, process_run_id, "difference_migration", 3,
-                        f"DIFFERENCE Migration incomplete — {failed_count} date(s) had no Oracle data")
-                raise RuntimeError(
-                    f"DIFFERENCE | {failed_count} date(s) missing in Oracle — manifest NOT written"
+                yest_df = (
+                    balance_df
+                    .filter(
+                        F.date_format(
+                            F.col("BALANCE_DATE"),
+                            "yyyy-MM-dd"
+                        ) == yesterday
+                    )
+                    .select(
+                        "BRANCH_CODE",
+                        "CURRENCY",
+                        "CGL",
+                        F.col("BALANCE").alias("Y_BAL"),
+                        F.col("INR_BALANCE").alias("Y_INR_BAL")
+                    )
                 )
 
-            # status=2 → Kafka only — safe, called ONCE after loop
-            log_etl(spark, process_run_id, "difference_migration", 2,
-                    "DIFFERENCE Migration Completed for all dates")
-            logger.info("DIFFERENCE Migration Completed")
-
-            create_manifest(
-                spark, manifest_file, manifest_base, etl_date,
-                f"DIFFERENCE | DATA_MIGRATED | DATE={required_date_str}"
+                # today_df.show(20,False)
+                # yest_df.show(20,False)
+                # spark.stop()
+                # sys.exit()
+            # ======================================================
+            # EXISTING DF
+            # ======================================================
+            existing_df = read_oracle(
+                spark,
+                f"""
+                (
+                    SELECT
+                        BRANCH_CODE,
+                        CURRENCY,
+                        CGL,
+                        FIRST_ERROR_DATE
+                    FROM SUSPENSE_TRACKER
+                    WHERE BALANCE_DATE = TO_DATE(
+                    '{yesterday}',
+                    'yyyy-MM-dd')
+                ) E
+                """   
             )
-            logger.info("DIFFERENCE STATUS = DATA_MIGRATED")
-            # status=2 → Kafka only — safe
-            # — only called here, removed from main to avoid double Kafka event
-            log_etl(spark, process_run_id, "precheck_started_difference", 2,
-                    "Difference Precheck Pipeline Completed — Data Migrated")
-
-    except Exception:
-        logger.error("MIGRATION FAILED", exc_info=True)
-        if pipeline == "glif":
-            logger.error("Error in GLIF migration")            
-            # status=3 → Kafka only — safe
-            log_etl(spark, process_run_id, "glif_migration", 3,
-                    "Error in GLIF migration")
-        else:
-            logger.error("Error in DIFFERENCE migration")     
-            # status=3 → Kafka only — safe
-            log_etl(spark, process_run_id, "difference_migration", 3,
-                    "Error in DIFFERENCE migration")
-        raise   # Manifest NOT written on any failure
-
-
-# =============================================================================
-# run_currency_precheck_monthend
-# =============================================================================
-def run_currency_precheck_monthend(spark, etl_date, run_id, process_run_id):
-    """
-    Validates FLAG=1 currencies have RATE_DATE >= ETL_DATE.
-    Returns True/False. Raises on unexpected exceptions.
-    """
-    logger = setup_logger(
-        "CURRENCY_PRECHECK",
-        etl_date.strftime("%Y-%m-%d"),
-        run_id
-    )
-
-    try:
-        # status=1 → Oracle INSERT — called ONCE
-        log_etl(spark, process_run_id, "precheck_started_currency_monthend", 1,
-                "Currency Precheck Pipeline Started")
-
-        oracle = get_oracle_properties()
-
-        query = f"""
-        (
-            SELECT COUNT(*) AS MISSING_CNT
-            FROM CURRENCY_MASTER
-            WHERE FLAG = 1
-            AND (RATE_DATE IS NULL OR RATE_DATE < DATE '{etl_date.strftime("%Y-%m-%d")}')
-        )
-        """
-
-        df = (
-            spark.read.format("jdbc")
-            .option("url",      oracle["url"])
-            .option("user",     oracle["user"])
-            .option("password", oracle["password"])
-            .option("driver",   oracle["driver"])
-            .option("dbtable",  query)
-            .load()
-        )
-
-        missing_cnt = df.collect()[0]["MISSING_CNT"]
-
-        if missing_cnt > 0:
-            logger.error(
-                f"CURRENCY PRECHECK FAILED: {missing_cnt} currencies "
-                f"missing RATE_DATE for ETL_DATE={etl_date}"
+            # ======================================================
+            # JOINING TODAY AND YESTERDAY
+            # ======================================================
+            joined_df = today_df.alias("t").join(
+                yest_df.alias("y"),
+                on=[
+                    "BRANCH_CODE",
+                    "CURRENCY",
+                    "CGL"
+                ],
+                how="full_outer"
             )
-            # status=3 → Kafka only — safe
-            log_etl(spark, process_run_id, "precheck_started_currency_monthend", 3,
-                    "Currency Precheck Failed")
-            return False
 
-        logger.info("CURRENCY PRECHECK PASSED")
-        # status=2 → Kafka only — safe
-        log_etl(spark, process_run_id, "precheck_started_currency_monthend", 2,
-                "Currency Precheck Passed")
-        return True
+            # ======================================================
+            # TYPE LOGIC
+            # ======================================================
+            result_df = joined_df.withColumn(
+                "TYPE",
+                when(
+                    (coalesce(col("Y_BAL"), lit(0)  ) == 0) &
+                    (coalesce(col("T_BAL"), lit(0)) != 0),
+                    lit("NEW_ENTRY")
+                )
+                .when(
 
-    except Exception:
-        logger.error("CURRENCY PRECHECK ERROR", exc_info=True)
-        # status=3 → Kafka only — safe
-        log_etl(spark, process_run_id, "precheck_started_currency_monthend", 3,
-                "Error in Currency Precheck Pipeline")
-        raise
+                    (coalesce(col("Y_BAL"), lit(0)) != 0) &
+                    (coalesce(col("T_BAL"), lit(0)) != 0) & 
+                    (
+                        (col("Y_BAL") != col("T_BAL")) |
+                        (col("Y_INR_BAL") != col("T_INR_BAL"))
+                    ),
+                    lit("DIFFERENCE")
+                )
+                .when(
+                    (coalesce(col("Y_BAL"), lit(0)) != 0) &
+                    (coalesce(col("T_BAL"), lit(0)) == 0),
+                    lit("CLOSED")
+                )
+                .when(
+                    (coalesce(col("Y_BAL"), lit(0)) != 0) &
+                    (coalesce(col("T_BAL"), lit(0)) != 0) &
+                    (col("Y_BAL")==col("T_BAL")),
+                    lit("ZERO_DIFFERENCE")
+                )
+                .otherwise(
+                    lit("IGNORE")
+                )
+            )
 
+            # ======================================================
+            # JOINING EXISTING FIRST ERROR DATE
+            # ======================================================
+            result_df = result_df.join(
+                existing_df,
+                on=[
+                    "BRANCH_CODE",
+                    "CURRENCY",
+                    "CGL"
+                ],
+                how="left"
+            )
+            # ======================================================
+            # FIRST ERROR DATE LOGIC
+            # ======================================================
+            result_df = result_df.withColumn(
+                "FINAL_FIRST_ERROR_DATE",
+                when(col("TYPE") == "NEW_ENTRY",F.to_date(F.lit(today_date['date_string']), "yyyy-MM-dd"))
+                .when(col("TYPE").isin("DIFFERENCE", "ZERO_DIFFERENCE", "CLOSED"),
+                    coalesce(col("FIRST_ERROR_DATE"), F.to_date(F.lit(today_date['date_string']), "yyyy-MM-dd"))
+                )
+            )
+            # ======================================================   F.to_date(F.lit(today_date['date_string']), "yyyy-MM-dd")
+            # REMOVING IGNORE
+            # ======================================================
+            result_df = result_df.filter(col("TYPE") != "IGNORE")
+            # ======================================================
+            # FINAL DF
+            # ======================================================
+            final_df = result_df.select(
+                F.to_date(F.lit(today_date['date_string']), "yyyy-MM-dd").alias("BALANCE_DATE"),
+                col("BRANCH_CODE"),
+                col("CURRENCY"),
+                col("CGL"),
+                coalesce(col("T_BAL"),lit(0)).alias("BALANCE"),
+                coalesce(col("T_INR_BAL"),lit(0)).alias("INR_BALANCE"),
+                col("TYPE"),
+                col("FINAL_FIRST_ERROR_DATE").alias("FIRST_ERROR_DATE")
+            )
+            final_df.show(20, False)
 
-# =============================================================================
-# main
-# =============================================================================
-def main(args):
+            # ======================================================
+            # WRITING TO ORACLE
+            # ======================================================
+            write_oracle(final_df,"SUSPENSE_TRACKER")
 
-    HDFS_BASE  = get_hdfs_base()
-    spark      = create_spark_session("DATALAKE_PRECHECK", HDFS_BASE)
-    spark.conf.set("spark.hadoop.fs.defaultFS", HDFS_BASE)
-
-    PROCESS_ID = Process.PRECHECK_PIPELINE
-
-    # Dynamic ETL date
-    etl_date = get_etl_date(spark)
-
-    # Dynamic run IDs
-    process_run_id  = sys.argv[1] if len(sys.argv) > 1 else get_process_run_id(
-        spark, PROCESS_ID, etl_date.strftime("%Y-%m-%d"))
-    pipeline_run_id = get_run_id(spark, etl_date.strftime("%Y-%m-%d"), PROCESS_ID)
-
-    master_logger = setup_logger(
-        "PRECHECK_MASTER",
-        etl_date.strftime("%Y-%m-%d"),
-        pipeline_run_id
-    )
-
-    master_logger.info(f"Precheck ETL Date : {etl_date}")
-    master_logger.info("===== PRECHECK STARTED =====")
-    # status=1 → Oracle INSERT — called ONCE
-    log_etl(spark, process_run_id, "precheck_started", 1,
-            "Precheck Pipeline Started")
-
-    # ------------------------------------------------------------------
-    # Month-end currency check
-    # ------------------------------------------------------------------
-    check_monthend = check_MonthEnd()
-    if check_monthend:
-        master_logger.info("Month-end detected — running Currency Precheck")
-        try:
-            currency_ok = run_currency_precheck_monthend(
-                spark, etl_date, pipeline_run_id, process_run_id)
-            if not currency_ok:
-                master_logger.error("Currency Precheck FAILED — aborting pipeline")
-                # status=3 → Kafka only — safe
-                log_etl(spark, process_run_id, "precheck_started", 3,
-                        "Aborting — Currency Precheck Failed")
-                spark.stop()
-                os._exit(1)
-        except Exception:
-            master_logger.error(
-                "Currency Precheck threw an exception — aborting", exc_info=True)
+            print("====================================")
+            print("SUSPENSE_TRACKER COMPLETED")
+            print("====================================")
+            print("FULL JOB COMPLETED")
+        except Exception as e:
+            print(f"ERROR {e} IN SUSPENSE_TRACKER")
+            traceback.print_exc()
             spark.stop()
-            os._exit(1)
+            
+    except Exception as e:
+        print(f"ERROR {e} IN CNTR_AND_SUSPENSE_TRACKER ")
 
-    # ------------------------------------------------------------------
-    # GLIF and DIFFERENCE pipeline prechecks
-    # ------------------------------------------------------------------
-    failed_pipeline_count = 0
 
-    for pipeline in ["glif", "difference"]:
-        try:
-            run_id = get_run_id(spark, etl_date.strftime("%Y-%m-%d"), PROCESS_ID)
-            run_pipeline_precheck(pipeline, spark, etl_date, run_id, process_run_id)
-            if pipeline == "glif":
-                master_logger.info("GLIF Precheck Pipeline Completed")
-            else:
-                master_logger.info("DIFFERENCE Precheck Pipeline Completed")
+def suspense_track(spark,BASE_HDFS,today):
+    # BASE_HDFS = get_hdfs_base()
+    # spark = create_spark_session("PRODUCT WISE PIPELINE", BASE_HDFS)
+    # today = get_etl_date(spark)
+    today_dates = get_date_formats(today)
 
-        except Exception:
-            master_logger.error(f"{pipeline.upper()} PRECHECK FAILED", exc_info=True)
-            failed_pipeline_count += 1
+    last_date_query = f"""(select distinct(BALANCE_DATE) from SUSPENSE_TRACKER order by BALANCE_DATE desc)t """
 
-            if pipeline == "glif":
-                master_logger.error("Error in GLIF Precheck Pipeline")
-                # status=3 → Kafka only — safe
-                log_etl(spark, process_run_id, "precheck_started_glif", 3,
-                        "Error in GLIF Precheck Pipeline")
-                log_etl(spark, process_run_id, "precheck_started", 3,
-                        "Error in GLIF Precheck Pipeline")
-            else:
-                master_logger.error("Error in DIFFERENCE Precheck Pipeline")
-                # status=3 → Kafka only — safe
-                log_etl(spark, process_run_id, "precheck_started_difference", 3,
-                        "Error in DIFFERENCE Precheck Pipeline")
-                log_etl(spark, process_run_id, "precheck_started", 3,
-                        "Error in DIFFERENCE Precheck Pipeline")
+    last_day = read_oracle(spark,last_date_query)
+    last_day.show()
 
-    # ------------------------------------------------------------------
-    # Final status
-    # ------------------------------------------------------------------
-    master_logger.info(
-        f"===== PRECHECK FINISHED | Failed pipelines = {failed_pipeline_count} ====="
-    )
+    last_processed_date = last_day.collect()[0]["BALANCE_DATE"]
 
-    if failed_pipeline_count == 0:
-        # status=2 → Kafka only — safe
-        log_etl(spark, process_run_id, "precheck_started", 2,"Precheck Pipeline Completed Successfully")
-        master_logger.info("===== PRECHECK COMPLETED SUCCESSFULLY =====")
-        spark.stop()
-    else:
-        # status=3 → Kafka only — safe
-        log_etl(spark, process_run_id, "precheck_started", 3,f"Precheck Failed — {failed_pipeline_count} pipeline(s) failed")
-        master_logger.error(f"===== PRECHECK FAILED | {failed_pipeline_count} pipeline(s) failed =====")
-        spark.stop()
-        os._exit(1)
 
-# =============================================================================
+    last_processed_date = get_date_formats(last_processed_date, +1)
+    print(f"last_processed_date==================={last_processed_date}")
+    print(f"today_dates  =================== {today_dates}")
+  
+
+    date_format = "%Y-%m-%d"
+    # dates = ["30-06-2026","30-06-2026"] 
+    dates = [last_processed_date['date_string'],today_dates['date_string']]   #[From_Date, To_Date]  
+    
+    start_date = datetime.strptime(dates[0], date_format)
+    end_date = datetime.strptime(dates[1], date_format)
+    
+    generated_dates = []
+   
+    current_date = start_date
+
+    while current_date <= end_date:       
+        generated_dates.append(current_date.strftime(date_format))        
+        current_date += timedelta(days=1)
+    
+    print(generated_dates)
+
+
+    for etl_date in generated_dates:
+        print(f"date = {etl_date}")
+        suspense_tracker(spark,BASE_HDFS,etl_date)
+        
+
 if __name__ == "__main__":
-    main(sys.argv)
-
-
-
-
-
-
+    suspense_track()
