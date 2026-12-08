@@ -1,957 +1,855 @@
-processor folder:
-package com.tcs.fincore.ReportBuilder.batch.processor;
+config folder:
+package com.tcs.fincore.ReportBuilder.config;
 
-import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
-import com.tcs.fincore.ReportBuilder.model.ReportTemplate.GlobalParamDef;
-import com.tcs.fincore.ReportBuilder.util.FilterSqlBuilder;
-import com.tcs.fincore.ReportBuilder.util.GlobalParamResolver;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
-import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.EnableAsync;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
 
+/**
+ *  NEW: Async configuration for non-blocking HDFS operations
+ */
+@Configuration
+@EnableAsync
 @Slf4j
-@Service
-@RequiredArgsConstructor
-public class GlobalParamBatchProcessor {
+public class AsyncConfig {
 
-    private final NamedParameterJdbcTemplate jdbc;
-    private final GlobalParamResolver globalParamResolver;
+    @Value("${spring.task.execution.pool.core-size:4}")
+    private int corePoolSize;
+
+    @Value("${spring.task.execution.pool.max-size:50}")
+    private int maxPoolSize;
+
+    @Value("${spring.task.execution.pool.queue-capacity:100}")
+    private int queueCapacity;
+
+    @Value("${spring.task.execution.thread-name-prefix:report-async-}")
+    private String threadNamePrefix;
 
     /**
-     * Pre-fetches varying global parameters for all batch items.
+     * Executor for async report generation and HDFS writes.
      *
-     * @param template           The report template
-     * @param staticContext      Context containing already resolved static globals (Dates, Constants)
-     * @param varyingParamName   The name of the dimension varying in batch (e.g., "BRANCH_CODE")
-     * @param allDimensionValues List of all values for the varying dimension (e.g., ["001", "002"...])
-     * @return Map<ParamName, Map < DimensionValue, ResultValue>>
+     * <p>Uses {@link ThreadPoolExecutor.AbortPolicy} so HTTP request threads are never used to
+     * execute report work when the pool is saturated (which would make async endpoints appear
+     * synchronous).
      */
-    public Map<String, Map<String, Object>> prefetchDynamicGlobals(
-            ReportTemplate template,
-            Map<String, Object> staticContext,
-            String varyingParamName,
-            List<String> allDimensionValues
-    ) {
-        Map<String, Map<String, Object>> resultMap = new ConcurrentHashMap<>();
-        if (template.getGlobalParams() == null) return resultMap;
+    @Bean(name = "reportExecutor")
+    public ThreadPoolTaskExecutor reportExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
 
-        // 1. Identify Batchable Parameters
-        // Must be QUERY mode AND depend on the varyingParamName
-        for (GlobalParamDef def : template.getGlobalParams()) {
-            if (def.getMode() != ReportTemplate.ParamMode.QUERY) continue;
+        // Core threads always alive
+        executor.setCorePoolSize(corePoolSize);
 
-            //  If it's already in static context, skip
-            if (staticContext.containsKey(def.getName())) continue;
+        // Max threads for peak load
+        executor.setMaxPoolSize(maxPoolSize);
 
-            BatchQueryPlan plan = analyzeForBatching(def, varyingParamName, staticContext);
-            if (plan != null) {
-                log.info("Batching Global Param '{}' using table '{}' linked by '{}' (Agg: {})",
-                        def.getName(), plan.table, plan.linkColumn, plan.aggregationType);
+        // Queue capacity for backpressure
+        executor.setQueueCapacity(queueCapacity);
 
-                Map<String, Object> bulkResults = executeBulkFetch(plan, allDimensionValues);
-                resultMap.put(def.getName(), bulkResults);
-            } else {
-                log.debug("Global Param '{}' is not suitable for simple batching. Falling back to per-row execution.", def.getName());
-            }
-        }
-        return resultMap;
-    }
+        // Thread naming for debugging
+        executor.setThreadNamePrefix(threadNamePrefix);
 
-    private record BatchQueryPlan(
-            String table,
-            String targetColumn,
-            String linkColumn,
-            Map<String, Object> staticFilters,
-            String aggregationType
-    ) {}
+        // Fail fast when saturated instead of running on the caller thread.
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
 
-    /**
-     * Analyzes if a Global Param can be batched.
-     * Requirement:
-     * 1. Must filter on the varyingParamName (e.g. CODE = $G{BRANCH_CODE})
-     * 2. All OTHER filters must be resolvable via staticContext.
-     */
-    private BatchQueryPlan analyzeForBatching(GlobalParamDef def, String varyingParamName, Map<String, Object> staticContext) {
-        if (def.getSource() == null || def.getSource().getFilters() == null) return null;
+        // Graceful shutdown
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(60);
 
-        String varyingRef = "$G{" + varyingParamName + "}";
-        String linkCol = null;
-        Map<String, Object> finalFilters = new HashMap<>();
+        executor.initialize();
 
-        try {
-            // Iterate filters to find the link
-            Map<String, Object> filters = def.getSource().getFilters();
-            for (Map.Entry<String, Object> entry : filters.entrySet()) {
-                String dbCol = entry.getKey();
-                Object conditions = entry.getValue(); // List or Map
+        log.info("Initialized async report executor: core={}, max={}, queue={}",
+                executor.getCorePoolSize(),
+                executor.getMaxPoolSize(),
+                executor.getQueueCapacity());
 
-                List<Map<String, Object>> condList = normalizeConditions(conditions);
-                List<Map<String, Object>> resolvedList = new ArrayList<>();
-
-                for (Map<String, Object> cond : condList) {
-                    Object val = cond.get("value");
-                    String op = String.valueOf(cond.getOrDefault("op", "="));
-
-                    if (val instanceof String s && s.equals(varyingRef)) {
-                        // Found the link!
-                        if (!"=".equals(op)) return null; // Only support direct equality for batching currently
-                        if (linkCol != null) return null; // Multiple links to varying param not supported in simple logic
-                        linkCol = dbCol;
-                    } else {
-                        // Must be static resolvable
-                        Object resolvedVal = globalParamResolver.resolveValue(val, staticContext);
-                        // If it still contains $G, it depends on another dynamic param -> Abort batching for this node
-                        if (String.valueOf(resolvedVal).contains("$G{")) return null;
-
-                        Map<String, Object> newCond = new HashMap<>(cond);
-                        newCond.put("value", resolvedVal);
-                        resolvedList.add(newCond);
-                    }
-                }
-                if (!resolvedList.isEmpty()) {
-                    finalFilters.put(dbCol, resolvedList);
-                }
-            }
-        } catch (RuntimeException e) {
-            return null;
-        }
-
-        if (linkCol != null) {
-            // Pass the source type (DB_SUM, DB_COUNT) to the plan
-            return new BatchQueryPlan(
-                    def.getSource().getTable(),
-                    def.getSource().getColumn(),
-                    linkCol,
-                    finalFilters,
-                    def.getSource().getType()
-            );
-        }
-        return null;
+        return executor;
     }
 
     /**
-     * Executes the bulk fetch using FilterSqlBuilder for consistent IN clause handling
-     * and supports Aggregation types.
+     * Dedicated executor for batch report generation fan-out.
+     * Isolates single-mode async workloads from batch workloads.
      */
-    private Map<String, Object> executeBulkFetch(BatchQueryPlan plan, List<String> allKeys) {
-        Map<String, Object> results = new HashMap<>();
+    @Bean(name = "batchReportGenerationExecutor")
+    public ThreadPoolTaskExecutor batchReportGenerationExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(10);
+        executor.setMaxPoolSize(60);
+        executor.setQueueCapacity(1000);
+        executor.setThreadNamePrefix("batch-report-gen-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(60);
+        executor.initialize();
 
-        // 1. Determine Selection & Aggregation Logic
-        String targetCol = plan.targetColumn;
-        String selectClause;
-        boolean groupByRequired = false;
-
-        String aggType = plan.aggregationType != null ? plan.aggregationType.toUpperCase() : "DB_VALUE";
-
-        switch (aggType) {
-            case "DB_SUM" -> {
-                selectClause = "SUM(" + targetCol + ")";
-                groupByRequired = true;
-            }
-            case "DB_COUNT" -> {
-                selectClause = "COUNT(" + targetCol + ")";
-                groupByRequired = true;
-            }
-            case "DB_AVG" -> {
-                selectClause = "AVG(" + targetCol + ")";
-                groupByRequired = true;
-            }
-            case "DB_MIN" -> {
-                selectClause = "MIN(" + targetCol + ")";
-                groupByRequired = true;
-            }
-            case "DB_MAX" -> {
-                selectClause = "MAX(" + targetCol + ")";
-                groupByRequired = true;
-            }
-            default -> {
-                // DB_VALUE, DB_TEXT, DB_DATE
-                selectClause = targetCol;
-                // If there are multiple rows per link key for DB_VALUE, database might return multiple rows.
-                // We typically expect 1:1, but adding GROUP BY linkColumn is safe if we strictly want one row per key
-                // and use MAX/MIN, but for pure VALUE we just fetch.
-                // However, without aggregation, if multiple rows match a branch code, we get multiple map entries?
-                // No, we overwrite the map key.
-            }
-        }
-
-        // 2. Build Filters (Static + Dynamic IN clause)
-        StringBuilder sql = new StringBuilder();
-        sql.append("SELECT ").append(plan.linkColumn).append(", ")
-                .append(selectClause).append(" AS VAL FROM ")
-                .append(plan.table).append(" WHERE 1=1 ");
-
-        Map<String, Object> params = new HashMap<>();
-
-        // A. Append Static Filters
-        if (plan.staticFilters != null && !plan.staticFilters.isEmpty()) {
-            FilterSqlBuilder.appendFilters(sql, params, plan.staticFilters);
-        }
-
-        // B. Append Dynamic IN clause (utilizing FilterSqlBuilder's chunking logic)
-        // We construct a temporary filter map just for the builder
-        Map<String, Object> dynamicFilter = new HashMap<>();
-        dynamicFilter.put(plan.linkColumn, Map.of("op", "IN", "value", allKeys));
-        FilterSqlBuilder.appendFilters(sql, params, dynamicFilter);
-
-        // 3. Append Group By if needed
-        if (groupByRequired) {
-            sql.append(" GROUP BY ").append(plan.linkColumn);
-        }
-
-        // 4. Execute
-        try {
-
-            log.debug("Batch Global Fetch SQL: {} {}", sql, params);
-
-            List<Map<String, Object>> rows = jdbc.queryForList(sql.toString(), params);
-
-            for (Map<String, Object> row : rows) {
-                String key = String.valueOf(row.get(plan.linkColumn));
-                Object val = row.get("VAL");
-                results.put(key, val);
-            }
-
-            log.info("Fetched {} global param values for table {}", results.size(), plan.table);
-
-        } catch (RuntimeException e) {
-            log.error("Failed to execute batch global fetch for table {}", plan.table, e);
-        }
-
-        return results;
-    }
-
-    @SuppressWarnings("unchecked")
-    private List<Map<String, Object>> normalizeConditions(Object conds) {
-        if (conds instanceof List) return (List<Map<String, Object>>) conds;
-        if (conds instanceof Map) return List.of((Map<String, Object>) conds);
-        return List.of();
+        log.info("Initialized batch report generation executor: core={}, max={}, queue={}",
+                executor.getCorePoolSize(), executor.getMaxPoolSize(), executor.getQueueCapacity());
+        return executor;
     }
 }
-status folder:
-package com.tcs.fincore.ReportBuilder.batch.status;
+package com.tcs.fincore.ReportBuilder.config;
 
-import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
-
-import java.time.Duration;
-import java.time.LocalDateTime;
-import java.util.Optional;
-
-public interface BatchJobStatusStore {
-
-    void save(BatchJobStatus status, Duration ttl);
-
-    Optional<BatchJobStatus> find(String jobId);
-
-    void delete(String jobId);
-
-    int evictStaleTerminal(LocalDateTime cutoff);
-}
-package com.tcs.fincore.ReportBuilder.batch.status;
-
-import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.stereotype.Component;
-
-import java.time.Duration;
-import java.time.LocalDateTime;
-import java.util.Map;
-import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-
-@Component
-@ConditionalOnProperty(name = "report.batch.status-store", havingValue = "memory", matchIfMissing = true)
-public class InMemoryBatchJobStatusStore implements BatchJobStatusStore {
-
-    private final Map<String, BatchJobStatus> statuses = new ConcurrentHashMap<>();
-
-    @Override
-    public void save(BatchJobStatus status, Duration ttl) {
-        statuses.put(status.getJobId(), status);
-    }
-
-    @Override
-    public Optional<BatchJobStatus> find(String jobId) {
-        return Optional.ofNullable(statuses.get(jobId));
-    }
-
-    @Override
-    public void delete(String jobId) {
-        statuses.remove(jobId);
-    }
-
-    @Override
-    public int evictStaleTerminal(LocalDateTime cutoff) {
-        int before = statuses.size();
-        statuses.entrySet().removeIf(entry -> {
-            BatchJobStatus s = entry.getValue();
-            boolean terminal = s.getStatus() == BatchJobStatus.JobState.COMPLETED
-                    || s.getStatus() == BatchJobStatus.JobState.FAILED
-                    || s.getStatus() == BatchJobStatus.JobState.CANCELLED;
-            return terminal && s.getCompletionTime() != null && s.getCompletionTime().isBefore(cutoff);
-        });
-        return before - statuses.size();
-    }
-}
-package com.tcs.fincore.ReportBuilder.batch.status;
-
-import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.stereotype.Component;
-import tools.jackson.core.JacksonException;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import tools.jackson.databind.json.JsonMapper;
-
-import java.time.Duration;
-import java.time.LocalDateTime;
-import java.util.LinkedList;
-import java.util.Optional;
-import java.util.Set;
-
-@Component
-@ConditionalOnProperty(name = "report.batch.status-store", havingValue = "redis")
-public class RedisBatchJobStatusStore implements BatchJobStatusStore {
-
-    private static final String STATUS_KEY = "rb:batch:status:%s";
-
-    private final StringRedisTemplate redisTemplate;
-    private final JsonMapper jsonMapper;
-
-    public RedisBatchJobStatusStore(StringRedisTemplate redisTemplate, JsonMapper jsonMapper) {
-        this.redisTemplate = redisTemplate;
-        this.jsonMapper = jsonMapper;
-    }
-
-    @Override
-    public void save(BatchJobStatus status, Duration ttl) {
-        String key = String.format(STATUS_KEY, status.getJobId());
-        redisTemplate.opsForValue().set(key, toJson(snapshot(status)), ttl);
-    }
-
-    @Override
-    public Optional<BatchJobStatus> find(String jobId) {
-        String payload = redisTemplate.opsForValue().get(String.format(STATUS_KEY, jobId));
-        if (payload == null || payload.isBlank()) {
-            return Optional.empty();
-        }
-        return Optional.of(fromJson(payload));
-    }
-
-    @Override
-    public void delete(String jobId) {
-        redisTemplate.delete(String.format(STATUS_KEY, jobId));
-    }
-
-    @Override
-    public int evictStaleTerminal(LocalDateTime cutoff) {
-        return 0;
-    }
-
-
-    private BatchJobStatus snapshot(BatchJobStatus status) {
-        BatchJobStatus.ProgressInfo progress = status.getProgress();
-        BatchJobStatus.ProgressInfo progressSnapshot = progress;
-        if (progress != null) {
-            synchronized (progress) {
-                progressSnapshot = BatchJobStatus.ProgressInfo.builder()
-                        .totalReports(progress.getTotalReports())
-                        .completedReports(progress.getCompletedReports())
-                        .failedReports(progress.getFailedReports())
-                        .skippedReports(progress.getSkippedReports())
-                        .percentageComplete(progress.getPercentageComplete())
-                        .materializedRows(progress.getMaterializedRows())
-                        .completedValues(progress.getCompletedValues() == null
-                                ? Set.of() : Set.copyOf(progress.getCompletedValues()))
-                        .failedValues(progress.getFailedValues() == null
-                                ? Set.of() : Set.copyOf(progress.getFailedValues()))
-                        .reportsPerMinute(progress.getReportsPerMinute())
-                        .averageReportTimeMs(progress.getAverageReportTimeMs())
-                        .build();
-            }
-        }
-
-        BatchJobStatus.ErrorInfo errors = status.getErrors();
-        BatchJobStatus.ErrorInfo errorsSnapshot = errors;
-        if (errors != null) {
-            synchronized (errors) {
-                errorsSnapshot = BatchJobStatus.ErrorInfo.builder()
-                        .totalErrors(errors.getTotalErrors())
-                        .recentErrors(errors.getRecentErrors() == null
-                                ? new LinkedList<>() : new LinkedList<>(errors.getRecentErrors()))
-                        .lastErrorMessage(errors.getLastErrorMessage())
-                        .lastErrorTime(errors.getLastErrorTime())
-                        .build();
-            }
-        }
-
-        return BatchJobStatus.builder()
-                .jobId(status.getJobId())
-                .reportId(status.getReportId())
-                .templateId(status.getTemplateId())
-                .variantCode(status.getVariantCode())
-                .currentPhase(status.getCurrentPhase())
-                .status(status.getStatus())
-                .progress(progressSnapshot)
-                .errors(errorsSnapshot)
-                .startTime(status.getStartTime())
-                .batchProcessStartTime(status.getBatchProcessStartTime())
-                .lastUpdateTime(status.getLastUpdateTime())
-                .completionTime(status.getCompletionTime())
-                .estimatedTimeRemainingSeconds(status.getEstimatedTimeRemainingSeconds())
-                .build();
-    }
-
-    private String toJson(BatchJobStatus status) {
-        try {
-            return jsonMapper.writeValueAsString(status);
-        } catch (JacksonException e) {
-            throw new RuntimeException(e);
-        }
-    }
-
-    private BatchJobStatus fromJson(String payload) {
-        try {
-            return jsonMapper.readValue(payload, BatchJobStatus.class);
-        } catch (JacksonException e) {
-            throw new RuntimeException(e);
-        }
-    }
-}
-store folder:
-package com.tcs.fincore.ReportBuilder.batch.store;
-
-import java.time.Duration;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
-public interface BatchResultStore {
-
-    void initializeJob(String jobId, Duration ttl);
-
-    void storeValue(String jobId, String patternId, String dimensionValue, String bulkKey, Object value);
-
-    default void storeValues(String jobId, String patternId, List<BatchWrite> writes, Set<String> indexDataKeys) {
-        for (BatchWrite write : writes) {
-            storeValue(jobId, patternId, write.dimensionValue(), write.bulkKey(), write.value());
-        }
-    }
-
-    Map<String, Object> fetchValues(String jobId, String patternId, String dimensionValue, Set<String> keys);
-
-    boolean hasPattern(String jobId, String patternId);
-
-    void markPatternAvailable(String jobId, String patternId);
-
-    void cleanupJob(String jobId);
-
-    record BatchWrite(String dimensionValue, String bulkKey, Object value) {
-    }
-}
-package com.tcs.fincore.ReportBuilder.batch.store;
-
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.stereotype.Component;
-
-import java.time.Duration;
-import java.util.Collections;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-
-@Component
-@ConditionalOnProperty(name = "report.batch.result-store", havingValue = "memory", matchIfMissing = true)
-public class InMemoryBatchResultStore implements BatchResultStore {
-
-    private final Map<String, Map<String, Map<String, Map<String, Object>>>> jobs = new ConcurrentHashMap<>();
-    private final Map<String, Set<String>> availablePatterns = new ConcurrentHashMap<>();
-
-    @Override
-    public void initializeJob(String jobId, Duration ttl) {
-        jobs.put(jobId, new ConcurrentHashMap<>());
-        availablePatterns.put(jobId, ConcurrentHashMap.newKeySet());
-    }
-
-    @Override
-    public void storeValue(String jobId, String patternId, String dimensionValue, String bulkKey, Object value) {
-        jobs.computeIfAbsent(jobId, k -> new ConcurrentHashMap<>())
-                .computeIfAbsent(patternId, k -> new ConcurrentHashMap<>())
-                .computeIfAbsent(dimensionValue, k -> new ConcurrentHashMap<>())
-                .put(bulkKey, value);
-    }
-
-    @Override
-    public Map<String, Object> fetchValues(String jobId, String patternId, String dimensionValue, Set<String> keys) {
-        Map<String, Object> data = jobs.getOrDefault(jobId, Collections.emptyMap())
-                .getOrDefault(patternId, Collections.emptyMap())
-                .getOrDefault(dimensionValue, Collections.emptyMap());
-
-        if (keys == null || keys.isEmpty()) {
-            return data;
-        }
-
-        Map<String, Object> filtered = new ConcurrentHashMap<>();
-        for (String key : keys) {
-            if (data.containsKey(key)) {
-                filtered.put(key, data.get(key));
-            }
-        }
-        return filtered;
-    }
-
-    @Override
-    public boolean hasPattern(String jobId, String patternId) {
-        return availablePatterns.getOrDefault(jobId, Collections.emptySet()).contains(patternId);
-    }
-
-    @Override
-    public void markPatternAvailable(String jobId, String patternId) {
-        availablePatterns.computeIfAbsent(jobId, k -> ConcurrentHashMap.newKeySet()).add(patternId);
-    }
-
-    @Override
-    public void cleanupJob(String jobId) {
-        jobs.remove(jobId);
-        availablePatterns.remove(jobId);
-    }
-}
-package com.tcs.fincore.ReportBuilder.batch.store;
-
-import io.micrometer.core.instrument.Counter;
-import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Timer;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.redis.connection.RedisConnection;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.stereotype.Component;
-import org.springframework.util.CollectionUtils;
-import tools.jackson.core.JacksonException;
-import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.jsontype.BasicPolymorphicTypeValidator;
+import tools.jackson.databind.jsontype.PolymorphicTypeValidator;
+import tools.jackson.databind.DefaultTyping;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.CacheManager;
+import org.springframework.cache.annotation.EnableCaching;
+import org.springframework.cache.interceptor.CacheErrorHandler;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.data.redis.cache.RedisCacheConfiguration;
+import org.springframework.data.redis.cache.RedisCacheManager;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.serializer.GenericJacksonJsonRedisSerializer;
+import org.springframework.data.redis.serializer.RedisSerializationContext;
+import org.springframework.data.redis.serializer.StringRedisSerializer;
 
 import java.time.Duration;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.TimeUnit;
 
-@Component
-@ConditionalOnProperty(name = "report.batch.result-store", havingValue = "redis")
-public class RedisBatchResultStore implements BatchResultStore {
+@Slf4j
+@Configuration
+@EnableCaching
+public class CacheConfig {
 
-    private static final String JOB_INDEX = "rb:batch:%s:keys";
-    private static final String PATTERN_INDEX = "rb:batch:%s:patterns";
-    private static final String DATA_KEY = "rb:batch:%s:%s:%s";
-    private static final int DEFAULT_MAX_RETRIES = 2;
-    private static final String NULL_PREFIX = "NUL:";
-    private static final String NUMBER_PREFIX = "NUM:";
-    private static final String BOOLEAN_PREFIX = "BOOL:";
-    private static final String STRING_PREFIX = "STR:";
-    private static final String JSON_PREFIX = "JSON:";
+    @Bean
+    public CacheManager cacheManager(RedisConnectionFactory connectionFactory) {
 
-    private final StringRedisTemplate redisTemplate;
-    private final JsonMapper jsonMapper;
-    private final Counter rowsBufferedCounter;
-    private final Counter pipelineFlushCounter;
-    private final Counter redisWriteFailureCounter;
-    private final Counter redisWriteRetryCounter;
-    private final Timer pipelineFlushLatency;
+        PolymorphicTypeValidator typeValidator = BasicPolymorphicTypeValidator.builder()
+                .allowIfSubType("com.tcs.fincore.ReportBuilder.model.")
+                .allowIfSubType("com.tcs.fincore.ReportBuilder.dto.")
+                .allowIfSubType("com.tcs.fincore.ReportBuilder.batch.model.")
+                .allowIfSubType("java.util.")
+                .allowIfSubType("java.time.")
+                .allowIfSubType("java.lang.")
+                .build();
 
-    public RedisBatchResultStore(StringRedisTemplate redisTemplate,
-                                 JsonMapper jsonMapper,
-                                 MeterRegistry meterRegistry) {
-        this.redisTemplate = redisTemplate;
-        this.jsonMapper = jsonMapper;
-        this.rowsBufferedCounter = meterRegistry.counter("report.batch.redis.rows.buffered");
-        this.pipelineFlushCounter = meterRegistry.counter("report.batch.redis.pipeline.flush.count");
-        this.redisWriteFailureCounter = meterRegistry.counter("report.batch.redis.write.failures");
-        this.redisWriteRetryCounter = meterRegistry.counter("report.batch.redis.write.retries");
-        this.pipelineFlushLatency = Timer.builder("report.batch.redis.pipeline.flush.latency")
-                .description("Latency for batched Redis pipeline writes")
-                .register(meterRegistry);
+        // (validator, typing, property name)
+        JsonMapper jsonMapper = JsonMapper.builder()
+                .activateDefaultTypingAsProperty(
+                        typeValidator,
+                        DefaultTyping.NON_FINAL,
+                        "@class"  // property name (default is "@class")
+                )
+                .build();
+
+        GenericJacksonJsonRedisSerializer serializer =
+                new GenericJacksonJsonRedisSerializer(jsonMapper);
+
+        RedisCacheConfiguration defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
+                .entryTtl(Duration.ofMinutes(5))
+                .disableCachingNullValues()
+                .serializeKeysWith(
+                        RedisSerializationContext.SerializationPair.fromSerializer(
+                                new StringRedisSerializer()))
+                .serializeValuesWith(
+                        RedisSerializationContext.SerializationPair.fromSerializer(serializer));
+
+        Map<String, RedisCacheConfiguration> cacheConfigurations = new HashMap<>();
+        cacheConfigurations.put("reportTemplates", defaultConfig.entryTtl(Duration.ofMinutes(5)));
+        cacheConfigurations.put("reportVariants", defaultConfig.entryTtl(Duration.ofMinutes(5)));
+
+        RedisCacheManager cacheManager = RedisCacheManager.builder(connectionFactory)
+                .cacheDefaults(defaultConfig)
+                .withInitialCacheConfigurations(cacheConfigurations)
+                .transactionAware()
+                .build();
+
+        log.info("Redis cache manager initialized with secure type validation. Caches: {}", cacheConfigurations.keySet());
+        return cacheManager;
     }
 
-    @Override
-    public void initializeJob(String jobId, Duration ttl) {
-        redisTemplate.expire(String.format(PATTERN_INDEX, jobId), ttl);
-        redisTemplate.expire(String.format(JOB_INDEX, jobId), ttl);
-    }
-
-    @Override
-    public void storeValue(String jobId, String patternId, String dimensionValue, String bulkKey, Object value) {
-        String dataKey = String.format(DATA_KEY, jobId, patternId, dimensionValue);
-        redisTemplate.opsForHash().put(dataKey, bulkKey, serializeValue(value));
-        redisTemplate.opsForSet().add(String.format(JOB_INDEX, jobId), dataKey);
-    }
-
-    @Override
-    public void storeValues(String jobId, String patternId, List<BatchWrite> writes, Set<String> indexDataKeys) {
-        if (CollectionUtils.isEmpty(writes)) {
-            return;
-        }
-
-        rowsBufferedCounter.increment(writes.size());
-        long startNanos = System.nanoTime();
-
-        String jobIndex = String.format(JOB_INDEX, jobId);
-        executePipelinedWithRetry(jobId, patternId, writes, indexDataKeys, jobIndex);
-
-        pipelineFlushCounter.increment();
-        pipelineFlushLatency.record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
-    }
-
-    @Override
-    public Map<String, Object> fetchValues(String jobId, String patternId, String dimensionValue, Set<String> keys) {
-        String dataKey = String.format(DATA_KEY, jobId, patternId, dimensionValue);
-        if (keys == null || keys.isEmpty()) {
-            Map<Object, Object> entries = redisTemplate.opsForHash().entries(dataKey);
-            Map<String, Object> all = new HashMap<>(entries.size());
-            entries.forEach((k, v) -> all.put(String.valueOf(k), deserializeValue(String.valueOf(v))));
-            return all;
-        }
-
-        List<Object> raw = redisTemplate.opsForHash().multiGet(dataKey, keys.stream().map(k -> (Object) k).toList());
-        Map<String, Object> map = new HashMap<>();
-        int i = 0;
-        for (String key : keys) {
-            Object val = raw.get(i++);
-            if (val != null) {
-                map.put(key, deserializeValue(String.valueOf(val)));
+    @Bean
+    public CacheErrorHandler errorHandler() {
+        return new CacheErrorHandler() {
+            @Override
+            public void handleCacheGetError(RuntimeException ex, org.springframework.cache.Cache cache, Object key) {
+                log.error("Cache GET error for cache='{}': {}", cache.getName(), ex.getMessage());
             }
-        }
-        return map;
-    }
 
-    @Override
-    public boolean hasPattern(String jobId, String patternId) {
-        return Boolean.TRUE.equals(redisTemplate.opsForSet().isMember(String.format(PATTERN_INDEX, jobId), patternId));
-    }
-
-    @Override
-    public void markPatternAvailable(String jobId, String patternId) {
-        redisTemplate.opsForSet().add(String.format(PATTERN_INDEX, jobId), patternId);
-    }
-
-    @Override
-    public void cleanupJob(String jobId) {
-        String jobIndex = String.format(JOB_INDEX, jobId);
-        Set<String> keys = redisTemplate.opsForSet().members(jobIndex);
-        if (keys != null && !keys.isEmpty()) {
-            redisTemplate.delete(keys);
-        }
-        redisTemplate.delete(jobIndex);
-        redisTemplate.delete(String.format(PATTERN_INDEX, jobId));
-    }
-
-    private void executePipelinedWithRetry(String jobId,
-                                                   String patternId,
-                                                   List<BatchWrite> writes,
-                                                   Set<String> indexDataKeys,
-                                                   String jobIndex) {
-        RuntimeException lastError = null;
-        for (int attempt = 0; attempt <= DEFAULT_MAX_RETRIES; attempt++) {
-            try {
-                redisTemplate.executePipelined((RedisConnection connection) -> {
-                    for (BatchWrite write : writes) {
-                        String dataKey = String.format(DATA_KEY, jobId, patternId, write.dimensionValue());
-                        connection.hashCommands().hSet(
-                                redisTemplate.getStringSerializer().serialize(dataKey),
-                                redisTemplate.getStringSerializer().serialize(write.bulkKey()),
-                                redisTemplate.getStringSerializer().serialize(serializeValue(write.value()))
-                        );
-                    }
-
-                    if (!CollectionUtils.isEmpty(indexDataKeys)) {
-                        byte[] indexKey = redisTemplate.getStringSerializer().serialize(jobIndex);
-                        byte[][] members = indexDataKeys.stream()
-                                .map(redisTemplate.getStringSerializer()::serialize)
-                                .toArray(byte[][]::new);
-                        connection.setCommands().sAdd(indexKey, members);
-                    }
-                    return null;
-                });
-                return;
-            } catch (RuntimeException ex) {
-                redisWriteFailureCounter.increment();
-                lastError = ex;
-                if (attempt < DEFAULT_MAX_RETRIES) {
-                    redisWriteRetryCounter.increment();
-                }
+            @Override
+            public void handleCachePutError(RuntimeException ex, org.springframework.cache.Cache cache, Object key, Object value) {
+                log.error("Cache PUT error for cache='{}': {}", cache.getName(), ex.getMessage());
             }
-        }
 
-        throw new IllegalStateException("Failed to write batched values to redis after retries", lastError);
-    }
-
-    private String serializeValue(Object value) {
-        if (value == null) {
-            return NULL_PREFIX;
-        }
-        if (value instanceof Number) {
-            return NUMBER_PREFIX + value;
-        }
-        if (value instanceof Boolean) {
-            return BOOLEAN_PREFIX + value;
-        }
-        if (value instanceof String str) {
-            return STRING_PREFIX + str;
-        }
-
-        try {
-                return JSON_PREFIX + jsonMapper.writeValueAsString(value);
-        } catch (JacksonException e) {
-            throw new IllegalStateException("Failed to serialize batch value", e);
-        }
-    }
-
-    private Object deserializeValue(String value) {
-        if (value == null || value.startsWith(NULL_PREFIX)) {
-            return null;
-        }
-        if (value.startsWith(NUMBER_PREFIX)) {
-            return parseNumber(value.substring(NUMBER_PREFIX.length()));
-        }
-        if (value.startsWith(BOOLEAN_PREFIX)) {
-            return Boolean.parseBoolean(value.substring(BOOLEAN_PREFIX.length()));
-        }
-        if (value.startsWith(STRING_PREFIX)) {
-            return value.substring(STRING_PREFIX.length());
-        }
-        if (value.startsWith(JSON_PREFIX)) {
-            return deserializeJsonValue(value.substring(JSON_PREFIX.length()));
-        }
-
-        // Backward compatibility with older jobs that stored raw values.
-        if ("null".equalsIgnoreCase(value)) {
-            return null;
-        }
-        Object parsedLegacyNumber = parseNumber(value);
-        if (parsedLegacyNumber != null) {
-            return parsedLegacyNumber;
-        }
-        if ("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value)) {
-            return Boolean.parseBoolean(value);
-        }
-
-        return deserializeJsonValue(value);
-    }
-
-    private Object deserializeJsonValue(String value) {
-        try {
-            return jsonMapper.readValue(value, Object.class);
-        } catch (JacksonException e) {
-            return value;
-        }
-    }
-
-    private Number parseNumber(String value) {
-        if (value == null || value.isBlank()) {
-            return null;
-        }
-        try {
-            if (value.indexOf('.') >= 0 || value.indexOf('e') >= 0 || value.indexOf('E') >= 0) {
-                return Double.parseDouble(value);
+            @Override
+            public void handleCacheEvictError(RuntimeException ex, org.springframework.cache.Cache cache, Object key) {
+                log.error("Cache EVICT error for cache='{}': {}", cache.getName(), ex.getMessage());
             }
-            return Long.parseLong(value);
-        } catch (NumberFormatException ignored) {
-            return null;
+
+            @Override
+            public void handleCacheClearError(RuntimeException ex, org.springframework.cache.Cache cache) {
+                log.error("Cache CLEAR error for cache='{}': {}", cache.getName(), ex.getMessage());
+            }
+        };
+    }
+}
+package com.tcs.fincore.ReportBuilder.config;
+
+import lombok.extern.slf4j.Slf4j;
+import org.apache.hadoop.fs.FileSystem;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
+
+@Configuration
+@Slf4j
+public class HadoopConfig {
+    @Value("${hadoop.fs.uri}")
+    private String hadoopFsUri;
+    @Value("${hadoop.fs.user}")
+    private String hadoopUser;
+
+    @Bean
+    public FileSystem fileSystem() {
+
+        log.info("Initializing HDFS connection to: {} as user: {}", hadoopFsUri, hadoopUser);
+        org.apache.hadoop.conf.Configuration config = new org.apache.hadoop.conf.Configuration();
+
+        // 1. Set the default FileSystem URI
+        config.set("fs.defaultFS", hadoopFsUri);
+
+        // 2. OPTIMIZATION: Disable client-side permission checking.
+        // This relies on the server to check permissions, preventing local OS user mismatch errors.
+//        config.set("dfs.client.use.datanode.hostname", "true");
+
+        // 3. ROBUSTNESS: Set timeouts (default is often too high or infinite)
+        config.set("ipc.client.connect.timeout", "5000"); // 5 seconds
+        config.set("ipc.client.rpc-timeout.ms", "30000"); // 30 seconds
+
+        // 4. Replication adjustment (optional, prevents warnings in single-node dev setups)
+        // config.set("dfs.replication", "1");
+        try {
+            // Returns a FileSystem instance. The FileSystem class handles caching internally.
+            // Spring will manage the lifecycle (closing it on shutdown).
+            return FileSystem.get(new URI(hadoopFsUri), config, hadoopUser);
+
+        } catch (IOException | InterruptedException | URISyntaxException e) {
+
+            log.error("CRITICAL: Failed to connect to HDFS at {}", hadoopFsUri, e);
+            throw new RuntimeException("Could not initialize Hadoop FileSystem", e);
         }
     }
 }
-validator folder:
-package com.tcs.fincore.ReportBuilder.batch.validator;
+package com.tcs.fincore.ReportBuilder.config;
 
-import com.tcs.fincore.ReportBuilder.exception.ValidationException;
-import lombok.extern.slf4j.Slf4j;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.SerializationFeature;
+import tools.jackson.databind.cfg.DateTimeFeature;
+import tools.jackson.databind.json.JsonMapper;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
+
+@Configuration
+public class JacksonConfig {
+
+    /**
+     * Primary application JsonMapper for Spring Boot 4.1+
+     * - Uses immutable builder pattern (Jackson 3 requirement)
+     * - JavaTimeModule auto-registered by default
+     * - FAIL_ON_UNKNOWN_PROPERTIES disabled for schema evolution tolerance
+     * - ISO-8601 date strings (not timestamps)
+     */
+    @Bean
+    @Primary
+    public JsonMapper jsonMapper() {
+        return JsonMapper.builder()
+                .disable(DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS)
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .build();
+    }
+}
+package com.tcs.fincore.ReportBuilder.config;
+
+import com.tcs.fincore.ReportBuilder.kafka.dto.KafkaReportTriggerMessage;
+import com.tcs.fincore.ReportBuilder.kafka.dto.KafkaSingleReportTriggerMessage;
+import com.tcs.fincore.ReportBuilder.kafka.dto.ReportLifecycleEvent;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.common.serialization.Serializer;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Component;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.kafka.annotation.EnableKafka;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.ConsumerFactory;
+import org.springframework.kafka.core.ProducerFactory;
+import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.support.ExponentialBackOffWithMaxRetries;
+import org.springframework.kafka.support.serializer.DeserializationException;
+import org.springframework.kafka.support.serializer.ErrorHandlingDeserializer;
+import org.springframework.kafka.support.serializer.JacksonJsonDeserializer;
+import org.springframework.kafka.support.serializer.JacksonJsonSerializer;
 
-import java.util.*;
+import java.util.HashMap;
+import java.util.Map;
 
+@EnableKafka
+@Configuration(proxyBeanMethods = false)
+public class KafkaConfig {
+
+    private static final String TRUSTED_DTO_PACKAGE =
+            "*";
+
+    @Value("${spring.kafka.bootstrap-servers:localhost:9092}")
+    private String bootstrapServers;
+
+    @Value("${kafka.consumer.group-id:report-builder-group}")
+    private String groupId;
+
+    @Value("${kafka.consumer.concurrency:3}")
+    private int concurrency;
+
+    @Value("${kafka.consumer.max-poll-records:5}")
+    private int maxPollRecords;
+
+    @Value("${kafka.consumer.poll-timeout-ms:3000}")
+    private long pollTimeoutMs;
+
+    @Value("${kafka.retry.initial-interval-ms:1000}")
+    private long retryInitialIntervalMs;
+
+    @Value("${kafka.retry.max-interval-ms:30000}")
+    private long retryMaxIntervalMs;
+
+    @Value("${kafka.retry.multiplier:2.0}")
+    private double retryMultiplier;
+
+    @Value("${kafka.retry.max-attempts:3}")
+    private int retryMaxAttempts;
+
+    @Bean
+    public KafkaTemplate<String, Object> deadLetterKafkaTemplate() {
+        KafkaTemplate<String, Object> template =
+                new KafkaTemplate<>(deadLetterProducerFactory());
+        template.setObservationEnabled(true);
+        return template;
+    }
+
+    @Bean
+    public KafkaTemplate<String, ReportLifecycleEvent> reportEventKafkaTemplate() {
+        KafkaTemplate<String, ReportLifecycleEvent> template =
+                new KafkaTemplate<>(reportEventProducerFactory());
+        template.setObservationEnabled(true);
+        return template;
+    }
+
+    @Bean
+    public DefaultErrorHandler kafkaErrorHandler(KafkaTemplate<String, Object> deadLetterKafkaTemplate) {
+        int maxRetries = Math.max(0, retryMaxAttempts - 1);
+
+        ExponentialBackOffWithMaxRetries backOff = new ExponentialBackOffWithMaxRetries(maxRetries);
+        backOff.setInitialInterval(retryInitialIntervalMs);
+        backOff.setMaxInterval(retryMaxIntervalMs);
+        backOff.setMultiplier(retryMultiplier);
+
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(deadLetterKafkaTemplate);
+
+        DefaultErrorHandler handler = new DefaultErrorHandler(recoverer, backOff);
+        handler.addNotRetryableExceptions(DeserializationException.class);
+        return handler;
+    }
+
+    @Bean
+    public ConsumerFactory<String, KafkaReportTriggerMessage> batchReportTriggerConsumerFactory() {
+        return buildConsumerFactory(KafkaReportTriggerMessage.class);
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, KafkaReportTriggerMessage>
+    reportGenerationListenerContainerFactory(DefaultErrorHandler kafkaErrorHandler) {
+        ConcurrentKafkaListenerContainerFactory<String, KafkaReportTriggerMessage> factory =
+                new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(batchReportTriggerConsumerFactory());
+        factory.setConcurrency(concurrency);
+        factory.setBatchListener(false);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        factory.getContainerProperties().setPollTimeout(pollTimeoutMs);
+        factory.setCommonErrorHandler(kafkaErrorHandler);
+        return factory;
+    }
+
+    @Bean
+    public ConsumerFactory<String, KafkaSingleReportTriggerMessage> singleModeReportTriggerConsumerFactory() {
+        return buildConsumerFactory(KafkaSingleReportTriggerMessage.class);
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, KafkaSingleReportTriggerMessage>
+    singleModeReportListenerContainerFactory(DefaultErrorHandler kafkaErrorHandler) {
+        ConcurrentKafkaListenerContainerFactory<String, KafkaSingleReportTriggerMessage> factory =
+                new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(singleModeReportTriggerConsumerFactory());
+        factory.setConcurrency(concurrency);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        factory.getContainerProperties().setPollTimeout(pollTimeoutMs);
+        factory.setCommonErrorHandler(kafkaErrorHandler);
+        return factory;
+    }
+
+    private <T> DefaultKafkaConsumerFactory<String, T> buildConsumerFactory(Class<T> targetType) {
+        Map<String, Object> props = buildBaseConsumerProps();
+
+        JacksonJsonDeserializer<T> valueDeserializer = new JacksonJsonDeserializer<>(targetType);
+        valueDeserializer.ignoreTypeHeaders();
+        valueDeserializer.addTrustedPackages(TRUSTED_DTO_PACKAGE);
+
+        ErrorHandlingDeserializer<T> errorHandlingDeserializer =
+                new ErrorHandlingDeserializer<>(valueDeserializer);
+
+        DefaultKafkaConsumerFactory<String, T> factory =
+                new DefaultKafkaConsumerFactory<>(props, new StringDeserializer(), errorHandlingDeserializer);
+
+        factory.setConfigureDeserializers(false);
+        return factory;
+    }
+
+    private ProducerFactory<String, Object> deadLetterProducerFactory() {
+        return buildProducerFactory(new JacksonJsonSerializer<>());
+    }
+
+    private ProducerFactory<String, ReportLifecycleEvent> reportEventProducerFactory() {
+        return buildProducerFactory(new JacksonJsonSerializer<>());
+    }
+
+    private <V> DefaultKafkaProducerFactory<String, V> buildProducerFactory(Serializer<V> valueSerializer) {
+        Map<String, Object> props = buildBaseProducerProps();
+
+        DefaultKafkaProducerFactory<String, V> factory =
+                new DefaultKafkaProducerFactory<>(props, new StringSerializer(), valueSerializer);
+
+        factory.setConfigureSerializers(false);
+        return factory;
+    }
+
+    private Map<String, Object> buildBaseConsumerProps() {
+        Map<String, Object> props = new HashMap<>();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, maxPollRecords);
+        return props;
+    }
+
+    private Map<String, Object> buildBaseProducerProps() {
+        Map<String, Object> props = new HashMap<>();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        props.put(ProducerConfig.ACKS_CONFIG, "all");
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+        props.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
+        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 120000);
+        props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 30000);
+        return props;
+    }
+}
+controller folder have files and batch/dto folder too:
+batch/dto folder:
+package com.tcs.fincore.ReportBuilder.controller.batch.dto;
+
+import java.util.List;
+
+public record GenerateAllBranchesRequest(
+        String reportId,
+        String templateId,
+        String variantCode,
+        String reportDate,
+        List<String> branchCodes
+) {
+}
+
+normal files in controller folder:
+package com.tcs.fincore.ReportBuilder.controller;
+
+import com.tcs.fincore.ReportBuilder.batch.orchestrator.BatchJobOrchestrator;
+import com.tcs.fincore.ReportBuilder.controller.batch.dto.GenerateAllBranchesRequest;
+import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobRequest;
+import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
+import com.tcs.fincore.ReportBuilder.exception.InfrastructureException;
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.task.TaskRejectedException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/report-builder/batch")
+@RequiredArgsConstructor
 @Slf4j
-@Component
-public class FilterValidator {
+public class BatchReportController {
 
-    private static final Set<String> ALLOWED_OPERATORS = Set.of(
-            "=", "!=", ">", "<", ">=", "<=", "LIKE", "IN", "BETWEEN"
-    );
+    private final BatchJobOrchestrator orchestrator;
 
-    private static final Set<String> ALLOWED_DATA_TYPES = Set.of(
-            "STRING", "NUMBER", "DATE"
-    );
+    @PostMapping("/submit")
+    public ResponseEntity<?> submitBatchJob(@RequestBody BatchJobRequest request) {
 
-    @Value("${report.batch.filter.max-in-values:10000}")
-    private int maxInValues;
+        String correlationId = UUID.randomUUID().toString();
+        log.info("[{}] Received batch job submission: reportId={}, template={}, variant={}, reports={}",
+                correlationId,
+                request.getReportId(),
+                request.getTemplateId(),
+                request.getVariantCode(),
+                request.getVaryingDimension() != null ?
+                        request.getVaryingDimension().getValues().size() : 0);
 
-    @Value("${report.batch.filter.max-conditions:50}")
-    private int maxFilterConditions;
+        try {
+            BatchJobStatus status = orchestrator.submitJob(request);
+            return ResponseEntity.accepted().body(Map.of(
+                    "status", "ACCEPTED",
+                    "message", "Batch job submitted successfully",
+                    "jobId", status.getJobId(),
+                    "reportId", status.getReportId(),
+                    "templateId", status.getTemplateId(),
+                    "totalReports", status.getProgress().getTotalReports(),
+                    "trackingUrl", "/api/report-builder/batch/status/" + status.getJobId()
+            ));
 
-    /**
-     * Validate all filters in a map
-     *
-     * @param filters Filter map to validate
-     * @param context Context for error messages (e.g., "Spec[cell_R1_C1]")
-     * @throws ValidationException if validation fails
-     */
-    @SuppressWarnings("unchecked")
-    public void validateFilters(Map<String, Object> filters, String context) {
-        if (filters == null || filters.isEmpty()) {
-            return;
-        }
+        } catch (ValidationException e) {
 
-        int totalConditions = 0;
+            log.warn("Batch submission validation failed: correlationId={} jobId={} reportId={} templateId={}",
+                    correlationId, "N/A", request.getReportId(), request.getTemplateId(), e);
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", e.getMessage(),
+                    "correlationId", correlationId
+            ));
 
-        for (Map.Entry<String, Object> entry : filters.entrySet()) {
-            String column = entry.getKey();
-            Object filterValue = entry.getValue();
-
-            // Validate column name
-            validateColumnName(column, context);
-
-            // Handle List of conditions
-            if (filterValue instanceof List<?> list) {
-                totalConditions += list.size();
-
-                if (totalConditions > maxFilterConditions) {
-                    throw new ValidationException(
-                            context + ": Too many filter conditions (" +
-                                    totalConditions + ", max: " + maxFilterConditions + ")");
-                }
-
-                for (int i = 0; i < list.size(); i++) {
-                    Object item = list.get(i);
-                    if (item instanceof Map) {
-                        validateCondition(
-                                (Map<String, Object>) item,
-                                column,
-                                context + "[condition_" + i + "]"
-                        );
-                    } else {
-                        throw new ValidationException(
-                                context + ": List element at index " + i +
-                                        " for column " + column + " is not a Map");
-                    }
-                }
-            }
-            // Single condition
-            else if (filterValue instanceof Map) {
-                totalConditions++;
-                if (totalConditions > maxFilterConditions) {
-                    throw new ValidationException(
-                            context + ": Too many filter conditions (" +
-                                    totalConditions + ", max: " + maxFilterConditions + ")");
-                }
-                validateCondition((Map<String, Object>) filterValue, column, context);
-            }
-            // Simple value (will be treated as equality)
-            else {
-                totalConditions++;
-            }
-        }
-
-        log.debug("Filter validation passed for {}: {} conditions",
-                context, totalConditions);
-    }
-
-    /**
-     * Validate a single filter condition
-     */
-    @SuppressWarnings("unchecked")
-    private void validateCondition(
-            Map<String, Object> condition,
-            String column,
-            String context) {
-
-        // Validate operator
-        Object opObj = condition.get("op");
-        if (opObj == null) {
-            throw new ValidationException(
-                    context + ": Missing 'op' (operator) in filter for column " + column);
-        }
-
-        String op = String.valueOf(opObj).toUpperCase();
-        if (!ALLOWED_OPERATORS.contains(op)) {
-            throw new ValidationException(
-                    context + ": Invalid operator '" + op +
-                            "' for column " + column +
-                            ". Allowed: " + ALLOWED_OPERATORS);
-        }
-
-        // Validate dataType
-        Object typeObj = condition.get("dataType");
-        if (typeObj != null) {
-            String type = String.valueOf(typeObj).toUpperCase();
-            if (!ALLOWED_DATA_TYPES.contains(type)) {
-                throw new ValidationException(
-                        context + ": Invalid dataType '" + type +
-                                "' for column " + column +
-                                ". Allowed: " + ALLOWED_DATA_TYPES);
-            }
-        }
-
-        // Validate value presence
-        Object value = condition.get("value");
-        if (value == null) {
-            throw new ValidationException(
-                    context + ": Missing 'value' for operator " + op +
-                            " on column " + column);
-        }
-
-        // Special validation for IN
-        if ("IN".equals(op)) {
-            if (!(value instanceof Collection)) {
-                throw new ValidationException(
-                        context + ": IN operator requires Collection value for column " +
-                                column + ", got: " + value.getClass().getSimpleName());
-            }
-
-            Collection<?> col = (Collection<?>) value;
-            if (col.isEmpty()) {
-                log.warn("{}: IN operator has empty value list for column {}",
-                        context, column);
-            }
-
-            if (col.size() > maxInValues) {
-                throw new ValidationException(
-                        context + ": IN clause too large (" + col.size() +
-                                " values, max: " + maxInValues + ") for column " + column);
-            }
-        }
-
-        // Special validation for BETWEEN
-        if ("BETWEEN".equals(op)) {
-            if (!(value instanceof List) || ((List<?>) value).size() != 2) {
-                throw new ValidationException(
-                        context + ": BETWEEN requires List with exactly 2 values for column " +
-                                column);
-            }
+        } catch (TaskRejectedException e) {
+            log.warn("Batch submission rejected because async queue is full: correlationId={} reportId={} templateId={}",
+                    correlationId, request.getReportId(), request.getTemplateId(), e);
+            return ResponseEntity.status(503).body(Map.of(
+                    "status", "ERROR",
+                    "message", "Batch processing queue is full. Please retry shortly.",
+                    "correlationId", correlationId
+            ));
+        } catch (RuntimeException e) {
+            throw new InfrastructureException("Failed to submit batch job", e);
         }
     }
 
+    @GetMapping("/status/{jobId}")
+    public ResponseEntity<?> getJobStatus(@PathVariable String jobId) {
+
+
+        if (jobId == null || !jobId.matches("[A-Za-z0-9_\\-]+")) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", "Invalid jobId format."
+            ));
+        }
+
+        try {
+            BatchJobStatus status = orchestrator.getJobStatus(jobId);
+            return ResponseEntity.ok(status);
+
+        } catch (ValidationException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                    "status", "ERROR",
+                    "message", "Job not found."
+            ));
+
+        } catch (RuntimeException e) {
+            throw new InfrastructureException("Failed to retrieve batch job status", e);
+        }
+    }
+
+    @PostMapping("/cancel/{jobId}")
+    public ResponseEntity<?> cancelJob(@PathVariable String jobId) {
+
+        if (jobId == null || !jobId.matches("[A-Za-z0-9_\\-]+")) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", "Invalid jobId format."
+            ));
+        }
+
+        log.info("Cancellation requested for job: {}", jobId);
+
+        try {
+            orchestrator.cancelJob(jobId);
+            return ResponseEntity.ok(Map.of(
+                    "status", "SUCCESS",
+                    "message", "Job cancellation initiated",
+                    "jobId", jobId
+            ));
+
+        } catch (ValidationException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                    "status", "ERROR",
+                    "message", e.getMessage()
+            ));
+
+        } catch (RuntimeException e) {
+            throw new InfrastructureException("Failed to cancel batch job", e);
+        }
+    }
+
+    @PostMapping("/generate-all-branches")
+    public ResponseEntity<?> generateAllBranchReports(@RequestBody GenerateAllBranchesRequest request) {
+
+        String correlationId = UUID.randomUUID().toString();
+        log.info("[{}] Received request to generate reports for all branches", correlationId);
+
+        try {
+            String reportId = request.reportId();
+            String templateId = request.templateId();
+            String variantCode = request.variantCode();
+            String reportDate  = request.reportDate();
+
+            if ((reportId == null || reportId.isBlank())
+                    && (templateId == null || templateId.isBlank())) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR", "message", "Either reportId or templateId is required"));
+            }
+
+            List<String> branchCodes = request.branchCodes();
+
+            if (branchCodes == null || branchCodes.isEmpty()) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR", "message", "branchCodes list is required"));
+            }
+
+            for (String code : branchCodes) {
+                if (code == null || !code.matches("[A-Za-z0-9_\\-]{1,20}")) {
+                    return ResponseEntity.badRequest().body(Map.of(
+                            "status", "ERROR",
+                            "message", "Invalid branch code format. Codes must be alphanumeric (max 20 chars)."
+                    ));
+                }
+            }
+
+            // Cap the number of branch codes to prevent DoS
+            if (branchCodes.size() > 50_000) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "status", "ERROR",
+                        "message", "Too many branch codes (max: 50,000)."
+                ));
+            }
+
+            BatchJobRequest batchRequest = new BatchJobRequest();
+            batchRequest.setReportId(reportId);
+            batchRequest.setTemplateId(templateId);
+            batchRequest.setVariantCode(variantCode);
+            batchRequest.setCommonParams(Map.of("reportDate", reportDate));
+
+            BatchJobRequest.VaryingDimension dimension = new BatchJobRequest.VaryingDimension();
+            dimension.setParamName("branchCode");
+            dimension.setValues(branchCodes);
+            batchRequest.setVaryingDimension(dimension);
+
+            batchRequest.setExecutionMode(BatchJobRequest.ExecutionMode.PARALLEL);
+            batchRequest.setBatchSize(500);
+            batchRequest.setParallelThreads(10);
+            batchRequest.setOutputFormats(List.of("pdf", "xlsx"));
+
+            BatchJobStatus status = orchestrator.submitJob(batchRequest);
+
+            return ResponseEntity.accepted().body(Map.of(
+                    "status", "ACCEPTED",
+                    "message", "Batch job submitted for all branches",
+                    "jobId", status.getJobId(),
+                    "reportId", status.getReportId(),
+                    "templateId", status.getTemplateId(),
+                    "totalBranches", branchCodes.size(),
+                    "trackingUrl", "/api/report-builder/batch/status/" + status.getJobId()
+            ));
+
+        } catch (ValidationException e) {
+            log.warn("All-branches request validation failed: correlationId={} jobId={} reportId={} templateId={}",
+                    correlationId, "N/A", request.reportId(), request.templateId(), e);
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR", "message", e.getMessage()));
+
+        } catch (TaskRejectedException e) {
+            log.warn("All-branches submission rejected because async queue is full: correlationId={} reportId={} templateId={}",
+                    correlationId, request.reportId(), request.templateId(), e);
+            return ResponseEntity.status(503).body(Map.of(
+                    "status", "ERROR",
+                    "message", "Batch processing queue is full. Please retry shortly.",
+                    "correlationId", correlationId
+            ));
+        } catch (RuntimeException e) {
+            throw new InfrastructureException("Failed to generate all-branch batch reports", e);
+        }
+    }
+
+    @GetMapping("/health")
+    public ResponseEntity<Map<String, String>> health() {
+        return ResponseEntity.ok(Map.of(
+                "status", "UP",
+                "service", "BatchReportGenerator",
+                "version", "1.0"
+        ));
+    }
+}
+package com.tcs.fincore.ReportBuilder.controller;
+
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+import com.tcs.fincore.ReportBuilder.model.ReportViewRequest;
+import com.tcs.fincore.ReportBuilder.exception.InfrastructureException;
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.service.facade.ReportGenerationFacade;
+import com.tcs.fincore.ReportBuilder.service.facade.dto.ReportFileResponse;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.core.task.TaskRejectedException;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/report-builder")
+@RequiredArgsConstructor
+@Slf4j
+public class ReportController {
+
+    private final ReportGenerationFacade reportFacade;
+
     /**
-     * Validate column name (SQL injection prevention)
+     * Synchronous report generation for immediate download
      */
-    private void validateColumnName(String column, String context) {
-        if (column == null || column.isBlank()) {
-            throw new ValidationException(
-                    context + ": Column name cannot be null or blank");
-        }
+    @PostMapping(value = "/view/{format}", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<?> viewReport(
+            @PathVariable String format,
+            @RequestBody ReportViewRequest request) {
+        String correlationId = UUID.randomUUID().toString();
+        String reportId = request != null ? request.getReportId() : null;
 
-        // Only allow alphanumeric, underscore, and dot
-        if (!column.matches("[A-Za-z0-9_\\.]+")) {
-            throw new ValidationException(
-                    context + ": Invalid column name '" + column +
-                            "'. Only alphanumeric, underscore, and dot allowed.");
-        }
+        log.info("View report request received: correlationId={} jobId={} reportId={} templateId={} variantCode={} format={}",
+                correlationId, "N/A", reportId, request.getTemplateId(), request.getVariantCode(), format);
 
-        if (column.length() > 128) {
-            throw new ValidationException(
-                    context + ": Column name too long: " + column.length() +
-                            " chars (max: 128)");
+        try {
+            ReportFileResponse response = reportFacade.generateReportFile(request, format);
+
+            HttpHeaders headers = new HttpHeaders();
+            headers.add(HttpHeaders.CONTENT_TYPE, response.getMediaType());
+            headers.setContentDisposition(ContentDisposition.attachment()
+                    .filename(response.getFileName())
+                    .build());
+
+            return ResponseEntity.ok()
+                    .headers(headers)
+                    .body(response.getContent());
+
+        } catch (ValidationException e) {
+            log.warn("Validation failure in view report: correlationId={} jobId={} reportId={} templateId={}",
+                    correlationId, "N/A", reportId, request != null ? request.getTemplateId() : null, e);
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", e.getMessage(),
+                    "correlationId", correlationId
+            ));
+        } catch (RuntimeException e) {
+            throw new InfrastructureException("Failed to generate report file", e);
         }
+    }
+
+
+    @PostMapping("/generate-for-hdfs")
+    public ResponseEntity<?> generateForHdfs(@RequestBody ReportViewRequest request) {
+        String correlationId = UUID.randomUUID().toString();
+        String reportId = request != null ? request.getReportId() : null;
+        log.info("Received single-mode HDFS generation request: reportId={}, templateId={}, variant={}",
+                request.getReportId(), request.getTemplateId(), request.getVariantCode());
+
+        try {
+            // Validate required fields before handing off to async pipeline
+            if ((request.getReportId() == null || request.getReportId().isBlank())
+                    && (request.getTemplateId() == null || request.getTemplateId().isBlank())) {
+                return ResponseEntity
+                        .badRequest()
+                        .body(Map.of(
+                                "status", "ERROR",
+                                "message", "Either reportId or templateId is required"
+                        ));
+            }
+
+            // REST-triggered ? no Kafka lifecycle events will be published.
+            // The facade generates a timestamp-based jobId internally from the context.
+            ReportExecutionContext context = ReportExecutionContext.fromRest();
+
+            reportFacade.generateAndStoreToHdfs(request, context);
+
+            // Build a matching jobId for the response using the same pattern the facade uses
+            String idForJob = (request.getReportId() != null && !request.getReportId().isBlank())
+                    ? request.getReportId()
+                    : request.getTemplateId();
+            String jobId = "single_" + idForJob + "_" + System.currentTimeMillis();
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("status", "ACCEPTED");
+            response.put("message", "Single-mode report generation initiated asynchronously");
+            response.put("jobId", jobId);
+            response.put("reportId", request.getReportId());
+            response.put("templateId", request.getTemplateId());
+            response.put("variantCode", request.getVariantCode() != null ? request.getVariantCode() : "default");
+
+            return ResponseEntity.accepted().body(response);
+
+        } catch (ValidationException e) {
+            log.warn("Validation failure for HDFS generation: correlationId={} jobId={} reportId={} templateId={}",
+                    correlationId, "N/A", reportId, request != null ? request.getTemplateId() : null, e);
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "message", e.getMessage(),
+                    "correlationId", correlationId
+            ));
+        } catch (TaskRejectedException e) {
+            log.warn("Async executor saturated for single-mode HDFS generation: correlationId={} reportId={} templateId={}",
+                    correlationId, reportId, request != null ? request.getTemplateId() : null, e);
+            return ResponseEntity.status(503).body(Map.of(
+                    "status", "ERROR",
+                    "message", "Report generation queue is full. Please retry shortly.",
+                    "correlationId", correlationId
+            ));
+        } catch (RuntimeException e) {
+            throw new InfrastructureException("Failed to initiate single-mode HDFS report generation", e);
+        }
+    }
+
+
+
+    /**
+     *  NEW: Health check endpoint for report service
+     */
+    @GetMapping("/health")
+    public ResponseEntity<Map<String, String>> health() {
+        return ResponseEntity.ok(Map.of(
+                "status", "UP",
+                "service", "ReportBuilder",
+                "version", "1.1"
+        ));
     }
 }
