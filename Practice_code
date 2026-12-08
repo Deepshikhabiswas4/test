@@ -53,3 +53,31 @@ flowchart LR
     ST_READ -- Yesterday FIRST_ERROR_DATE --> TRACKER
 
     TRACKER --> ST_WRITE
+
+
+
+flowchart TD
+    S([Start: suspense_tracker for etl_date]) --> R{Try Delta Lake Read\nGL_DATALAKE_PATH}
+    R -- Success --> P1[Parse glcc into BRANCH_CODE, CURRENCY, CGL\nFilter 28 Target CGLs]
+    R -- Exception --> P2[Fallback: Query Oracle BALANCE\nfor yesterday to today]
+
+    P1 --> SPLIT[Split into today_df and yest_df]
+    P2 --> SPLIT
+
+    SPLIT --> JOIN[Full Outer Join today_df & yest_df\non BRANCH_CODE, CURRENCY, CGL]
+    JOIN --> C1{Y_BAL == 0 AND T_BAL != 0?}
+
+    C1 -- Yes --> T1[TYPE = NEW_ENTRY\nFIRST_ERROR_DATE = today]
+    C1 -- No --> C2{Y_BAL != 0 AND T_BAL != 0 AND\nBalance or INR Balance Changed?}
+
+    C2 -- Yes --> T2[TYPE = DIFFERENCE\nFIRST_ERROR_DATE = coalesce prev, today]
+    C2 -- No --> C3{Y_BAL != 0 AND T_BAL == 0?}
+
+    C3 -- Yes --> T3[TYPE = CLOSED\nFIRST_ERROR_DATE = coalesce prev, today]
+    C3 -- No --> C4{Y_BAL != 0 AND T_BAL != 0 AND\nY_BAL == T_BAL?}
+
+    C4 -- Yes --> T4[TYPE = ZERO_DIFFERENCE\nFIRST_ERROR_DATE = coalesce prev, today]
+    C4 -- No --> T5[TYPE = IGNORE]
+
+    T1 & T2 & T3 & T4 --> W[Write final_df to Oracle SUSPENSE_TRACKER]
+    T5 --> DROP[Drop Row]
