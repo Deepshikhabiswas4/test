@@ -1,5 +1,154 @@
-1.1 Purpose — Reads pipe-delimited CBS BGL source files ({HDFS_BASE}/CBS-FILES/{folder_date}/misc/BGL*), parses account and balance fields, writes structured records to a daily Delta Lake path, aggregates product/CGL/currency balances into a CGL dictionary Delta Lake path, and tracks file processing status in Oracle BGL_FILE_TRACKER.
-In Scope: Fetching last_processed_date from Oracle BGL_FILE_TRACKER (STATUS='PROCESSED'); validating today against last_processed_date; generating daily dates (%d-%m-%Y) from from_date to to_date (today); checking file availability via read_patterns; logging FILE NOT PRESENT in BGL_FILE_TRACKER when files are missing; parsing pipe-delimited BGL* text files; writing parsed records to Delta Lake (BANCS24/BGL); writing aggregated summary records to Delta Lake (PRODUCT_WISE/cgl_dictionary_datalake); updating or inserting PROCESSED / FAILED records in BGL_FILE_TRACKER.
+1.4 Definitions / Glossary —
+
+BGL: Bank General Ledger / CBS BGL file pattern (BGL*) ingested from {HDFS_BASE}/CBS-FILES/{folder_date}/misc/BGL*.
+
+CGL: Control / General Ledger code extracted from characters 9–18 of GLCC (substring(col("GLCC"), 9, 10)).
+GLCC: General Ledger Composite Code in the parsed file (parts.getItem(5)), from which CURRENCY (pos 6–8) and CGL (pos 9–18) are derived.
+Tracker Status (STATUS): Status recorded in Oracle BGL_FILE_TRACKER — 'PROCESSED', 'FILE NOT PRESENT', or 'FAILED'.
+
+Run IDs: process_run_id (from sys.argv[1] or get_process_run_id) and run_id (from get_run_id(spark, spark_date, PROCESS_ID)).
 
 
-Out of Scope: common.* helper implementations (createSpark, fileUtil, dateUtil, processRun, constants, create_path_if_not_exists, read_write_oracle, date_converter, pattern), downstream Druid/product-wise consumers of the Delta Lake outputs, and commented-out DeltaTable delete logic.
+
+
+
+
+1.5 References —
+
+BGL pipeline source script (main, get_last_processed_date, is_processed)
+
+Shared utility modules: common.createSpark, common.fileUtil, common.dateUtil, common.processRun, common.constants, common.create_path_if_not_exists, common.read_write_oracle, common.date_converter, common.pattern
+
+
+
+Business Context & Target Users: Data engineering, reconciliation, and reporting teams consuming daily CBS BGL ledger files and product-wise CGL balance summaries in HDFS/Delta Lake while tracking ingestion status in Oracle.
+
+Key Success Criteria:
+
+Sequential date processing from from_date (last_processed_date + 1 day or today when last_processed_date is None) to today, with validation rejecting execution when today is less than or equal to last_processed_date.
+Accurate parsing and Delta Lake writes to {HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/BANCS24/BGL and {HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/PRODUCT_WISE/cgl_dictionary_datalake.
+
+Accurate state transitions in Oracle BGL_FILE_TRACKER (FILE NOT PRESENT, PROCESSED via update or insert, and FAILED).
+
+
+
+
+High-Level Problem → Solution Mapping:
+
+Problem: Raw CBS BGL files arrive on HDFS in pipe-delimited text format with variable daily availability and require structured Delta Lake storage, product/CGL balance rollups, and audit tracking.
+Solution: A PySpark batch job (BGL_PIPELINE) that tracks last-processed dates in BGL_FILE_TRACKER, handles missing files cleanly, parses records into Delta Lake, builds CGL summary rollups, and updates BGL_FILE_TRACKER.
+
+
+
+
+Product Owner	Approves BGL ingestion rules, file status tracking behavior, and requirements (TBD)
+Tech Lead	Architecture decisions, Delta Lake partitioning/overwrite strategy, and error handling (TBD)
+QA Lead	Test strategy covering missing files, schema/parsing edge cases, and tracker updates (TBD)
+Dev Team	Implementation and maintenance of BGL_PIPELINE and common.* utilities (TBD)
+Ops / SRE	Job scheduling, HDFS/Oracle monitoring, rerun handling, and incident response (TBD)
+
+
+Third-Party Systems, Internal Services, APIs, Hardware:
+
+Apache Spark runtime with Delta Lake (delta.tables.DeltaTable, format("delta")) and Hadoop FileSystem (org.apache.hadoop.fs.FileSystem, org.apache.hadoop.fs.Path).
+
+HDFS storage at {HDFS_BASE} containing source files at {HDFS_BASE}/CBS-FILES/{folder_date}/misc/BGL* and target Delta Lake paths under {HDFS_BASE}/druid-data-lake/....
+
+Oracle Database (BGL_FILE_TRACKER table queried/updated/written via read_oracle, write_oracle, update_oracle).
+
+
+
+
+
+
+Known Constraints:
+
+If last_processed_date is not None and today is less than or equal to last_processed_date, main raises an exception ("ETL Date should always be ahead of the Last Processed Date.").
+
+File names are expected to follow an underscore-delimited pattern where split("_")[0] is TYPE and split("_")[2] is %d%m%Y (with optional .txt.gz stripped via regex).
+Code-level defects/quirks observed in source: is_processed(spark, file_name) is defined but never called in main; read_oracle queries in get_last_processed_date, is_processed, and check_query omit a trailing alias t after the closing parenthesis of the subquery; there is a duplicate nested except Exception as e: block around tracker insertion; and file_name in the outer except block may be unbound if file_df fails before assignment.
+
+
+
+External Teams or Vendors Involved:
+
+Upstream CBS file producer delivering BGL* files to {HDFS_BASE}/CBS-FILES/{folder_date}/misc/ and downstream consumers reading BANCS24/BGL and PRODUCT_WISE/cgl_dictionary_datalake (TBD).
+
+FR-001	The pipeline shall initialize PROCESS_ID (Process.BGL_PIPELINE), HDFS_BASE, Spark session BGL_PIPELINE, today (get_etl_date), process_run_id, and run_id when main(args) starts.	Must
+FR-002	The pipeline shall query BGL_FILE_TRACKER for MAX(FILE_DATE) where STATUS='PROCESSED', set from_date to today if None or last_processed_date + 1 day otherwise, and raise an exception if today is less than or equal to last_processed_date when last_processed_date is not None.	Must
+
+FR-003	The pipeline shall generate daily dates (%d-%m-%Y) from from_date to today and check {HDFS_BASE}/CBS-FILES/{folder_date}/misc/BGL* using read_patterns.	Must
+FR-004	The pipeline shall insert a ("NOT FOUND", output_date, "FILE NOT PRESENT") row into BGL_FILE_TRACKER when len(unfound) > 0 and no existing 'FILE NOT PRESENT' row exists for output_date.	Must
+FR-005	The pipeline shall read pipe-delimited (|) BGL text files when len(unfound) == 0, derive ACCOUNT_NO, BRANCH_CODE, PRODUCT, SEGMENT, AMOUNT, GLCC, ACCOUNT_NAME, STATUS, and DATE, ensure target paths exist via create_path_if_not_exists, and write parsed_df in delta overwrite mode (with overwriteSchema and mergeSchema) to {HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/BANCS24/BGL.	Must
+FR-006	The pipeline shall aggregate parsed_df by CGL (chars 9–18 of GLCC), CURRENCY (chars 6–8 of GLCC), PRODUCT, TYPE, and DATE into BALANCE (sum(AMOUNT) as decimal(25,4)) and write summary_df in delta overwrite mode (mergeSchema=true, replaceWhere=f"TYPE = '{type_name}'") to {HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/PRODUCT_WISE/cgl_dictionary_datalake.	Must
+FR-007	The pipeline shall update an existing 'FILE NOT PRESENT' record in BGL_FILE_TRACKER for output_date to 'PROCESSED' with FILE_NAME and ROW_COUNT, or insert a new ('PROCESSED') record when no prior 'FILE NOT PRESENT' row exists.	Must
+
+FR-008	The pipeline shall insert a (file_name, output_date, "FAILED") record into BGL_FILE_TRACKER if an exception occurs while processing a file, and stop the Spark session in the finally block.	Should
+
+
+
+Use Cases (for key workflows)
+Actor: Batch Scheduler / Ops User
+
+Trigger: Scheduled run of main(args) with optional sys.argv[1] (process_run_id).
+
+Main Flow:
+
+Resolve Process.BGL_PIPELINE, HDFS_BASE, spark, today, process_run_id, and run_id.
+
+Query BGL_FILE_TRACKER for MAX(FILE_DATE) where STATUS='PROCESSED'; compute from_date and validate today > last_processed_date if last_processed_date is present.
+
+Build date list from from_date to today (%d-%m-%Y).
+
+For each current_date, check {HDFS_BASE}/CBS-FILES/{folder_date}/misc/BGL* via read_patterns and prepare output_path and summary_output_path via create_path_if_not_exists.
+
+When files are present (len(unfound) == 0), read text lines, extract FILE_NAME, type_name, and file_date, split on \|, build parsed_df, cache it, and write to output_path in Delta format.
+
+Aggregate parsed_df into summary_df (CGL, CURRENCY, PRODUCT, BALANCE, TYPE, DATE) and write to summary_output_path in Delta format with replaceWhere.
+Check BGL_FILE_TRACKER for 'FILE NOT PRESENT' on output_date: update it to 'PROCESSED' with FILE_NAME and ROW_COUNT if present, or insert a new 'PROCESSED' row if absent.
+
+Stop Spark in finally.
+
+Alternate Flows:
+
+len(unfound) > 0: Checks if a 'FILE NOT PRESENT' record already exists for output_date; if count is 0, writes ("NOT FOUND", output_date, "FILE NOT PRESENT") to BGL_FILE_TRACKER.
+
+Existing 'FILE NOT PRESENT' row found during file processing: Updates FILE_NAME, STATUS='PROCESSED', and ROW_COUNT in BGL_FILE_TRACKER instead of inserting a duplicate row.
+
+
+Exceptions:
+
+Date validation failure (today <= last_processed_date): Raises exception and triggers finally Spark stop.
+
+Summary DataFrame failure: Prints error, calls spark.stop(), and exits with status 1.
+
+Tracker update/insert failure: Prints error, calls spark.stop(), and exits (sys.exit() / sys.exit(1)).
+
+File reading/parsing/writing failure: Prints error and writes (file_name, output_date, "FAILED") to BGL_FILE_TRACKER.
+
+
+
+
+
+Category	Requirement	Measurement Method
+Performance	TBD (Caches parsed_df and summary_df; prints row counts and shows top 20 summary rows)	Spark UI / job execution duration
+
+Security	Oracle access and HDFS paths delegated to read_oracle, write_oracle, update_oracle, and get_hdfs_base()	Code & configuration review (TBD)
+
+Reliability	Handles missing files (FILE NOT PRESENT), updates previously missing dates once files arrive (PROCESSED), and records failed files (FAILED)	Integration / test case verification
+
+Scalability	Spark distributed text parsing and Delta Lake writes partitioned by date folders ({year}/{month}/{day})	Volume / load test on BGL file batches (TBD)
+
+Usability	Not applicable (batch ETL pipeline without UI)	N/A
+Compliance	Processing audit trail persisted in Oracle BGL_FILE_TRACKER (FILE_NAME, FILE_DATE, STATUS, ROW_COUNT)	Database audit review (TBD)
+
+
+
+7.1 High-Level Design —
+BGL_PIPELINE is a daily catch-up PySpark ingestion job that reads raw pipe-delimited CBS BGL files from HDFS, writes detail and summary datasets to Delta Lake under {HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/..., and maintains file-level status in Oracle BGL_FILE_TRACKER.
+
+Diagram Placement 1 — Component & Data Flow Diagram (Put in Section 7.1):
+
+
+
+
