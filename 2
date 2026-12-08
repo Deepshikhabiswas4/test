@@ -1,510 +1,3860 @@
-model folder have variant and its files:
-variant folder:
-
-package com.tcs.fincore.ReportBuilder.model.variant;
-
-import lombok.Data;
-
-/**
- * FilterRule - describes how a runtime param is applied as a DB filter.
- */
-@Data
-public class FilterRule {
-    private Long ruleId;
-    private String variantId;
-
-    private String scopeType;   // ALL_DB, TABLE, DYNAMIC_TABLE, TAG
-    private String scopeValue;  // table name or tag
-
-    private String paramName;   // branchCode, circleCode, reportDate...
-    private String dbColumn;    // BRANCH_CODE, CIRCLE_CODE, REPORT_DATE...
-    private String operator;    // =, >=, <=, IN, BETWEEN, LIKE, >, <
-}
-package com.tcs.fincore.ReportBuilder.model.variant;
-
-import lombok.Data;
+service folder have aggregation,calculation,db,export,facade-facade have dto folder and its own files,format,metadata,pipeline,runtime,storage,template folder:
+aggregration folder:
+package com.tcs.fincore.ReportBuilder.service.aggregation;
 
 import java.util.List;
+import java.util.Map;
+
+public interface AggregatorService {
+    /**
+     * Fetch aggregates for given specs. Returns map specId -> value.
+     * de-duplicate DB queries for identical logical specs.
+     */
+    Map<String, Object> fetchAggregates(List<DataSourceSpec> specs) throws InterruptedException;
+}
+package com.tcs.fincore.ReportBuilder.service.aggregation;
+
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.service.db.DbResolver;
+import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.Collectors;
 
 /**
- * ReportVariant - one viewing mode of a template, e.g. WHOLE_BANK, BRANCH_WISE.
+ *Proper error handling, bounded executor, and guaranteed semaphore cleanup
  */
-@Data
-public class ReportVariant {
-    private String variantId;      // PK in RB_REPORT_VARIANT
-    private String templateId;     // FK to RB_REPORT_TEMPLATE
-    private String variantCode;    // WHOLE_BANK, BRANCH_WISE...
-    private String variantName;    // "Whole Bank"
-    private String description;
-    private String status;         // ACTIVE / INACTIVE
+@Slf4j
+@Service
+public class AggregatorServiceImpl implements AggregatorService {
 
-    private List<VariantParamDef> params;
-    private List<FilterRule> filterRules;
+    private final DbResolver dbResolver;
+    private final ExecutorService exec;
+    private final Semaphore dbLimiter;
+    private final long globalTimeoutMs;
+    private final int maxConcurrentQueries;
+
+
+    // ============================================================
+// Semaphore permit count aligned with the actual thread pool
+// max size so the semaphore provides genuine back-pressure.
+// ============================================================
+
+    public AggregatorServiceImpl(
+            DbResolver dbResolver,
+            @Value("${report.aggregation.global-timeout-ms:1800000}") long globalTimeoutMs,
+            @Value("${report.aggregation.max-concurrent-queries:50}")  int maxConcurrentQueries,
+            @Value("${spring.datasource.hikari.maximum-pool-size:60}") int maxDbConnections) {
+
+        this.dbResolver = dbResolver;
+        this.globalTimeoutMs = globalTimeoutMs;
+
+        // derive ONE limit used by BOTH the thread pool AND the semaphore,
+        // so they are always in sync. Leave 10 connections free for other operations.
+        int safeLimit = Math.max(1, Math.min(maxConcurrentQueries, maxDbConnections - 10));
+        this.maxConcurrentQueries = safeLimit;
+
+        this.exec = new ThreadPoolExecutor(
+                Math.min(10, safeLimit),  // core threads
+                safeLimit,                 // max threads = semaphore permits
+                60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(1000),
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
+
+        this.dbLimiter = new Semaphore(safeLimit, true);
+
+        log.info("AggregatorService: safeLimit={}, timeout={}ms", safeLimit, globalTimeoutMs);
+    }
+
+    @Override
+    public Map<String, Object> fetchAggregates(List<DataSourceSpec> specs) {
+        if (specs == null || specs.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        // Added limit check to prevent memory explosion
+        if (specs.size() > 5000) {
+            throw new ValidationException(
+                    "Too many data specs (" + specs.size() + "). Maximum allowed: 5000. " +
+                            "Consider redesigning template or splitting into multiple reports.");
+        }
+
+        Instant start = Instant.now();
+        Map<String, String> contextMap = MDC.getCopyOfContextMap();
+
+        // Deduplication
+        Map<String, List<DataSourceSpec>> grouped = specs.stream()
+                .collect(Collectors.groupingBy(DataSourceSpec::logicalKey));
+
+        log.info("Starting Aggregation: {} total specs condensed into {} unique queries",
+                specs.size(), grouped.size());
+
+        // Async Execution with Throttling and Proper Error Handling
+        List<CompletableFuture<Map.Entry<String, Object>>> futures = new ArrayList<>();
+
+        for (Map.Entry<String, List<DataSourceSpec>> entry : grouped.entrySet()) {
+            String key = entry.getKey();
+            DataSourceSpec spec = entry.getValue().get(0);
+
+            CompletableFuture<Map.Entry<String, Object>> future = CompletableFuture.supplyAsync(() -> {
+                if (contextMap != null) {
+                    MDC.setContextMap(contextMap);
+                }
+
+                long queueStart = System.currentTimeMillis();
+                boolean permitAcquired = false;
+
+                try {
+                    // --- GATEKEEPER START ---
+                    dbLimiter.acquire();
+                    permitAcquired = true;
+                    long queueTime = System.currentTimeMillis() - queueStart;
+
+                    long execStart = System.currentTimeMillis();
+
+                    // Execute Query
+                    Object result = dbResolver.resolve(spec);
+
+                    long execTime = System.currentTimeMillis() - execStart;
+
+                    // Detailed Logging for Optimization Analysis
+                    if (log.isDebugEnabled()) {
+                        log.debug("Query OK: Key={} | QueueTime={}ms | ExecTime={}ms | Result={}",
+                                spec.getSpecId(), queueTime, execTime, summarizeResult(result));
+                    }
+
+                    return Map.entry(key, result == null ? "NULL_RESULT" : result);
+
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    log.error("Query interrupted: specId={}", spec.getSpecId());
+                    throw new CompletionException("Query interrupted: " + spec.getSpecId(), ie);
+
+                } catch (RuntimeException e) {
+                    //Proper error logging instead of silent failure
+                    log.error("Query FAILED: specId={} table={} column={} error={}",
+                            spec.getSpecId(), spec.getTable(), spec.getColumn(), e.getMessage());
+
+                    // Return error marker instead of crashing entire batch
+                    return Map.entry(key, "ERROR: " + e.getMessage());
+                } finally {
+                    //Guaranteed semaphore release
+                    if (permitAcquired) {
+                        dbLimiter.release();
+                    }
+                    MDC.clear();
+                }
+            }, exec);
+
+            futures.add(future);
+        }
+
+        // 3. Robust Timeout Handling with Proper Cleanup
+        CompletableFuture<Void> allFutures = CompletableFuture.allOf(
+                futures.toArray(new CompletableFuture[0])
+        );
+
+        Map<String, Object> finalMap = new HashMap<>();
+        int successCount = 0;
+        int failedCount = 0;
+        int timeoutCount = 0;
+
+        try {
+            allFutures.get(globalTimeoutMs, TimeUnit.MILLISECONDS);
+
+        } catch (TimeoutException e) {
+            log.error("Global Timeout hit after {}ms! Cancelling pending tasks.", globalTimeoutMs);
+            timeoutCount = (int) futures.stream().filter(f -> !f.isDone()).count();
+
+            // Cancel all pending futures
+            futures.forEach(f -> f.cancel(true));
+
+            //Force cleanup of any stuck semaphore permits
+            int availablePermits = dbLimiter.availablePermits();
+            int expectedPermits = maxConcurrentQueries;
+            if (availablePermits < expectedPermits) {
+                log.warn("Semaphore leak detected. Available: {}, Expected: {}. Forcing cleanup.",
+                        availablePermits, expectedPermits);
+                dbLimiter.drainPermits();
+                dbLimiter.release(expectedPermits);
+            }
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("Batch execution interrupted", e);
+            futures.forEach(f -> f.cancel(true));
+        } catch (ExecutionException | RuntimeException e) {
+            log.error("Batch execution failed", e);
+        }
+
+        // 4. Collect Results with Error Tracking
+        for (var future : futures) {
+            try {
+                if (!future.isCompletedExceptionally() && !future.isCancelled() && future.isDone()) {
+                    Map.Entry<String, Object> entry = future.getNow(null);
+                    if (entry != null) {
+                        Object val = entry.getValue();
+
+                        // Check for error markers
+                        if (val instanceof String s && s.startsWith("ERROR:")) {
+                            failedCount++;
+                            log.warn("Query produced error: {}", s);
+                            val = null; // Treat as null to prevent downstream crashes
+                        } else if ("NULL_RESULT".equals(val)) {
+                            val = null;
+                        }
+
+                        // Propagate result to all duplicate specs
+                        for (DataSourceSpec s : grouped.get(entry.getKey())) {
+                            finalMap.put(s.getSpecId(), val);
+                        }
+                        successCount++;
+                    }
+                }
+            } catch (RuntimeException ex) {
+                //Log exception instead of silent catch
+                log.error("Error collecting future result: {}", ex.getMessage());
+                failedCount++;
+            }
+        }
+
+        long elapsedMs = Duration.between(start, Instant.now()).toMillis();
+
+        //Comprehensive result logging
+        log.info("fetch Complete: {}ms | Success: {} | Failed: {} | Timeout: {} | Total: {}",
+                elapsedMs, successCount, failedCount, timeoutCount, grouped.size());
+
+        //Fail fast if too many queries failed
+        if (failedCount > grouped.size() * 0.1) { // More than 10% failed
+            throw new ValidationException(String.format(
+                    "Report generation failed: %d/%d queries failed (%.1f%%). Check logs for details.",
+                    failedCount, grouped.size(), (failedCount * 100.0 / grouped.size())));
+        }
+
+        if (timeoutCount > 0) {
+            log.warn("{} queries timed out. Consider: 1) Adding DB indexes, 2) Increasing timeout, 3) Reducing data scope",
+                    timeoutCount);
+        }
+
+        return finalMap;
+    }
+
+    @PreDestroy
+    public void close() {
+        log.info("Shutting down AggregatorService executor...");
+        exec.shutdown();
+        try {
+            if (!exec.awaitTermination(30, TimeUnit.SECONDS)) {
+                log.warn("Executor did not terminate gracefully, forcing shutdown");
+                exec.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            log.error("Executor shutdown interrupted", e);
+            exec.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private String summarizeResult(Object o) {
+        if (o == null) return "null";
+        if (o instanceof Collection<?> c) return "Collection(size=" + c.size() + ")";
+        if (o instanceof String s) return s.length() > 50 ? s.substring(0, 47) + "..." : s;
+        return String.valueOf(o);
+    }
 }
-
-package com.tcs.fincore.ReportBuilder.model.variant;
-
-import lombok.Data;
-
-/**
- * VariantParamDef - describes a parameter the viewer must/ may provide.
- */
-@Data
-public class VariantParamDef {
-    private Long paramId;
-    private String variantId;
-
-    private String paramName;     // branchCode, reportDate, circleCode...
-    private String label;         // for UI
-    private String paramType;     // STRING, NUMBER, DATE, LIST
-    private boolean required;
-    private boolean multiValued;
-    private String validationRegex;
-    private String uiHint;        // textbox, dropdown, datepicker...
-}
-model folder files:
-
-
-package com.tcs.fincore.ReportBuilder.model;
+package com.tcs.fincore.ReportBuilder.service.aggregation;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-import java.util.List;
 import java.util.Map;
 
 /**
- * ExportModel - rendered/presentation model for renderers.
+ * DataSourceSpec describes a single DB requirement.
  */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
-public class ExportModel {
+public class DataSourceSpec {
 
-    private String title;
-    private List<Map<String, Object>> headingContent;
-    private List<Column> columns;
-    private List<Row> rows;
-
-    // Page configuration
-    private String pageSize;        // "A4", "LETTER" etc. for pdf
-    private String pageOrientation; // "portrait" or "landscape" for pdf
-    private String logoPath;        // Path to logo image file for PDF/Excel header
-
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    public static class Column {
-        private String id;
-        private String name;
-        private Map<String, Object> format;
+    public enum Type {
+        DB_VALUE,
+        DB_SUM,
+        DB_COUNT,
+        DB_AVG,
+        DB_MIN,
+        DB_MAX,
+        DB_TEXT,
+        DB_DATE
     }
 
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    public static class Row {
-        private String rowType;
-        private List<Object> cells;
+    private String specId;               // unique id: for DB cell => cellId; inline var => cellId::var::name
+    private Type type;
+    private String table;
+    private String column;
+    private Map<String, Object> filters;
+    private String sourceHint;           // optional debug/human hint
+
+    /**
+     * Key used for de-duplication: same type, table, column, filters => one query.
+     */
+    public String logicalKey() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(type).append('|')
+                .append(table).append('|')
+                .append(column).append('|');
+        if (filters != null && !filters.isEmpty()) {
+            filters.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .forEach(e -> {
+                        sb.append(e.getKey()).append('=').append(e.getValue()).append(';');
+                    });
+        }
+        return sb.toString();
     }
 }
-package com.tcs.fincore.ReportBuilder.model;
+calculation:
+package com.tcs.fincore.ReportBuilder.service.calculation;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
-import lombok.Data;
-import java.util.List;
-import java.util.Map;
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.service.runtime.JexlEngineFactory;
+import com.tcs.fincore.ReportBuilder.util.GraphUtils;
+import lombok.Setter;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.jexl3.*;
+import org.springframework.stereotype.Service;
 
-@Data
-public class ReportTemplate {
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
-    private TemplateMeta templateMeta;
-    private ReportMeta reportMeta;
-    private ReportData reportData;
+/**
+ * High-performance CalculationService.
+ * Optimizations: Lazy JexlContext, Expression Caching, Compiled Regex, Branch Prediction improvements.
+ */
+@Slf4j
+@Service
+public class CalculationService {
 
-    // NEW: Global Parameter Definitions
-    // Defines input requirements and derived calculation logic
-    private List<GlobalParamDef> globalParams;
+    // Pre-compiled patterns
+    private static final String CELL_REF_REGEX_STR = "cell_R__[A-Za-z0-9]+_C__[A-Za-z0-9]+";
+    private static final Pattern CELL_REF_PATTERN = Pattern.compile(CELL_REF_REGEX_STR);
 
-    @Data
-    public static class TemplateMeta {
-        private String templateId;
-        private String version;
-        private String description;
-        private String pageSize;
-        private String pageOrientation;
+    // Optimization: Cache parsed JEXL expressions to avoid parsing overhead on every cell
+    private final Map<String, JexlExpression> expressionCache = new ConcurrentHashMap<>();
+
+    private final JexlEngine jexl;
+
+    public CalculationService(JexlEngineFactory jexlEngineFactory) {
+        this.jexl = jexlEngineFactory.createCalculationEngine(new SafeArithmetic(true));
     }
 
-    @Data
-    public static class ReportMeta {
-        private String reportName;
-        private String reportId;
-        private List<Map<String, Object>> extras;
+    public Map<String, Object> calculate(ReportTemplate template, Map<String, Object> dbResultsInput) {
+        final Map<String, Object> dbResults = dbResultsInput == null ? Map.of() : dbResultsInput;
+
+        log.debug("CalculationService starting (dbResultsCount={})", dbResults.size());
+
+        // Use appropriate initial capacity to prevent resizing
+        int estimatedSize = (template.getReportData() != null && template.getReportData().getRows() != null)
+                ? template.getReportData().getRows().size() * 10
+                : 100;
+        Map<String, Object> computed = new HashMap<>(estimatedSize);
+
+        // 1. Seed TEXT and DB_* cells (Single Pass)
+        if (template.getReportData() != null && template.getReportData().getRows() != null) {
+            for (ReportTemplate.Row row : template.getReportData().getRows()) {
+                if (row.getCells() == null) continue;
+
+                for (ReportTemplate.Cell cell : row.getCells()) {
+                    if (cell == null || cell.getId() == null) continue;
+
+                    String type = cell.getType(); // Avoid toUpperCase if possible, or assume standard casing
+
+                    // Fast path for TEXT
+                    if (type == null || "TEXT".equalsIgnoreCase(type)) {
+                        computed.put(cell.getId(), cell.getValue() == null ? "" : cell.getValue());
+                        continue;
+                    }
+
+                    if (type.startsWith("DB_")) {
+                        Object dbVal = dbResults.get(cell.getId());
+                        if (dbVal instanceof String s && s.startsWith("ERROR:")) {
+                            // Log only once per run or use debug to avoid I/O flooding
+                            if (log.isDebugEnabled()) log.debug("DB cell error: {}", cell.getId());
+//                            computed.put(cell.getId(), 0d);
+                            computed.put(cell.getId(), "");
+                        } else {
+//                            computed.put(cell.getId(), dbVal == null ? 0d : dbVal);
+                            computed.put(cell.getId(), dbVal == null ? "" : dbVal);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Collect formula cells & dependencies
+        Map<String, ReportTemplate.Cell> formulaCells = new LinkedHashMap<>(estimatedSize / 2);
+        Map<String, Set<String>> deps = new HashMap<>(estimatedSize / 2);
+
+        if (template.getReportData() != null && template.getReportData().getRows() != null) {
+            for (ReportTemplate.Row row : template.getReportData().getRows()) {
+                if (row.getCells() == null) continue;
+
+                for (ReportTemplate.Cell cell : row.getCells()) {
+                    if (cell == null || cell.getId() == null) continue;
+                    if (!"FORMULA".equalsIgnoreCase(cell.getType())) continue;
+
+                    formulaCells.put(cell.getId(), cell);
+                    Set<String> depSet = new HashSet<>();
+
+                    // Optimized Variable Parsing
+                    if (cell.getVariables() != null && !cell.getVariables().isEmpty()) {
+                        extractVariableDependencies(cell.getVariables(), depSet);
+                    }
+
+                    // Optimized Expression Parsing
+                    if (cell.getExpression() != null) {
+                        Matcher m = CELL_REF_PATTERN.matcher(cell.getExpression());
+                        while (m.find()) {
+                            depSet.add(m.group());
+                        }
+                    }
+                    deps.put(cell.getId(), depSet);
+                }
+            }
+        }
+
+        // 3. Topological Sort (Consider caching this result if Template ID is available)
+//        List<String> evalOrder = topoSort(deps);
+        List<String> evalOrder = GraphUtils.sort(deps);
+        // 4. Evaluate formulas using Lazy Context
+        // Re-use a single context object to avoid object churn
+        LazyCalculationContext context = new LazyCalculationContext(computed, dbResults);
+
+        int successCount = 0;
+        int failureCount = 0;
+
+        for (String cid : evalOrder) {
+            ReportTemplate.Cell cell = formulaCells.get(cid);
+            if (cell == null) continue;
+
+            try {
+                // Update context for current cell scope
+                context.setCurrentCell(cell);
+
+                Object val = evaluateFast(cell, context);
+                Object result = safeNumericOrOriginal(val);
+//                if(result instanceof String && ((String) result).trim().isEmpty()){
+//                    result = 0d;
+//                }
+                computed.put(cid, result);
+                successCount++;
+
+            } catch (RuntimeException ex) {
+                failureCount++;
+                log.error("Formula failed [{}]: expr='{}' err={}", cid, cell.getExpression(), ex.getMessage());
+                computed.put(cid, 0d);
+            }
+        }
+
+        log.debug("Calc finished: {} success, {} failed", successCount, failureCount);
+        return computed;
     }
 
-    @Data
-    public static class ReportData {
-        private List<ColumnDefinition> columns;
-        private List<Row> rows;
+    private void extractVariableDependencies(Map<String, Object> variables, Set<String> depSet) {
+        variables.forEach((k, v) -> {
+            if (v instanceof Map) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> vm = (Map<String, Object>) v;
+                // Fast check for type without conversion overhead
+                Object typeObj = vm.get("type");
+                if (typeObj instanceof String && "CELL_REF".equalsIgnoreCase((String) typeObj)) {
+                    Object ref = vm.get("ref");
+                    if (ref instanceof String s && CELL_REF_PATTERN.matcher(s).matches()) {
+                        depSet.add(s);
+                    }
+                }
+            } else if (v instanceof String s) {
+                if (CELL_REF_PATTERN.matcher(s).matches()) {
+                    depSet.add(s);
+                }
+            }
+        });
     }
 
-    @Data
-    public static class GlobalParamDef {
-        private String name;           // e.g., "BRANCH_NAME"
-        private String dataType;       // STRING, NUMBER, DATE, BOOLEAN
-        private String label;
+    private Object evaluateFast(ReportTemplate.Cell cell, LazyCalculationContext context) {
+        String expr = cell.getExpression();
+        if (expr == null || expr.isEmpty()) return "";
 
-        // NEW: Mode of execution
-        private ParamMode mode;        // INPUT, EXPRESSION, QUERY
+        // Retrieve from cache or parse and cache
+        JexlExpression jexlExpr = expressionCache.computeIfAbsent(expr, jexl::createExpression);
 
-        // For INPUT
-        private Object defaultValue;
-        private boolean required;
-
-        // For EXPRESSION
-        private String expression;     // e.g., "#{DateUtils.addDays(G.REPORT_DATE, -1)}"
-
-        // For QUERY
-        private ParamDataSource source; // DB Config
+        return jexlExpr.evaluate(context);
     }
 
-    public enum ParamMode {
-        INPUT,          // Provided by user or defaults
-        EXPRESSION,     // Calculated using JEXL
-        QUERY           // Fetched from Database
-    }
 
-    @Data
-    public static class ParamDataSource {
-        private String type;           // DB_VALUE, DB_SUM, etc.
-        private String table;
-        private String column;
-        // Filters: Map<ColumnName, List<Condition>>
-        private Map<String, Object> filters;
-    }
+    /**
+     * Optimized Helper: avoids throwing exceptions for control flow.
+     */
+    private Object safeNumericOrOriginal(Object v) {
+        if (v == null) return 0d;
 
-    @Data
-    public static class ColumnDefinition {
-        private String id;
-        private String name;
-        private Map<String, Object> format;
+        // 1. Handle Numbers (JEXL often returns Double or BigDecimal)
+        if (v instanceof Number n) {
+            double d = n.doubleValue();
+            // Normalize negative zero (-0.0) to positive zero (0.0)
+            // In Java, -0.0 == 0.0 returns true, so this resets the sign bit.
+            return (d == 0.0) ? 0.0 : d;
+        }
 
-        // NEW: Support for the JSON structure provided
-        // "templateColumnFilters": [ { "tableName": "...", "filters": {...} } ]
-        @JsonProperty("templateColumnFilters")
-        private List<TemplateColumnFilter> templateColumnFilters;
+        if (v instanceof String s) {
+            if (s.isEmpty()) return 0d;
+            if (s.startsWith("ERROR:") || s.equalsIgnoreCase("null")) return 0d;
+
+            // Fast path: check if simple integer/double string to avoid heavy clean-up
+            try {
+                // Optimization: Try parsing directly first (fastest for clean data)
+                double d = Double.parseDouble(s);
+                // FIX: Normalize negative zero here as well
+                return (d == 0.0) ? 0.0 : d;
+            } catch (NumberFormatException e) {
+                // Fallback: clean characters
+                try {
+                    String cleaned = s.replace(",", "").replace("$", "").replace("₹", "").trim();
+                    if (cleaned.isEmpty()) return 0d;
+
+                    double d = Double.parseDouble(cleaned);
+                    return (d == 0.0) ? 0.0 : d;
+                } catch (NumberFormatException finalEx) {
+                    return 0d;
+                }
+            }
+        }
+        return 0d;
     }
 
     /**
-     * NEW: Inner class to map the specific filter structure
+     * Custom Arithmetic to handle Division by Zero gracefully.
+     * Returns 0.0 instead of throwing ArithmeticException.
      */
-    @Data
-    public static class TemplateColumnFilter {
-        private String tableName;
+    public static class SafeArithmetic extends JexlArithmetic {
+        public SafeArithmetic(boolean strict) {
+            super(strict);
+        }
 
-        // Maps Column Name -> List of Conditions (e.g., "BALANCE": [{op:">", value:"0"}])
-        private Map<String, Object> filters;
+        @Override
+        public Object divide(Object left, Object right) {
+            // Check if denominator is effectively zero
+            if (right instanceof Number && ((Number) right).doubleValue() == 0.0) {
+                return 0.0d;
+            }
+            // Fallback to standard logic for non-zero denominators
+            return super.divide(left, right);
+        }
     }
 
-    @Data
-    public static class Row {
-        private String id;
-        private String rowType;
-        private List<Cell> cells;
-        private Map<String, Object> dynamicConfig;
+    /**
+     * Inner Class: Custom JexlContext.
+     * PERFORMANCE CRITICAL: Reads directly from maps. Zero copying.
+     */
+    private class LazyCalculationContext implements JexlContext {
+        private final Map<String, Object> computed;
+        private final Map<String, Object> dbResults;
+        @Setter
+        private ReportTemplate.Cell currentCell;
+
+        public LazyCalculationContext(Map<String, Object> computed, Map<String, Object> dbResults) {
+            this.computed = computed;
+            this.dbResults = dbResults;
+        }
+
+        @Override
+        public Object get(String name) {
+            // 1. Check Computed cells (Most common)
+            if (computed.containsKey(name)) {
+                return safeNumericOrOriginal(computed.get(name));
+            }
+
+            // 2. Check Local Variables defined in Cell
+            if (currentCell != null && currentCell.getVariables() != null) {
+                Object varVal = currentCell.getVariables().get(name);
+                if (varVal != null) {
+                    return resolveVariable(name, varVal);
+                }
+            }
+
+            // 3. Fallback / Math namespace handled by JEXL engine
+            return null;
+        }
+
+        private Object resolveVariable(String varName, Object varVal) {
+            if (varVal instanceof Map) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> vm = (Map<String, Object>) varVal;
+                String vType = (String) vm.get("type"); // assume correct type to avoid casting overhead
+
+                if ("CELL_REF".equals(vType) || (vType != null && "CELL_REF".equalsIgnoreCase(vType))) {
+                    return safeNumericOrOriginal(computed.get(vm.get("ref")));
+                }
+                else if (vType != null && vType.startsWith("DB_")) {
+                    // Reconstruct ID logic
+                    String specId = currentCell.getId() + "::var::" + varName;
+                    return safeNumericOrOriginal(dbResults.get(specId));
+                }
+                else if ("CONST".equals(vType)) {
+                    return vm.get("value");
+                }
+            }
+            else if (varVal instanceof String s) {
+                if (CELL_REF_PATTERN.matcher(s).matches()) {
+                    return safeNumericOrOriginal(computed.get(s));
+                }
+                return s;
+            }
+            return varVal;
+        }
+
+        @Override
+        public void set(String name, Object value) {
+            // Read-only context for formulas usually, but if needed:
+            computed.put(name, value);
+        }
+
+        @Override
+        public boolean has(String name) {
+            return computed.containsKey(name) ||
+                    (currentCell != null && currentCell.getVariables() != null && currentCell.getVariables().containsKey(name));
+        }
     }
 
-    @Data
-    public static class Cell {
-        private String id;
-        private String type;
-        private Object value;
-        private String expression;
-        private Map<String, Object> variables;
-        private Map<String, Object> source;
-        private Map<String, Object> render;
+    // Standard TopoSort (remains mostly same, just slight clean up)
+    private List<String> topoSort(Map<String, Set<String>> deps) {
+        // Optimized to use adjacency list directly to avoid building large intermediate sets
+        Map<String, Integer> indeg = new HashMap<>();
+        // Ensure all keys exist
+        deps.keySet().forEach(k -> indeg.put(k, 0));
+
+        Map<String, List<String>> adj = new HashMap<>(); // List is faster than Set for iteration
+
+        for (Map.Entry<String, Set<String>> entry : deps.entrySet()) {
+            String u = entry.getKey();
+            for (String v : entry.getValue()) {
+                if (deps.containsKey(v)) { // Only care if dependency is a formula
+                    adj.computeIfAbsent(v, k -> new ArrayList<>()).add(u);
+                    indeg.merge(u, 1, Integer::sum);
+                }
+            }
+        }
+
+        Deque<String> queue = new ArrayDeque<>();
+        indeg.forEach((k, v) -> { if (v == 0) queue.add(k); });
+
+        List<String> result = new ArrayList<>(deps.size());
+        while (!queue.isEmpty()) {
+            String u = queue.poll();
+            result.add(u);
+
+            if (adj.containsKey(u)) {
+                for (String v : adj.get(u)) {
+                    int newDeg = indeg.get(v) - 1;
+                    indeg.put(v, newDeg);
+                    if (newDeg == 0) queue.add(v);
+                }
+            }
+        }
+
+        if (result.size() != deps.size()) {
+            throw new ValidationException("Circular dependency detected");
+        }
+        return result;
     }
 }
-package com.tcs.fincore.ReportBuilder.model;
+db:
+package com.tcs.fincore.ReportBuilder.service.db;
 
-import lombok.Data;
-
-import java.util.Map;
-
-/**
- * Request used by "viewer" to generate a report.
- */
-@Data
-public class ReportViewRequest {
-    private String reportId;             // REPORT_ID in RB_REPORT_TEMPLATE
-    private String templateId;           // TEMPLATE_ID in RB_REPORT_TEMPLATE
-    private String variantCode;          // WHOLE_BANK, BRANCH_WISE, etc.
-    private Map<String, Object> params;  // paramName -> value (branchCode, reportDate, etc.)
-}
-package com.tcs.fincore.ReportBuilder.model;
-
-import com.tcs.fincore.ReportBuilder.model.variant.ReportVariant;
-import lombok.Data;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec;
 
 import java.util.List;
+import java.util.Map;
 
-/**
- * Request used by "maker" to save a template + its variants.
- */
-@Data
-public class TemplateSaveRequest {
-    private ReportTemplate template;         // existing full template
-    private List<ReportVariant> variants;    // variant + params + rules
+public interface DbResolver {
+    /**
+     * Resolve a spec and return the query result.
+     *
+     * @param spec the data source spec (type, table, column, filters etc.)
+     * @return result object (Number/String/List/whatever the spec type implies)
+     */
+    Object resolve(DataSourceSpec spec);
 }
-repository folder:
-package com.tcs.fincore.ReportBuilder.repository;
+package com.tcs.fincore.ReportBuilder.service.db;
 
 import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec;
+import com.tcs.fincore.ReportBuilder.util.FilterSqlBuilder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 @Slf4j
 @Repository
 @RequiredArgsConstructor
-public class ETLDateRepository {
+public class DbResolverImpl implements DbResolver {
+
     private final NamedParameterJdbcTemplate jdbc;
 
-    public String resolveFromEtlDateTable() {
+    @Override
+    public Object resolve(DataSourceSpec spec) {
+        // Validation
+        FilterSqlBuilder.validateIdentifier(spec.getTable());
+        FilterSqlBuilder.validateIdentifier(spec.getColumn());
+
+        Map<String, Object> params = new HashMap<>();
+        StringBuilder where = new StringBuilder(" WHERE 1=1 ");
+
+        // Build filters
+        FilterSqlBuilder.appendFilters(where, params, spec.getFilters());
+
         try {
-            String fallbackEtlDateQuery = "SELECT MAX(ETL_DATE) FROM FINCORE_DATE";
-            Object raw = jdbc.getJdbcTemplate().queryForObject(fallbackEtlDateQuery, Object.class);
-//            return toLocalDate(raw).orElseThrow(() ->
-//                    new ValidationException("ETL date query returned a value that could not be parsed as date."));
-            return raw != null ? raw.toString() : null;
-        } catch (RuntimeException e) {
-            throw new ValidationException(
-                    "Unable to resolve report storage date from payload or FINCORE_ETL_DATE fallback query.", e);
+            // Log the attempt (Debug level to avoid flooding unless enabled)
+            if (log.isDebugEnabled()) {
+                log.debug("Resolve Spec: [{}] Table: [{}] Column: [{}] Filters: {}",
+                        spec.getSpecId(), spec.getTable(), spec.getColumn(), params);
+            }
+
+            return switch (spec.getType()) {
+                case DB_SUM -> {
+                    String sql = "SELECT COALESCE(SUM(" + spec.getColumn() + "),0) FROM " +
+                            spec.getTable() + where;
+
+                    if (log.isDebugEnabled()) log.debug("SQL: {} | Params: {}", sql, params);
+
+                    Number res = jdbc.queryForObject(sql, params, Number.class);
+                    yield res == null ? 0.0 : res.doubleValue();
+                }
+                case DB_COUNT -> {
+                    String sql = "SELECT COUNT(" + spec.getColumn() + ") FROM " +
+                            spec.getTable() + where;
+                    Number res = jdbc.queryForObject(sql, params, Number.class);
+                    yield res == null ? 0L : res.longValue();
+                }
+                case DB_AVG -> {
+                    String sql = "SELECT COALESCE(AVG(" + spec.getColumn() + "),0) FROM " +
+                            spec.getTable() + where;
+                    Number res = jdbc.queryForObject(sql, params, Number.class);
+                    yield res == null ? 0.0 : res.doubleValue();
+                }
+                case DB_MIN -> {
+                    String sql = "SELECT MIN(" + spec.getColumn() + ") FROM " +
+                            spec.getTable() + where;
+                    yield jdbc.queryForObject(sql, params, Object.class);
+                }
+                case DB_MAX -> {
+                    String sql = "SELECT MAX(" + spec.getColumn() + ") FROM " +
+                            spec.getTable() + where;
+                    yield jdbc.queryForObject(sql, params, Object.class);
+                }
+                case DB_TEXT, DB_DATE, DB_VALUE -> {
+                    String sql = "SELECT " + spec.getColumn() +
+                            " FROM " + spec.getTable() + where;
+
+                    if (log.isDebugEnabled()) log.debug("SQL: {} | Params: {}", sql, params);
+
+                    // FIX: Reverted to standard queryForList.
+                    // The 'protected access' error happened because we tried to access internal Spring methods.
+                    // Since we validate rows.size() > 1 below, fetching all rows (likely just 1) is safe.
+                    List<Map<String, Object>> rows = jdbc.queryForList(sql, params);
+
+                    if (rows.isEmpty()) {
+                        yield null;
+                    }
+                    if (rows.size() > 1) {
+                        throw new ValidationException("DB query returned multiple rows (" + rows.size() + ") for spec " +
+                                spec.getSpecId());
+                    }
+                    // Extract value from the first row map
+                    Object value = rows.get(0).get(spec.getColumn());
+                    yield value == null ? "" : value;
+                }
+            };
+        } catch (ValidationException ve) {
+            log.error("DB validation error for spec {}: {}", spec.getSpecId(), ve.getMessage());
+            throw ve;
+        } catch (EmptyResultDataAccessException er) {
+            return null;
+        } catch (RuntimeException ex) {
+            log.error("DB query failed for spec {}: {} SQL: {}", spec.getSpecId(), ex.getMessage(), where);
+            throw new ValidationException("DB error: " + ex.getMessage(), ex);
         }
     }
 }
-package com.tcs.fincore.ReportBuilder.repository;
+export:
+package com.tcs.fincore.ReportBuilder.service.export;
 
-import com.tcs.fincore.ReportBuilder.exception.InfrastructureException;
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
+import com.tcs.fincore.ReportBuilder.service.format.FormatUtils;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.streaming.SXSSFWorkbook;
+import org.springframework.stereotype.Service;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.*;
+
+@Slf4j
+@Service
+public class ExcelService implements ReportExporter {
+
+    private static final String BANK_NAME = "STATE BANK OF INDIA";
+
+    @Override
+    public boolean supports(String formatType) {
+        return "xlsx".equalsIgnoreCase(formatType);
+    }
+
+    @Override
+    public String getMediaType() {
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    }
+
+    @Override
+    public String getFileExtension() {
+        return ".xlsx";
+    }
+
+    @Override
+    public byte[] generate(ExportModel model) {
+        try (SXSSFWorkbook workbook = new SXSSFWorkbook(100);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+
+            Sheet sheet = workbook.createSheet(sanitizeSheetName(model.getTitle()));
+
+            // Styles
+            CellStyle bankHeaderStyle = createBankHeaderStyle(workbook);
+            CellStyle reportTitleStyle = createReportTitleStyle(workbook);
+            CellStyle headerStyle = createHeaderStyle(workbook);
+            CellStyle dataStyle = workbook.createCellStyle();
+            Map<String, CellStyle> numericStyleCache = new HashMap<>();
+
+            int rowIndex = 0;
+
+            // 1. Bank Name Header (Centered, Bold, Large)
+            Row bankRow = sheet.createRow(rowIndex++);
+            Cell bankCell = bankRow.createCell(0);
+            bankCell.setCellValue(BANK_NAME);
+            bankCell.setCellStyle(bankHeaderStyle);
+
+            // Merge across all columns
+            int lastColIndex = model.getColumns() != null ? model.getColumns().size() - 1 : 0;
+            if (lastColIndex > 0) {
+                sheet.addMergedRegion(new CellRangeAddress(rowIndex - 1, rowIndex - 1, 0, lastColIndex));
+            }
+
+            // 2. Report Title (Centered, below bank name)
+            if (model.getTitle() != null && !model.getTitle().isBlank()) {
+                Row titleRow = sheet.createRow(rowIndex++);
+                Cell titleCell = titleRow.createCell(0);
+                titleCell.setCellValue(model.getTitle());
+                titleCell.setCellStyle(reportTitleStyle);
+
+                if (lastColIndex > 0) {
+                    sheet.addMergedRegion(new CellRangeAddress(rowIndex - 1, rowIndex - 1, 0, lastColIndex));
+                }
+            }
+
+            // Spacer
+            rowIndex++;
+
+            // 3. Metadata / Extras
+            if (model.getHeadingContent() != null) {
+                for (Map<String, Object> meta : model.getHeadingContent()) {
+                    Row row = sheet.createRow(rowIndex++);
+                    row.createCell(0).setCellValue(meta.get("name").toString());
+                    row.createCell(1).setCellValue(meta.get("value").toString());
+                }
+                rowIndex++; // spacer
+            }
+
+            // 4. Column Headers
+            Row headerRow = sheet.createRow(rowIndex++);
+            List<ExportModel.Column> columns = model.getColumns();
+            if (columns != null) {
+                for (int i = 0; i < columns.size(); i++) {
+                    Cell cell = headerRow.createCell(i);
+                    cell.setCellValue(columns.get(i).getName());
+                    cell.setCellStyle(headerStyle);
+                    sheet.setColumnWidth(i, 15 * 256);
+                }
+            }
+
+            // 5. Data Rows
+            if (model.getRows() != null) {
+                RowSpanState rowSpanState = new RowSpanState(columns == null ? 0 : columns.size());
+
+                for (ExportModel.Row exportRow : model.getRows()) {
+                    Row row = sheet.createRow(rowIndex++);
+                    renderRow(sheet, row, exportRow, columns, rowSpanState, workbook, numericStyleCache);
+                }
+            }
+
+            workbook.write(baos);
+            log.debug("Excel generation completed: {} bytes", baos.size());
+            return baos.toByteArray();
+
+        } catch (IOException e) {
+            log.error("Excel generation failed for report: {}", model.getTitle(), e);
+            throw new RuntimeException("Excel generation failed: " + e.getMessage(), e);
+        }
+    }
+
+    private CellStyle createBankHeaderStyle(Workbook wb) {
+        CellStyle style = wb.createCellStyle();
+        Font font = wb.createFont();
+        font.setBold(true);
+        font.setFontHeightInPoints((short) 14);
+        style.setFont(font);
+        style.setAlignment(HorizontalAlignment.CENTER);
+        style.setVerticalAlignment(VerticalAlignment.CENTER);
+        return style;
+    }
+
+    private CellStyle createReportTitleStyle(Workbook wb) {
+        CellStyle style = wb.createCellStyle();
+        Font font = wb.createFont();
+        font.setBold(false);
+        font.setFontHeightInPoints((short) 11);
+        style.setFont(font);
+        style.setAlignment(HorizontalAlignment.CENTER);
+        style.setVerticalAlignment(VerticalAlignment.CENTER);
+        return style;
+    }
+
+    private void renderRow(Sheet sheet, Row row, ExportModel.Row exportRow,
+                           List<ExportModel.Column> cols, RowSpanState rowSpanState,
+                           Workbook wb, Map<String, CellStyle> styleCache) {
+
+        List<Object> rawCells = exportRow.getCells();
+        if (rawCells == null) rawCells = Collections.emptyList();
+
+        int colCount = cols.size();
+        int currentCol = 0;
+        int rawIndex = 0;
+
+        while (currentCol < colCount) {
+            if (rowSpanState.isCovered(currentCol)) {
+                rowSpanState.consume(currentCol);
+                currentCol++;
+                continue;
+            }
+
+            Object raw = rawIndex < rawCells.size() ? rawCells.get(rawIndex) : null;
+            rawIndex++;
+
+            CellSpec s = parseCellSpec(raw, cols.get(currentCol));
+
+            int effectiveColspan = Math.min(s.colspan, colCount - currentCol);
+
+            Cell cell = row.createCell(currentCol);
+            setCellValue(cell, s.value, s.format, wb, styleCache);
+
+            if (s.rowspan > 1 || effectiveColspan > 1) {
+                int firstRow = row.getRowNum();
+                int lastRow = firstRow + s.rowspan - 1;
+                int firstCol = currentCol;
+                int lastCol = currentCol + effectiveColspan - 1;
+
+                try {
+                    sheet.addMergedRegion(new CellRangeAddress(firstRow, lastRow, firstCol, lastCol));
+                } catch (IllegalStateException e) {
+                    log.warn("Failed to merge cells [{},{}]->[{},{}]: {}",
+                            firstRow, firstCol, lastRow, lastCol, e.getMessage());
+                }
+
+                if (s.rowspan > 1) {
+                    rowSpanState.addSpan(currentCol, effectiveColspan, s.rowspan - 1);
+                }
+            }
+
+            currentCol += effectiveColspan;
+        }
+    }
+
+    private void setCellValue(Cell cell, Object value, Map<String, Object> format,
+                              Workbook wb, Map<String, CellStyle> styleCache) {
+        if (value == null) {
+            cell.setCellValue("");
+            return;
+        }
+
+        String type = format == null ? "text" : String.valueOf(format.getOrDefault("type", "text"));
+
+        if (value instanceof Number n) {
+            cell.setCellValue(n.doubleValue());
+
+            if ("currency".equalsIgnoreCase(type) || "number".equalsIgnoreCase(type)) {
+                int decimals = format != null ?
+                        ((Number) format.getOrDefault("decimals", 2)).intValue() : 2;
+                String cacheKey = type + "_" + decimals;
+
+                CellStyle style = styleCache.computeIfAbsent(cacheKey, k -> {
+                    CellStyle s = wb.createCellStyle();
+                    DataFormat df = wb.createDataFormat();
+                    String pattern = "#,##0" + (decimals > 0 ? "." + "0".repeat(decimals) : "");
+                    s.setDataFormat(df.getFormat(pattern));
+                    return s;
+                });
+
+                cell.setCellStyle(style);
+            }
+        } else {
+            try {
+                String text = FormatUtils.format(value, format);
+                cell.setCellValue(text);
+            } catch (RuntimeException e) {
+                log.warn("Failed to format value '{}', using toString(): {}", value, e.getMessage());
+                cell.setCellValue(String.valueOf(value));
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private CellSpec parseCellSpec(Object raw, ExportModel.Column columnMeta) {
+        CellSpec s = new CellSpec();
+        s.format = columnMeta == null ? Map.of() : columnMeta.getFormat();
+
+        if (raw instanceof Map<?, ?> m) {
+            s.value = m.get("value");
+            Number cs = (Number) m.get("colspan");
+            if (cs != null && cs.intValue() > 0) s.colspan = cs.intValue();
+            Number rs = (Number) m.get("rowspan");
+            if (rs != null && rs.intValue() > 0) s.rowspan = rs.intValue();
+            if (m.containsKey("format")) s.format = (Map<String, Object>) m.get("format");
+        } else {
+            s.value = raw;
+        }
+        return s;
+    }
+
+    private CellStyle createHeaderStyle(Workbook wb) {
+        CellStyle style = wb.createCellStyle();
+        Font font = wb.createFont();
+        font.setBold(true);
+        style.setFont(font);
+        style.setFillForegroundColor(IndexedColors.GREY_25_PERCENT.getIndex());
+        style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+        style.setAlignment(HorizontalAlignment.CENTER);
+        style.setVerticalAlignment(VerticalAlignment.CENTER);
+        return style;
+    }
+
+    private String sanitizeSheetName(String name) {
+        if (name == null || name.isBlank()) return "Report";
+        return name.replaceAll("[\\\\/*?:\\[\\]]", "").substring(0, Math.min(name.length(), 31));
+    }
+
+    private static class CellSpec {
+        Object value;
+        int colspan = 1;
+        int rowspan = 1;
+        Map<String, Object> format;
+    }
+
+    private static class RowSpanState {
+        private final int[] remaining;
+
+        RowSpanState(int colCount) {
+            this.remaining = new int[colCount];
+        }
+
+        boolean isCovered(int colIndex) {
+            return colIndex < remaining.length && remaining[colIndex] > 0;
+        }
+
+        void consume(int colIndex) {
+            if (colIndex < remaining.length && remaining[colIndex] > 0) {
+                remaining[colIndex]--;
+            }
+        }
+
+        void addSpan(int startCol, int colspan, int rows) {
+            for (int i = 0; i < colspan && (startCol + i) < remaining.length; i++) {
+                remaining[startCol + i] = Math.max(remaining[startCol + i], rows);
+            }
+        }
+    }
+}
+package com.tcs.fincore.ReportBuilder.service.export;
+
 import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Component;
+
+import java.util.List;
+
+@Component
+@RequiredArgsConstructor
+public class ExporterFactory {
+
+    private final List<ReportExporter> exporters;
+
+    public ReportExporter getExporter(String formatType) {
+        return exporters.stream()
+                .filter(e -> e.supports(formatType))
+                .findFirst()
+                .orElseThrow(() -> new ValidationException("Unsupported report format: " + formatType));
+    }
+}
+package com.tcs.fincore.ReportBuilder.service.export;
+
+import org.openpdf.text.*;
+import org.openpdf.text.pdf.*;
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
+import com.tcs.fincore.ReportBuilder.service.format.FormatUtils;
+import jakarta.annotation.PostConstruct;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import java.awt.Color;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.*;
+import java.util.List;
+
+/**
+ * Production-grade PDF Exporter using OpenPDF.
+ * Features:
+ * - Dynamic Header Height Calculation (prevents body overlap).
+ * - Repeating Header on every page (Logo, Title, Metadata).
+ * - Smart Metadata Grid (4-column layout with auto-wrapping for long values).
+ * - Row/Colspan support for data tables.
+ */
+@Slf4j
+@Service
+public class PdfService implements ReportExporter {
+
+    private static final String FONT_NAME = FontFactory.HELVETICA;
+    private static final Color HEADER_BG_COLOR = new Color(220, 220, 220);
+    private static final String BANK_NAME = "State Bank of India";
+
+    // Threshold for switching a metadata value from shared row to full row
+    private static final int META_CHAR_THRESHOLD = 35;
+
+    // 1. Inject the path from properties (Default to classpath)
+    @Value("${report.logo.path:classpath:images/sbi-logo.png}")
+    private String configuredLogoPath;
+
+    // 2. Cache the actual Image object, not just the path
+    private Image cachedLogoImage;
+
+    @PostConstruct
+    public void init() {
+        // Load the image ONCE when the application starts
+        this.cachedLogoImage = loadLogo(configuredLogoPath);
+    }
+
+    private Image loadLogo(String path) {
+        if (path == null || path.isBlank()) return null;
+        try {
+            Image img;
+            if (path.startsWith("classpath:")) {
+                String resourceName = path.substring("classpath:".length());
+                java.net.URL url = getClass().getClassLoader().getResource(resourceName);
+                if (url == null) {
+                    log.error("Logo resource not found on classpath: '{}'. "
+                            + "Add the file to src/main/resources/{} or override "
+                            + "report.logo.path in application properties. "
+                            + "PDFs will be generated without the logo.", resourceName, resourceName);
+                    return null;
+                }
+                img = Image.getInstance(url);
+            } else {
+                // External file-system path (e.g. file:/opt/assets/logo.png)
+                img = Image.getInstance(path);
+            }
+            img.scaleAbsolute(50f, 17f);
+            log.info("Logo loaded successfully from: {}", path);
+            return img;
+        } catch (IOException | RuntimeException e) {
+            // Non-fatal: application continues, PDFs render without the logo.
+            log.error("Failed to load logo from '{}': {}. PDFs will be generated without the logo.",
+                    path, e.getMessage(), e);
+            return null;
+        }
+    }
+
+    @Override
+    public boolean supports(String formatType) {
+        return "pdf".equalsIgnoreCase(formatType);
+    }
+
+    @Override
+    public String getMediaType() {
+        return "application/pdf";
+    }
+
+    @Override
+    public String getFileExtension() {
+        return ".pdf";
+    }
+
+    @Override
+    public byte[] generate(ExportModel model) {
+        Objects.requireNonNull(model, "ExportModel cannot be null");
+        log.debug("PDF generate start: title='{}'", model.getTitle());
+
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+
+            // 1. Resolve Page Size
+            Rectangle pageSize = resolvePageSize(model.getPageSize(), model.getPageOrientation());
+
+            // 2. Calculate Dynamic Top Margin
+            float dynamicTopMargin = calculateDynamicHeaderMargin(model.getHeadingContent());
+
+            // 3. Create Document with Dynamic Margin
+            Document document = new Document(pageSize, 18f, 12f, dynamicTopMargin, 40f);
+
+            PdfWriter writer = PdfWriter.getInstance(document, baos);
+
+            Image logoForThisReport = (this.cachedLogoImage != null) ?
+                    Image.getInstance(this.cachedLogoImage) : null;
+
+            // 4. Register Page Event
+            writer.setPageEvent(new HeaderFooterPageEvent(
+                    logoForThisReport,
+                    model.getTitle(),
+                    model.getHeadingContent()
+            ));
+
+            document.open();
+
+            // 5. Validate Columns
+            int colCount = model.getColumns() == null ? 0 : model.getColumns().size();
+            if (colCount == 0) {
+                document.add(new Paragraph("No columns defined", FontFactory.getFont(FONT_NAME, 10)));
+                document.close();
+                return baos.toByteArray();
+            }
+
+            // 6. Initialize Main Data Table
+            float[] colWidths = computeColumnWidths(model.getColumns());
+            PdfPTable table = new PdfPTable(colWidths);
+            table.setWidthPercentage(100);
+            table.setHeaderRows(1);
+
+            // 7. Render Table Headers
+            Font headerFont = FontFactory.getFont(FONT_NAME, 10f, Font.BOLD, Color.BLACK);
+            for (ExportModel.Column c : model.getColumns()) {
+                PdfPCell cell = new PdfPCell(new Phrase(c.getName() == null ? "" : c.getName(), headerFont));
+                cell.setBackgroundColor(HEADER_BG_COLOR);
+                cell.setHorizontalAlignment(Element.ALIGN_CENTER);
+                cell.setVerticalAlignment(Element.ALIGN_MIDDLE);
+                cell.setPadding(7f);
+                table.addCell(cell);
+            }
+
+            // 8. Render Data Rows
+            if (model.getRows() != null) {
+                RowSpanState rowSpanState = new RowSpanState(colCount);
+                Font bodyFont = FontFactory.getFont(FONT_NAME, 9f, Font.NORMAL, Color.BLACK);
+                Font bodyBoldFont = FontFactory.getFont(FONT_NAME, 9f, Font.BOLD, Color.BLACK);
+
+                for (ExportModel.Row row : model.getRows()) {
+                    renderRow(table, row, model.getColumns(), bodyFont, bodyBoldFont, rowSpanState);
+                }
+            }
+
+            document.add(table);
+            document.close();
+
+            return baos.toByteArray();
+
+        } catch (DocumentException | IOException ex) {
+            log.error("PDF generation failed", ex);
+            throw new RuntimeException("PDF generation failed: " + ex.getMessage(), ex);
+        }
+    }
+
+    private float calculateDynamicHeaderMargin(List<Map<String, Object>> metadata) {
+        float totalHeight = 80f;
+
+        if (metadata != null && !metadata.isEmpty()) {
+            totalHeight += 11f;
+
+            int rowCount = 0;
+            int itemsInCurrentRow = 0;
+
+            for (Map<String, Object> m : metadata) {
+                String value = String.valueOf(m.get("value"));
+                boolean isLongValue = value.length() > META_CHAR_THRESHOLD;
+
+                if (isLongValue) {
+                    if (itemsInCurrentRow > 0) {
+                        rowCount++;
+                        itemsInCurrentRow = 0;
+                    }
+                    rowCount++;
+                } else {
+                    itemsInCurrentRow++;
+                    if (itemsInCurrentRow == 2) {
+                        rowCount++;
+                        itemsInCurrentRow = 0;
+                    }
+                }
+            }
+            if (itemsInCurrentRow > 0) {
+                rowCount++;
+            }
+
+            float heightPerRow = 18f;
+            totalHeight += (rowCount * heightPerRow);
+        }
+
+        return totalHeight;
+    }
+
+    private static class HeaderFooterPageEvent extends PdfPageEventHelper {
+        private final Image logoImage;
+        private final String reportTitle;
+        private final List<Map<String, Object>> headingContent;
+
+        public HeaderFooterPageEvent(Image logoImage, String reportTitle, List<Map<String, Object>> headingContent) {
+            this.logoImage = logoImage;
+            this.reportTitle = reportTitle;
+            this.headingContent = headingContent;
+        }
+
+        @Override
+        public void onEndPage(PdfWriter writer, Document document) {
+            Rectangle pageSize = document.getPageSize();
+
+            PdfPTable headerTable = new PdfPTable(1);
+            headerTable.setTotalWidth(pageSize.getWidth() - document.leftMargin() - document.rightMargin());
+
+            try {
+                // --- 1. Logo Section ---
+                if (logoImage != null) {
+                    PdfPCell logoCell = new PdfPCell();
+                    Chunk logoChunk = new Chunk(logoImage, 0, 0, true);
+                    Paragraph logoPara = new Paragraph();
+                    logoPara.setAlignment(Element.ALIGN_CENTER);
+                    logoPara.add(logoChunk);
+
+                    logoCell.addElement(logoPara);
+                    logoCell.setBorder(Rectangle.NO_BORDER);
+                    logoCell.setPaddingBottom(1f);
+                    headerTable.addCell(logoCell);
+                }
+
+                // --- 2. Bank Name ---
+                Font bankFont = FontFactory.getFont(FONT_NAME, 14f, Font.BOLD, Color.BLACK);
+                PdfPCell bankCell = new PdfPCell(new Phrase(BANK_NAME, bankFont));
+                bankCell.setHorizontalAlignment(Element.ALIGN_CENTER);
+                bankCell.setBorder(Rectangle.NO_BORDER);
+                bankCell.setPaddingBottom(5f);
+                headerTable.addCell(bankCell);
+
+                // --- 3. Report Title ---
+                if (reportTitle != null && !reportTitle.isBlank()) {
+                    Font titleFont = FontFactory.getFont(FONT_NAME, 11f, Font.NORMAL, Color.BLACK);
+                    PdfPCell titleCell = new PdfPCell(new Phrase(reportTitle, titleFont));
+                    titleCell.setHorizontalAlignment(Element.ALIGN_CENTER);
+                    titleCell.setBorder(Rectangle.NO_BORDER);
+                    titleCell.setPaddingBottom(6f);
+                    headerTable.addCell(titleCell);
+                }
+
+                // --- 4. Metadata Grid ---
+                if (headingContent != null && !headingContent.isEmpty()) {
+
+                    float[] colWidths = new float[]{1.5f, 3.5f, 1.5f, 3.5f};
+                    PdfPTable metaTable = new PdfPTable(colWidths);
+                    metaTable.setWidthPercentage(100);
+
+                    Font metaLabelFont = FontFactory.getFont(FONT_NAME, 9, Font.BOLD, Color.DARK_GRAY);
+                    Font metaValueFont = FontFactory.getFont(FONT_NAME, 9, Font.NORMAL, Color.BLACK);
+
+                    int itemsInCurrentRow = 0;
+
+                    for (Map<String, Object> m : headingContent) {
+                        String name = String.valueOf(m.get("name"));
+                        String value = String.valueOf(m.get("value"));
+
+                        boolean isLongValue = value.length() > META_CHAR_THRESHOLD;
+
+                        if (isLongValue) {
+                            if (itemsInCurrentRow % 2 != 0) {
+                                addSimpleCell(metaTable, "", metaLabelFont, false);
+                                addSimpleCell(metaTable, "", metaValueFont, false);
+                                itemsInCurrentRow = 0;
+                            }
+
+                            addSimpleCell(metaTable, name, metaLabelFont, false);
+
+                            PdfPCell longCell = new PdfPCell(new Phrase(value, metaValueFont));
+                            longCell.setBorder(Rectangle.NO_BORDER);
+                            longCell.setPadding(2f);
+                            longCell.setColspan(3);
+                            metaTable.addCell(longCell);
+
+                            itemsInCurrentRow = 0;
+                        } else {
+                            addSimpleCell(metaTable, name, metaLabelFont, false);
+                            addSimpleCell(metaTable, value, metaValueFont, false);
+
+                            itemsInCurrentRow++;
+
+                            if (itemsInCurrentRow == 2) {
+                                itemsInCurrentRow = 0;
+                            }
+                        }
+                    }
+
+                    if (itemsInCurrentRow % 2 != 0) {
+                        addSimpleCell(metaTable, "", metaLabelFont, false);
+                        addSimpleCell(metaTable, "", metaValueFont, false);
+                    }
+
+                    PdfPCell metaWrapper = new PdfPCell(metaTable);
+                    metaWrapper.setBorder(Rectangle.NO_BORDER);
+                    metaWrapper.setPaddingTop(5f);
+                    metaWrapper.setPaddingBottom(6f);
+
+                    headerTable.addCell(metaWrapper);
+                }
+
+                headerTable.writeSelectedRows(0, -1,
+                        document.leftMargin(),
+                        pageSize.getHeight() - 14f,
+                        writer.getDirectContent());
+
+            } catch (RuntimeException e) {
+                log.error("Error creating header", e);
+            }
+
+            // --- Footer ---
+            try {
+                Font footerFont = FontFactory.getFont(FONT_NAME, 9f, Font.NORMAL, Color.DARK_GRAY);
+                Phrase pagePhrase = new Phrase("Page " + writer.getPageNumber(), footerFont);
+
+                ColumnText.showTextAligned(writer.getDirectContent(),
+                        Element.ALIGN_RIGHT,
+                        pagePhrase,
+                        pageSize.getWidth() - document.rightMargin(),
+                        document.bottomMargin() - 20f,
+                        0);
+            } catch (RuntimeException e) {
+                log.error("Error creating footer", e);
+            }
+        }
+
+        private void addSimpleCell(PdfPTable table, String text, Font font, boolean border) {
+            PdfPCell cell = new PdfPCell(new Phrase(text, font));
+            if (!border) cell.setBorder(Rectangle.NO_BORDER);
+            cell.setPadding(2f);
+            table.addCell(cell);
+        }
+    }
+
+    private void renderRow(PdfPTable table, ExportModel.Row row, List<ExportModel.Column> cols,
+                           Font fontRegular, Font fontBold, RowSpanState rowSpanState) {
+
+        List<Object> rawCells = row.getCells() != null ? row.getCells() : Collections.emptyList();
+        int colCount = cols.size();
+        int currentCol = 0;
+        int rawIndex = 0;
+
+        while (currentCol < colCount) {
+            if (rowSpanState.isCovered(currentCol)) {
+                rowSpanState.consume(currentCol);
+                currentCol++;
+                continue;
+            }
+
+            Object raw = rawIndex < rawCells.size() ? rawCells.get(rawIndex) : null;
+            rawIndex++;
+
+            CellSpec s = parseCellSpec(raw, cols.get(currentCol));
+            int effectiveColspan = Math.min(Math.max(1, s.colspan), colCount - currentCol);
+
+            for (int c = 1; c < effectiveColspan; c++) {
+                if (rowSpanState.isCovered(currentCol + c)) {
+                    effectiveColspan = c;
+                    break;
+                }
+            }
+
+            s.colspan = effectiveColspan;
+            addCellToTable(table, s, fontRegular, fontBold);
+
+            if (s.rowspan > 1) {
+                rowSpanState.addSpan(currentCol, effectiveColspan, s.rowspan - 1);
+            }
+            currentCol += effectiveColspan;
+        }
+    }
+
+    private void addCellToTable(PdfPTable table, CellSpec s, Font fontRegular, Font fontBold) {
+        String raw = (s.value == null || "null".equalsIgnoreCase(String.valueOf(s.value))) ? "" : String.valueOf(s.value);
+        String formattedValue = raw;
+        try {
+            formattedValue = FormatUtils.format(raw, s.format);
+        } catch (RuntimeException e) {
+            log.warn("Format error for value '{}'", raw);
+        }
+
+        PdfPCell cell = new PdfPCell(new Phrase(formattedValue, s.bold ? fontBold : fontRegular));
+        if (s.colspan > 1) cell.setColspan(s.colspan);
+        if (s.rowspan > 1) cell.setRowspan(s.rowspan);
+        cell.setHorizontalAlignment(s.align);
+        cell.setVerticalAlignment(Element.ALIGN_MIDDLE);
+        cell.setPadding(7f);
+        table.addCell(cell);
+    }
+
+    @SuppressWarnings("unchecked")
+    private CellSpec parseCellSpec(Object raw, ExportModel.Column columnMeta) {
+        CellSpec s = new CellSpec();
+        s.colspan = 1; s.rowspan = 1; s.bold = false;
+
+        String colAlign = (columnMeta != null && columnMeta.getFormat() != null)
+                ? String.valueOf(columnMeta.getFormat().getOrDefault("align", "LEFT")).toUpperCase()
+                : "LEFT";
+        s.align = "RIGHT".equals(colAlign) ? Element.ALIGN_RIGHT :
+                "CENTER".equals(colAlign) ? Element.ALIGN_CENTER : Element.ALIGN_LEFT;
+        s.format = (columnMeta != null) ? columnMeta.getFormat() : Map.of();
+
+        if (raw == null) { s.value = ""; return s; }
+        if (!(raw instanceof Map)) { s.value = raw.toString(); return s; }
+
+        Map<String, Object> m = (Map<String, Object>) raw;
+        s.value = m.getOrDefault("value", "");
+        if (m.containsKey("colspan") && m.get("colspan") instanceof Number n) s.colspan = n.intValue();
+        if (m.containsKey("rowspan") && m.get("rowspan") instanceof Number n) s.rowspan = n.intValue();
+        if (Boolean.TRUE.equals(m.get("bold"))) s.bold = true;
+        if (m.containsKey("align")) {
+            String a = String.valueOf(m.get("align")).toUpperCase();
+            if ("RIGHT".equals(a)) s.align = Element.ALIGN_RIGHT;
+            else if ("CENTER".equals(a)) s.align = Element.ALIGN_CENTER;
+            else if ("LEFT".equals(a)) s.align = Element.ALIGN_LEFT;
+        }
+        if (m.containsKey("format") && m.get("format") instanceof Map) s.format = (Map<String, Object>) m.get("format");
+
+        return s;
+    }
+
+    private float[] computeColumnWidths(List<ExportModel.Column> cols) {
+        int n = cols.size();
+        float[] widths = new float[n];
+        float totalSpecified = 0f;
+        int unspecifiedCount = 0;
+
+        for (int i = 0; i < n; i++) {
+            Map<String, Object> fmt = cols.get(i).getFormat();
+            if (fmt != null && fmt.containsKey("width") && fmt.get("width") instanceof Number val) {
+                widths[i] = val.floatValue();
+                totalSpecified += widths[i];
+            } else {
+                widths[i] = -1f;
+                unspecifiedCount++;
+            }
+        }
+        if (unspecifiedCount > 0) {
+            float remaining = Math.max(0f, 100f - totalSpecified);
+            float perColumn = remaining / unspecifiedCount;
+            if (perColumn <= 0) perColumn = 10f;
+            for (int i = 0; i < n; i++) if (widths[i] < 0) widths[i] = perColumn;
+        } else if (totalSpecified <= 0) {
+            Arrays.fill(widths, 1f);
+        }
+        return widths;
+    }
+
+    private Rectangle resolvePageSize(String size, String orientation) {
+        Rectangle rect;
+        String s = size == null ? "A4" : size.toUpperCase(Locale.ROOT);
+        switch (s) {
+            case "LETTER" -> rect = PageSize.LETTER;
+            case "LEGAL" -> rect = PageSize.LEGAL;
+            case "A3" -> rect = PageSize.A3;
+            case "A5" -> rect = PageSize.A5;
+            default -> rect = PageSize.A4;
+        }
+        return "landscape".equalsIgnoreCase(orientation) ? rect.rotate() : rect;
+    }
+
+    private static class CellSpec {
+        Object value; int colspan; int rowspan; boolean bold; int align; Map<String, Object> format;
+    }
+
+    private static class RowSpanState {
+        private final int[] remainingRows;
+        RowSpanState(int colCount) { this.remainingRows = new int[colCount]; }
+        boolean isCovered(int col) { return col < remainingRows.length && remainingRows[col] > 0; }
+        void consume(int col) { if (isCovered(col)) remainingRows[col]--; }
+        void addSpan(int startCol, int colspan, int rows) {
+            for (int i = 0; i < colspan; i++) {
+                int idx = startCol + i;
+                if (idx < remainingRows.length) remainingRows[idx] = Math.max(remainingRows[idx], rows);
+            }
+        }
+    }
+}
+package com.tcs.fincore.ReportBuilder.service.export;
+
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
+
+public interface ReportExporter {
+    byte[] generate(ExportModel model);
+    String getMediaType();
+    String getFileExtension();
+    boolean supports(String formatType);
+}
+
+
+package com.tcs.fincore.ReportBuilder.service.export;
+
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
+import com.tcs.fincore.ReportBuilder.service.format.FormatUtils;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.regex.Pattern;
+
+@Slf4j
+@Service
+public class TextService implements ReportExporter {
+
+    private static final String DELIMITER = "|";
+    private static final String LINE_SEP = System.lineSeparator();
+    private static final String BANK_NAME = "STATE BANK OF INDIA";
+    // Pre-compiled pattern for performance to catch all line break variations
+    private static final Pattern NEWLINE_PATTERN = Pattern.compile("\\R");
+    private static final String SEPARATOR_LINE = "=".repeat(80);
+
+    @Override
+    public boolean supports(String formatType) {
+        return "txt".equalsIgnoreCase(formatType);
+    }
+
+    @Override
+    public String getMediaType() {
+        return "text/plain";
+    }
+
+    @Override
+    public String getFileExtension() {
+        return ".psv";
+    }
+
+    @Override
+    public byte[] generate(ExportModel model) {
+        StringBuilder sb = new StringBuilder();
+
+        // 1. Header - Bank Name
+        sb.append(SEPARATOR_LINE).append(LINE_SEP);
+        sb.append(centerText(BANK_NAME, 80)).append(LINE_SEP);
+        sb.append(SEPARATOR_LINE).append(LINE_SEP);
+        sb.append(LINE_SEP);
+
+        // 2. Report Title
+        if (model.getTitle() != null && !model.getTitle().isBlank()) {
+            sb.append(centerText(model.getTitle(), 80)).append(LINE_SEP);
+            sb.append(LINE_SEP);
+        }
+
+        // 3. Metadata
+        if (model.getHeadingContent() != null) {
+            for (Map<String, Object> meta : model.getHeadingContent()) {
+                String metaVal = String.valueOf(meta.get("value"));
+                // Sanitize metadata values as well just in case
+                sb.append(meta.get("name").toString())
+                        .append(": ")
+                        .append(sanitizeForSingleLine(metaVal))
+                        .append(LINE_SEP);
+            }
+            sb.append(LINE_SEP);
+        }
+        sb.append(SEPARATOR_LINE).append(LINE_SEP);
+
+        List<ExportModel.Column> cols = model.getColumns();
+        if (cols == null) cols = Collections.emptyList();
+
+        // 4. Column Headers
+        List<String> headers = new ArrayList<>();
+        for (ExportModel.Column c : cols) {
+            headers.add(c.getName() == null ? "" : sanitizeForSingleLine(c.getName()));
+        }
+        sb.append(String.join(DELIMITER, headers)).append(LINE_SEP);
+        sb.append(SEPARATOR_LINE).append(LINE_SEP);
+
+        // 5. Data Rows
+        if (model.getRows() != null) {
+            for (ExportModel.Row row : model.getRows()) {
+                List<String> lineValues = new ArrayList<>();
+                List<Object> rawCells = row.getCells() == null ? Collections.emptyList() : row.getCells();
+
+                int currentRawIndex = 0;
+
+                for (int i = 0; i < cols.size(); i++) {
+                    if (currentRawIndex < rawCells.size()) {
+                        Object cellObj = rawCells.get(currentRawIndex);
+                        Map<String, Object> format = cols.get(i).getFormat();
+
+                        Object val = cellObj;
+                        if (cellObj instanceof Map<?, ?> m) {
+                            val = m.get("value");
+                        }
+
+                        String formattedString;
+                        try {
+                            // First format the object (e.g., Dates/Numbers)
+                            formattedString = FormatUtils.format(val, format);
+                        } catch (RuntimeException e) {
+                            log.warn("Failed to format cell value: {}", e.getMessage());
+                            formattedString = String.valueOf(val);
+                        }
+
+                        // CRITICAL FIX: Sanitize the result to remove newlines
+                        lineValues.add(sanitizeForSingleLine(formattedString));
+
+                        currentRawIndex++;
+                    } else {
+                        lineValues.add("");
+                    }
+                }
+                sb.append(String.join(DELIMITER, lineValues)).append(LINE_SEP);
+            }
+        }
+
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Replaces any line break characters with a space to ensure the
+     * record stays on a single physical line.
+     * * @param input The string to sanitize
+     * @return String with no line breaks
+     */
+    private String sanitizeForSingleLine(String input) {
+        if (input == null) return "";
+        // Replace \n, \r, or \r\n with a single space
+        return NEWLINE_PATTERN.matcher(input).replaceAll(" ");
+    }
+
+    /**
+     * Center text within a given width
+     */
+    private String centerText(String text, int width) {
+        if (text == null || text.isBlank()) return "";
+
+        int textLen = text.length();
+        if (textLen >= width) return text;
+
+        int padding = (width - textLen) / 2;
+        return " ".repeat(padding) + text;
+    }
+}
+facade:
+dto:
+package com.tcs.fincore.ReportBuilder.service.facade.dto;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+
+@Data
+@AllArgsConstructor
+public class ReportFileResponse {
+    private String fileName;
+    private String mediaType;
+    private byte[] content;
+}
+facade folder files:
+
+
+
+package com.tcs.fincore.ReportBuilder.service.facade;
+
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+import com.tcs.fincore.ReportBuilder.model.ReportViewRequest;
+import com.tcs.fincore.ReportBuilder.service.facade.dto.ReportFileResponse;
+
+public interface ReportGenerationFacade {
+
+    /**
+     * Generates a single report in memory and returns it for immediate download or viewing.
+     *
+     * <p>This is a synchronous operation intended for REST-triggered requests only.
+     * No Kafka lifecycle events are published.
+     *
+     * @param request    the report generation request (templateId, variantCode, params)
+     * @param formatType the desired export format (e.g., "pdf", "xlsx")
+     * @return the generated report content along with filename and media type
+     */
+    ReportFileResponse generateReportFile(ReportViewRequest request, String formatType);
+
+    void generateAndStoreToHdfs(ReportViewRequest request, ReportExecutionContext context);
+}
+package com.tcs.fincore.ReportBuilder.service.facade;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.tcs.fincore.ReportBuilder.exception.ReportProcessingException;
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+import com.tcs.fincore.ReportBuilder.kafka.publisher.ReportEventPublisher;
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
 import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.model.ReportViewRequest;
+import com.tcs.fincore.ReportBuilder.model.variant.ReportVariant;
+import com.tcs.fincore.ReportBuilder.service.export.ExporterFactory;
+import com.tcs.fincore.ReportBuilder.service.export.ReportExporter;
+import com.tcs.fincore.ReportBuilder.service.metadata.ReportMetadataService;
+import com.tcs.fincore.ReportBuilder.service.pipeline.ReportExecutionService;
+import com.tcs.fincore.ReportBuilder.service.runtime.ReportRuntimeService;
+import com.tcs.fincore.ReportBuilder.service.storage.ReportExecutionDateResolver;
+import com.tcs.fincore.ReportBuilder.service.storage.ReportStoragePathService;
+import com.tcs.fincore.ReportBuilder.service.facade.dto.ReportFileResponse;
+import com.tcs.fincore.ReportBuilder.util.FileStorageUtil;
+import com.tcs.fincore.ReportBuilder.util.ReportFileNameUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.EmptyResultDataAccessException;
-import org.springframework.dao.DataAccessException;
-import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
-import org.springframework.stereotype.Repository;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Async;
+import org.springframework.stereotype.Service;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.util.Map;
+import java.io.IOException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.List;
 
 @Slf4j
-@Repository
+@Service
 @RequiredArgsConstructor
-public class ReportTemplateRepository {
+public class ReportGenerationFacadeImpl implements ReportGenerationFacade {
 
-    private final NamedParameterJdbcTemplate jdbc;
     private final JsonMapper jsonMapper;
+    private final ReportMetadataService metadataService;
+    private final ReportRuntimeService runtimeService;
+    private final ReportExecutionService executionService;
+    private final ExporterFactory exporterFactory;
+    private final FileSystem hdfsFileSystem;
+    private final ReportEventPublisher eventPublisher;
+    private final ReportStoragePathService storagePathService;
+    private final ReportExecutionDateResolver reportExecutionDateResolver;
 
-    public ReportTemplate loadActiveTemplate(String templateId) {
-        String sql = """
-                SELECT TEMPLATE_JSON
-                  FROM RB_REPORT_TEMPLATE
-                 WHERE TEMPLATE_ID = :tid
-                   AND STATUS = 'ACTIVE'
-                """;
+    @Value("${report.batch.hdfs-base-path:/reports}")
+    private String defaultHdfsBasePath;
+
+    private static final List<String> ALLOWED_FORMATS = List.of("pdf", "xlsx", "txt");
+    private static final List<String> DEFAULT_FORMATS  = List.of("pdf", "xlsx", "txt");
+
+    // =========================================================================
+    // Synchronous generation — REST only, no lifecycle events
+    // =========================================================================
+
+    @Override
+    public ReportFileResponse generateReportFile(ReportViewRequest request, String formatType) {
+        log.info("Starting synchronous report generation: reportId={}, templateId={}, variant={}, format={}",
+                request.getReportId(), request.getTemplateId(), request.getVariantCode(), formatType);
 
         try {
-            String json = jdbc.queryForObject(sql, Map.of("tid", templateId), String.class);
-            if (json == null || json.isBlank()) {
-                throw new ValidationException("Template JSON is empty for templateId=" + templateId);
+            ReportContext context = prepareReportContext(request);
+            ExportModel model = executionService.generateModelOnly(context.template());
+
+            ReportExporter exporter = exporterFactory.getExporter(formatType);
+            byte[] content = exporter.generate(model);
+
+            String fileName = ReportFileNameUtil.buildFileName(
+                    context.template(), context.variant(), request.getParams());
+
+            log.info("Synchronous report generation completed: {} ({} bytes)",
+                    fileName + exporter.getFileExtension(), content.length);
+
+            return new ReportFileResponse(fileName, exporter.getMediaType(), content);
+
+        } catch (ValidationException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            log.error("Synchronous generation failed: jobId={} reportId={} templateId={} correlationId={} errorType={}",
+                    "N/A", request.getReportId(), request.getTemplateId(), "N/A", e.getClass().getSimpleName(), e);
+            throw new ReportProcessingException("Synchronous report generation failed", e);
+        }
+    }
+
+    // =========================================================================
+    // Asynchronous HDFS generation — REST or Kafka triggered, with lifecycle events
+    // =========================================================================
+
+    /**
+     * Generates a single report and stores all configured formats to HDFS.
+     *
+     * <p>Runs on the {@code reportExecutor} thread pool so the calling thread (HTTP or Kafka
+     * consumer) returns immediately.
+     *
+     * <p>HDFS path: {@code {basePath}/{date}/{reportId}/{fileName}.{ext}}
+     */
+    @Override
+    @Async("reportExecutor")
+    public void generateAndStoreToHdfs(ReportViewRequest request, ReportExecutionContext executionContext) {
+        LocalDateTime jobStartTime = LocalDateTime.now();
+        String jobId = resolveJobId(request, executionContext);
+        String variantCode = request.getVariantCode();
+        String reportIdFromRequest = request.getReportId();
+
+        log.info("Starting async single-mode HDFS generation: jobId={} reportId={} templateId={} variant={}",
+                jobId, reportIdFromRequest, request.getTemplateId(), variantCode);
+
+        // -- Publish STARTED event (Kafka-triggered jobs only) -----------------
+        eventPublisher.publishSingleStarted(executionContext, jobId, reportIdFromRequest, request.getTemplateId(), variantCode);
+
+        try {
+            // 1. Prepare data
+            ReportContext reportCtx = prepareReportContext(request);
+            String templateId = reportCtx.templateId();
+            String reportId = reportCtx.reportId();
+
+            // 2. Execute report pipeline
+            ExportModel model = executionService.generateModelOnly(reportCtx.template());
+
+            // 3. Resolve HDFS directory: basePath/date/reportId/
+            LocalDate storageDate = reportExecutionDateResolver.resolveStorageDate(request.getParams(), reportCtx.variant());
+            Path   directory = resolveHdfsDirectory(defaultHdfsBasePath, storageDate, reportId);
+
+            // 4. Build file name (without extension — added per-format)
+            String fileName = ReportFileNameUtil.buildFileName(
+                    reportCtx.template(), reportCtx.variant(), request.getParams());
+
+            // 5. Export and persist all requested formats
+            List<String> formats = resolveFormats();
+            int successCount = 0;
+            int failureCount = 0;
+
+            for (String format : formats) {
+                if (!ALLOWED_FORMATS.contains(format.toLowerCase())) {
+                    log.warn("Unsupported output format '{}' requested for jobId={}. Skipping.", format, jobId);
+                    continue;
+                }
+                try {
+                    ReportExporter exporter = exporterFactory.getExporter(format);
+                    byte[] content  = exporter.generate(model);
+                    Path   filePath = new Path(directory, fileName + exporter.getFileExtension());
+
+                    FileStorageUtil.writeToFile(content, hdfsFileSystem, filePath);
+                    successCount++;
+                    log.info("Stored single-mode {} report to HDFS: jobId={} path={}", format, jobId, filePath);
+
+                } catch (Exception e) {
+                    failureCount++;
+                    log.error("Failed to store export artifact: jobId={} templateId={} correlationId={} format={} errorType={}",
+                            jobId, reportId, templateId, "N/A", format, e.getClass().getSimpleName(), e);
+                }
             }
-            return jsonMapper.readValue(json, ReportTemplate.class);
-        } catch (EmptyResultDataAccessException ex) {
-            throw new ValidationException("Active template not found for templateId=" + templateId);
-        } catch (DataAccessException ex) {
-            log.error("Template query failed: jobId={} templateId={} correlationId={} errorType={}",
-                    "N/A", templateId, "N/A", ex.getClass().getSimpleName(), ex);
-            throw new InfrastructureException("Failed to load active template metadata", ex);
-        } catch (JacksonException ex) {
-            log.error("Template parse failed: jobId={} templateId={} correlationId={} errorType={}",
-                    "N/A", templateId, "N/A", ex.getClass().getSimpleName(), ex);
-            throw new InfrastructureException("Failed to parse template definition", ex);
-        }
-    }
 
-    public ReportTemplate loadActiveTemplateByReportId(String reportId) {
-        String sql = """
-                SELECT TEMPLATE_JSON
-                  FROM RB_REPORT_TEMPLATE
-                 WHERE REPORT_ID = :rid
-                   AND STATUS = 'ACTIVE'
-                 ORDER BY VERSION_NO DESC
-                 FETCH FIRST 1 ROWS ONLY
-                """;
-
-        try {
-            String json = jdbc.queryForObject(sql, Map.of("rid", reportId), String.class);
-            if (json == null || json.isBlank()) {
-                throw new ValidationException("Template JSON is empty for reportId=" + reportId);
+            // 6. Log summary
+            if (failureCount > 0) {
+                log.warn("Single-mode HDFS storage completed with errors: {}/{} formats succeeded. jobId={}",
+                        successCount, formats.size(), jobId);
+            } else {
+                log.info("Single-mode HDFS generation completed successfully: {} formats written. jobId={}",
+                        successCount, jobId);
             }
-            return jsonMapper.readValue(json, ReportTemplate.class);
-        } catch (EmptyResultDataAccessException ex) {
-            throw new ValidationException("Active template not found for reportId=" + reportId);
-        } catch (DataAccessException ex) {
-            log.error("Template query failed: jobId={} reportId={} correlationId={} errorType={}",
-                    "N/A", reportId, "N/A", ex.getClass().getSimpleName(), ex);
-            throw new InfrastructureException("Failed to load active template metadata by reportId", ex);
-        } catch (JacksonException ex) {
-            log.error("Template parse failed: jobId={} reportId={} correlationId={} errorType={}",
-                    "N/A", reportId, "N/A", ex.getClass().getSimpleName(), ex);
-            throw new InfrastructureException("Failed to parse template definition", ex);
+
+            // -- Publish COMPLETED event (Kafka-triggered jobs only) -----------
+            eventPublisher.publishSingleCompleted(executionContext, jobId, reportId, templateId, variantCode, jobStartTime);
+
+        } catch (Exception e) {
+            log.error("Single-mode HDFS generation failed: jobId={} reportId={} templateId={} correlationId={} errorType={}",
+                    jobId, request.getReportId(), request.getTemplateId(), "N/A", e.getClass().getSimpleName(), e);
+
+            // -- Publish FAILED event (Kafka-triggered jobs only) --------------
+            eventPublisher.publishSingleFailed(
+                    executionContext, jobId, request.getReportId(), request.getTemplateId(), variantCode,
+                    "Single-mode generation failed", e.getClass().getSimpleName(), jobStartTime);
+
+            // Re-throw so @Async captures it and Kafka consumer can detect failure
+            throw new ReportProcessingException("Single-mode HDFS generation failed", e);
         }
     }
 
-    public String findActiveTemplateIdByReportId(String reportId) {
-        String sql = """
-                SELECT TEMPLATE_ID
-                  FROM RB_REPORT_TEMPLATE
-                 WHERE REPORT_ID = :rid
-                   AND STATUS = 'ACTIVE'
-                 ORDER BY VERSION_NO DESC
-                 FETCH FIRST 1 ROWS ONLY
-                """;
+    // =========================================================================
+    // Internal helpers
+    // =========================================================================
+
+    private record ReportContext(ReportTemplate template, ReportVariant variant, String reportId, String templateId) {}
+
+    private ReportContext prepareReportContext(ReportViewRequest request) {
+        if ((request.getReportId() == null || request.getReportId().isBlank())
+                && (request.getTemplateId() == null || request.getTemplateId().isBlank())) {
+            throw new ValidationException("Either reportId or templateId is required");
+        }
+
+        String reportId = request.getReportId();
+        String templateId = request.getTemplateId();
+        ReportTemplate rawTemplate;
+
+        if (reportId != null && !reportId.isBlank()) {
+            rawTemplate = metadataService.getTemplateByReportId(reportId);
+            if (templateId == null || templateId.isBlank()) {
+                templateId = metadataService.findTemplateIdByReportId(reportId);
+            }
+        } else {
+            rawTemplate = metadataService.getTemplate(templateId);
+            if (rawTemplate.getReportMeta() == null
+                    || rawTemplate.getReportMeta().getReportId() == null
+                    || rawTemplate.getReportMeta().getReportId().isBlank()) {
+                throw new ValidationException("Unable to resolve reportId from templateId: " + templateId);
+            }
+            reportId = rawTemplate.getReportMeta().getReportId();
+        }
+
+        if (templateId == null || templateId.isBlank()) {
+            throw new ValidationException("Unable to resolve templateId");
+        }
+
+        // Deep copy is critical: the runtime service mutates the template (injects filters,
+        // replaces placeholders) and the original is cached — never modify the cached instance.
+        ReportTemplate runtimeTemplate = deepCopyTemplate(rawTemplate);
+
+        ReportVariant variant = null;
+        if (request.getVariantCode() != null && !request.getVariantCode().isBlank()) {
+            variant = metadataService.getVariant(templateId, request.getVariantCode());
+        }
+
+        runtimeService.prepareRuntimeContext(runtimeTemplate, variant, request.getParams());
+        return new ReportContext(runtimeTemplate, variant, reportId, templateId);
+    }
+
+    private ReportTemplate deepCopyTemplate(ReportTemplate original) {
         try {
-            return jdbc.queryForObject(sql, Map.of("rid", reportId), String.class);
-        } catch (EmptyResultDataAccessException ex) {
-            throw new ValidationException("Active templateId not found for reportId=" + reportId);
-        } catch (DataAccessException ex) {
-            log.error("TemplateId query failed: jobId={} reportId={} correlationId={} errorType={}",
-                    "N/A", reportId, "N/A", ex.getClass().getSimpleName(), ex);
-            throw new InfrastructureException("Failed to resolve active templateId by reportId", ex);
+            byte[] bytes = jsonMapper.writeValueAsBytes(original);
+            return jsonMapper.readValue(bytes, ReportTemplate.class);
+        } catch (RuntimeException e) {
+            log.error("Deep copy failed for template {}: {}",
+                    original.getReportMeta().getReportId(), e.getClass().getSimpleName());
+            throw new ReportProcessingException("Failed to prepare report template for execution.", e);
         }
     }
 
+    /**
+     * Resolves the HDFS output directory for a single-mode job.
+     *
+     * <p><b>Structure:</b> {@code {basePath}/{date}/{reportId}/}
+     *
+     * <p>This deliberately omits the dimension-value subfolder used in batch mode.
+     * Single-mode generates one report per invocation — the report-ID folder is the
+     * natural grouping boundary.
+     */
+    private Path resolveHdfsDirectory(String basePath, LocalDate date, String reportId)
+            throws IOException {
+        return storagePathService.ensureDateBasedReportDirectory(
+                hdfsFileSystem,
+                basePath,
+                date,
+                reportId,
+                null);
+    }
+
+    /**
+     * Sanitizes a path segment to prevent path traversal and filesystem issues.
+     * Mirrors the sanitization logic in {@code BatchJobOrchestrator}.
+     */
+    private String sanitizePathSegment(String value) {
+        return storagePathService.sanitizePathSegment(value);
+    }
+
+    /**
+     * Returns the output formats for a single-mode job.
+     *
+     * ReportViewRequest is a single-mode DTO and does not carry output format preferences
+     * (that is a BatchJobRequest concern). Single-mode jobs always use the default format set.
+     */
+    private List<String> resolveFormats() {
+        return DEFAULT_FORMATS;
+    }
+
+    private String resolveJobId(ReportViewRequest request, ReportExecutionContext context) {
+        if (context.isKafkaTriggered()
+                && context.getProcessRunId() != null
+                && context.getStageId() != null
+                && context.getRunId() != null) {
+            return String.join("_",
+                    context.getProcessRunId(), context.getStageId(), context.getRunId());
+        }
+        String id = request.getReportId();
+        if (id == null || id.isBlank()) {
+            id = request.getTemplateId();
+        }
+        if (id == null || id.isBlank()) {
+            id = "unknown";
+        }
+        return "single_" + id + "_" + System.currentTimeMillis();
+    }
 }
-package com.tcs.fincore.ReportBuilder.repository;
+format:
+package com.tcs.fincore.ReportBuilder.service.format;
 
-import com.tcs.fincore.ReportBuilder.exception.ValidationException;
-import com.tcs.fincore.ReportBuilder.model.variant.FilterRule;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import java.util.Map;
+
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * FormatUtils - formats raw values into strings according to column/cell metadata.
+ */
+@Slf4j
+public class FormatUtils {
+
+    public static String format(Object raw, Map<String, Object> format) {
+        if (raw == null) return "";
+
+        String s = String.valueOf(raw);
+        if (s.equalsIgnoreCase("null")) return "";
+
+
+        String type = format == null ? "text" : String.valueOf(format.getOrDefault("type", "text"));
+
+
+        return switch (type.toLowerCase(Locale.ROOT)) {
+            case "currency" -> formatCurrency(raw, format);
+            case "number" -> formatNumber(raw, format);
+            case "date" -> formatDate(raw, format);
+            default -> String.valueOf(raw);
+        };
+    }
+
+
+
+
+private static String formatCurrency(Object raw, Map<String, Object> format) {
+    String rawString = String.valueOf(raw);
+    if (rawString == null || rawString.isEmpty() || "null".equals(rawString)) {
+        return "";
+    }
+
+    double val;
+    try {
+        val = toDoubleSafe(raw);
+    } catch (RuntimeException e) {
+        return "";
+    }
+
+    // Handle NaN and Infinity
+    if (Double.isNaN(val) || Double.isInfinite(val)) {
+        return "";
+    }
+
+    boolean isShowAbsoluteValue = (boolean) format.getOrDefault("showAbsoluteValue", false);
+
+    // Convert to absolute value if user wants
+    if (val < 0 && isShowAbsoluteValue) {
+        val = Math.abs(val);
+    }
+
+    int decimals = ((Number) format.getOrDefault("decimals", 2)).intValue();
+    // Clamp decimals to reasonable range
+    decimals = Math.max(0, Math.min(decimals, 10));
+
+//    boolean useIndianFormat = (boolean) format.getOrDefault("indianNumbering", true);
+    boolean thousand = (boolean) format.getOrDefault("thousandSeparator", true);
+    String symbol = String.valueOf(format.getOrDefault("currencySymbol", ""));
+    String pos = String.valueOf(format.getOrDefault("currencySymbolPosition", "prefix"));
+
+    String formattedNumber;
+
+    if (thousand) {
+        formattedNumber = formatIndianNumbering(val, decimals);
+    } else {
+//        boolean thousand = (boolean) format.getOrDefault("thousandSeparator", true);
+        String pattern = thousand ? "#,##0" : "0";
+        if (decimals > 0) {
+            pattern += "." + "0".repeat(decimals);
+        }
+        DecimalFormat df = new DecimalFormat(pattern, DecimalFormatSymbols.getInstance(Locale.US));
+        formattedNumber = df.format(val);
+    }
+
+    // Apply currency symbol
+    if (symbol != null && !symbol.isEmpty() && !"null".equals(symbol)) {
+        return "prefix".equalsIgnoreCase(pos) ? symbol + formattedNumber : formattedNumber + symbol;
+    }
+
+    return formattedNumber;
+}
+
+    private static String formatIndianNumbering(double value, int decimals) {
+        // Split into integer and decimal parts
+        boolean isNegative = value < 0;
+        value = Math.abs(value);
+
+        // Use BigDecimal for precise decimal handling
+        BigDecimal bd = BigDecimal.valueOf(value);
+        bd = bd.setScale(decimals, RoundingMode.HALF_UP);
+
+        String formatted = bd.toPlainString();
+        String[] parts = formatted.split("\\.");
+        String integerPart = parts[0];
+        String decimalPart = parts.length > 1 ? parts[1] : "";
+
+        // Apply Indian numbering (COBOL style) to integer part
+        String formattedInteger = applyIndianGrouping(integerPart);
+
+        // Add negative sign if needed
+        if (isNegative) {
+            formattedInteger = "-" + formattedInteger;
+        }
+
+        // Add decimal part if exists
+        if (decimals > 0 && !decimalPart.isEmpty()) {
+            return formattedInteger + "." + decimalPart;
+        }
+
+        return formattedInteger;
+    }
+
+    private static String applyIndianGrouping(String integerPart) {
+        int len = integerPart.length();
+
+        // No grouping needed for numbers with 3 or fewer digits
+        if (len <= 3) {
+            return integerPart;
+        }
+
+        StringBuilder result = new StringBuilder();
+        int position = len;
+
+        // Last 3 digits (hundreds place)
+        result.insert(0, integerPart.substring(position - 3, position));
+        position -= 3;
+
+        // Next 2 digits (thousands - if exists)
+        if (position > 0) {
+            int chunkSize = Math.min(2, position);
+            result.insert(0, ",");
+            result.insert(0, integerPart.substring(position - chunkSize, position));
+            position -= chunkSize;
+        }
+
+        // Next 2 digits (lakhs - if exists)
+        if (position > 0) {
+            int chunkSize = Math.min(2, position);
+            result.insert(0, ",");
+            result.insert(0, integerPart.substring(position - chunkSize, position));
+            position -= chunkSize;
+        }
+
+        // Remaining digits (crores - no internal separators)
+        if (position > 0) {
+            result.insert(0, ",");
+            result.insert(0, integerPart.substring(0, position));
+        }
+
+        return result.toString();
+    }
+
+    private static String formatNumber(Object raw, Map<String, Object> format) {
+        double val = toDoubleSafe(raw);
+        int decimals = ((Number) format.getOrDefault("decimals", 2)).intValue();
+        boolean thousand = (boolean) format.getOrDefault("thousandSeparator", true);
+
+        String pattern = thousand ? "#,##0" : "0";
+        if (decimals > 0) pattern += "." + "0".repeat(decimals);
+        DecimalFormat df = new DecimalFormat(pattern);
+        return df.format(val);
+    }
+
+    private static String formatDate(Object raw, Map<String, Object> format) {
+        String outFmt = String.valueOf(format.getOrDefault("outputFormat", "dd-MMM-yyyy"));
+        if (raw instanceof java.util.Date d) {
+            LocalDate ld = new java.sql.Date(d.getTime()).toLocalDate();
+            return ld.format(DateTimeFormatter.ofPattern(outFmt, Locale.ENGLISH));
+        }
+        String s = String.valueOf(raw);
+        try {
+            LocalDate ld = LocalDate.parse(s);
+            return ld.format(DateTimeFormatter.ofPattern(outFmt, Locale.ENGLISH));
+        } catch (RuntimeException ex) {
+            return s;
+        }
+    }
+
+    private static double toDoubleSafe(Object o) {
+        if (o instanceof Number n) return n.doubleValue();
+        try {
+            return Double.parseDouble(String.valueOf(o).replaceAll(",", ""));
+        } catch (RuntimeException ex) {
+            return 0.0;
+        }
+    }
+}
+metadata:
+package com.tcs.fincore.ReportBuilder.service.metadata;
+
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.model.variant.ReportVariant;
+
+public interface ReportMetadataService {
+    ReportTemplate getTemplate(String templateId);
+    ReportTemplate getTemplateByReportId(String reportId);
+    String findTemplateIdByReportId(String reportId);
+    ReportVariant getVariant(String templateId, String variantCode);
+}
+package com.tcs.fincore.ReportBuilder.service.metadata;
+
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
 import com.tcs.fincore.ReportBuilder.model.variant.ReportVariant;
 import com.tcs.fincore.ReportBuilder.model.variant.VariantParamDef;
+import com.tcs.fincore.ReportBuilder.repository.ReportTemplateRepository;
+import com.tcs.fincore.ReportBuilder.repository.ReportVariantRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.EmptyResultDataAccessException;
-import org.springframework.jdbc.core.RowMapper;
-import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
-import org.springframework.stereotype.Repository;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.ResultSet;
-import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Added caching annotations for template and variant retrieval
+ */
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class ReportMetadataServiceImpl implements ReportMetadataService {
+
+    private final ReportTemplateRepository templateRepository;
+    private final ReportVariantRepository variantRepository;
+
+    /**
+     * Added Redis caching with 5-minute TTL
+     * Cache key: templateId
+     * Cache name: reportTemplates (configured in CacheConfig)
+     */
+    @Override
+    @Transactional(readOnly = true)
+    @Cacheable(value = "reportTemplates", key = "#templateId", unless = "#result == null")
+    public ReportTemplate getTemplate(String templateId) {
+        log.info("CACHE MISS - Loading template from DB: {}", templateId);
+        ReportTemplate template = templateRepository.loadActiveTemplate(templateId);
+        log.debug("Loaded template: {} with {} columns",
+                template.getReportMeta().getReportName(),
+                template.getReportData().getColumns().size());
+        return template;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    @Cacheable(value = "reportTemplates", key = "'reportId:' + #reportId", unless = "#result == null")
+    public ReportTemplate getTemplateByReportId(String reportId) {
+        log.info("CACHE MISS - Loading template from DB using reportId: {}", reportId);
+        return templateRepository.loadActiveTemplateByReportId(reportId);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    @Cacheable(value = "reportTemplates", key = "'templateIdByReportId:' + #reportId", unless = "#result == null")
+    public String findTemplateIdByReportId(String reportId) {
+        return templateRepository.findActiveTemplateIdByReportId(reportId);
+    }
+
+    /**
+     * Added Redis caching with 5-minute TTL
+     * Cache key: templateId:variantCode
+     * Cache name: reportVariants (configured in CacheConfig)
+     */
+  /*  @Override
+    @Transactional(readOnly = true)
+    @Cacheable(value = "reportVariants",
+            key = "#templateId + ':' + #variantCode",
+            unless = "#result == null")
+    public ReportVariant getVariant(String templateId, String variantCode) {
+        log.info(" CACHE MISS - Loading variant from DB: {}:{}", templateId, variantCode);
+        ReportVariant variant = variantRepository.loadActiveVariant(templateId, variantCode);
+        log.debug("Loaded variant: {} with {} params, {} rules",
+                variant.getVariantName(),
+                variant.getParams() != null ? variant.getParams().size() : 0,
+                variant.getFilterRules() != null ? variant.getFilterRules().size() : 0);
+        return variant;
+    }*/
+
+    @Override
+    @Transactional(readOnly = true)
+    @Cacheable(value = "reportVariants", key = "#templateId + ':' + #variantCode", unless = "#result == null")
+    public ReportVariant getVariant(String templateId, String variantCode) {
+//        ReportTemplate template = getTemplate(templateId); // Cached lookup
+
+        return variantRepository.loadActiveVariant(templateId, variantCode);
+    }
+}
+pipeline:
+package com.tcs.fincore.ReportBuilder.service.pipeline;
+
+import com.tcs.fincore.ReportBuilder.exception.ReportProcessingException;
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.service.aggregation.AggregatorService;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec;
+import com.tcs.fincore.ReportBuilder.service.calculation.CalculationService;
+import com.tcs.fincore.ReportBuilder.service.template.TemplateProcessorService;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
 import java.util.List;
 import java.util.Map;
 
 @Slf4j
-@Repository
+@Service
 @RequiredArgsConstructor
-public class ReportVariantRepository {
+public class ReportExecutionService {
 
-    private final NamedParameterJdbcTemplate jdbc;
+    private final TemplateProcessorService templateProcessor;
+    private final AggregatorService aggregatorService;
+    private final CalculationService calculationService;
 
-    public ReportVariant loadActiveVariant(String templateId, String variantCode) {
-        String sql = """
-                SELECT VARIANT_ID, TEMPLATE_ID, VARIANT_CODE, VARIANT_NAME,
-                       DESCRIPTION, STATUS
-                  FROM RB_REPORT_VARIANT
-                 WHERE TEMPLATE_ID = :tid
-                   AND VARIANT_CODE = :vcode
-                   AND STATUS = 'ACTIVE'
-                """;
+    /**
+     * Executes the report pipeline and returns the format-agnostic ExportModel.
+     */
+    public ExportModel generateModelOnly(ReportTemplate template) {
+        try {
+            log.info("Starting pipeline execution for report: {}", template.getReportMeta().getReportId());
+
+            // Validate
+            templateProcessor.validate(template);
+
+            // Expand Dynamic Rows if any (DB_LIST)
+            templateProcessor.expandDynamicRows(template);
+
+            // Assign Cell IDs
+            templateProcessor.assignIds(template);
+
+            // Extract Data Specs
+            List<DataSourceSpec> specs = templateProcessor.extractDbSpecs(template);
+
+            // Aggregate Data (DB Fetch)
+            Map<String, Object> dbResults = aggregatorService.fetchAggregates(specs);
+
+            // Calculate Formulas
+            Map<String, Object> computed = calculationService.calculate(template, dbResults);
+
+            // Convert to Export Model
+            return templateProcessor.toExportModel(template, computed);
+
+        } catch (ValidationException ex) {
+            throw ex;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new ReportProcessingException("Report generation pipeline interrupted", ex);
+        } catch (RuntimeException ex) {
+            String templateId = template != null && template.getReportMeta() != null ? template.getReportMeta().getReportId() : "N/A";
+            log.error("Pipeline execution failed: jobId={} templateId={} correlationId={} errorType={}",
+                    "N/A", templateId, "N/A", ex.getClass().getSimpleName(), ex);
+            throw new ReportProcessingException("Report generation pipeline failed", ex);
+        }
+    }
+}
+runtime:
+
+package com.tcs.fincore.ReportBuilder.service.runtime;
+
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate.GlobalParamDef;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec.Type;
+import com.tcs.fincore.ReportBuilder.service.db.DbResolver;
+import com.tcs.fincore.ReportBuilder.util.GlobalParamResolver;
+import com.tcs.fincore.ReportBuilder.util.GraphUtils;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+/**
+ * PRODUCTION COMPONENT: Enhanced Global Parameter Engine.
+ * Supports: INPUT, EXPRESSION, and QUERY types with Dependency Injection.
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class GlobalParamEngine {
+
+    private final ParamTypeConverter typeConverter;
+    private final DbResolver dbResolver;
+    private final GlobalParamResolver globalParamResolver;
+
+    // Regex to find dependencies: matches "$G{VAR}" or "G.VAR"
+    private static final Pattern REF_PATTERN = Pattern.compile("\\$G\\{([a-zA-Z0-9_]+)\\}|\\bG\\.([a-zA-Z0-9_]+)\\b");
+
+    /**
+     * Resolves all global parameters for a specific execution context.
+     * @param template The report template
+     * @param inputParams User inputs (or pre-injected batch values)
+     * @param failOnMissingDeps If true, throws exception if a dependency is missing (Single Report Mode).
+     * If false, skips the parameter (Batch Analysis Mode).
+     */
+    public Map<String, Object> resolveContext(ReportTemplate template, Map<String, Object> inputParams, boolean failOnMissingDeps) {
+        // Start with a mutable copy of inputs
+        Map<String, Object> context = new HashMap<>(inputParams != null ? inputParams : Map.of());
+
+        List<GlobalParamDef> globals = template.getGlobalParams();
+        if (globals == null || globals.isEmpty()) return context;
+
+        // 1. Build Dependency Graph
+        Map<String, Set<String>> dependencyMap = buildDependencyGraph(globals);
+        Map<String, GlobalParamDef> defMap = globals.stream()
+                .collect(Collectors.toMap(GlobalParamDef::getName, p -> p, (a, b) -> a));
+
+        // 2. Topological Sort
+        List<String> executionOrder = GraphUtils.sort(dependencyMap);
+
+        // 3. Execution Loop
+        for (String paramName : executionOrder) {
+            // If already resolved (e.g., pre-fetched by BatchProcessor), skip
+            if (context.containsKey(paramName)) continue;
+
+            GlobalParamDef def = defMap.get(paramName);
+            if (def == null) continue; // Should not happen
+
+            try {
+                Object value = switch (def.getMode()) {
+                    case INPUT -> resolveInput(def, context);
+                    case EXPRESSION -> resolveExpression(def, context, failOnMissingDeps);
+                    case QUERY -> resolveQuery(def, context, failOnMissingDeps);
+                    default -> null; // Should treat as INPUT for legacy compatibility
+                };
+
+                if (value != null) {
+                    context.put(paramName, value);
+                } else if (def.getMode() == ReportTemplate.ParamMode.INPUT && def.isRequired() && failOnMissingDeps) {
+                    throw new ValidationException("Missing required global parameter: " + paramName);
+                }
+
+            } catch (RuntimeException e) {
+                if (failOnMissingDeps) {
+                    throw new ValidationException("Failed to resolve global '" + paramName + "': " + e.getMessage(), e);
+                } else {
+                    log.debug("Skipping global '{}' due to missing dependencies (Batch Analysis)", paramName);
+                }
+            }
+        }
+        return context;
+    }
+
+    private Object resolveInput(GlobalParamDef def, Map<String, Object> context) {
+        Object val = context.get(def.getName());
+        if (val == null) val = def.getDefaultValue();
+        return typeConverter.convert(val, def.getDataType(), def.getName());
+    }
+
+    private Object resolveExpression(GlobalParamDef def, Map<String, Object> context, boolean strict) {
+        String expr = def.getExpression();
+        if (expr == null) return null;
+
+        // Ensure format #{...}
+        if (!expr.trim().startsWith("#{")) expr = "#{" + expr + "}";
+
+        // If not strict (Batch Analysis), check if all dependencies exist in context
+        if (!strict && !canResolve(expr, context)) return null;
+
+        Object res = globalParamResolver.resolveValue(expr, context);
+        return typeConverter.convert(res, def.getDataType(), def.getName());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object resolveQuery(GlobalParamDef def, Map<String, Object> context, boolean strict) {
+        if (def.getSource() == null) return null;
+
+        // Deep resolve filters (replace $G{...})
+        // If strict=false and a dependency is missing, resolveRecursive might throw or return unresolved string.
+        // We catch this to skip.
+        Map<String, Object> resolvedFilters;
+        try {
+            Object res = globalParamResolver.resolveRecursive(def.getSource().getFilters(), context);
+            resolvedFilters = (Map<String, Object>) res;
+        } catch (RuntimeException e) {
+            if (!strict) return null;
+            throw e;
+        }
+
+        // Check if any $G{} remains unresolved
+        if (!strict && containsUnresolvedRefs(resolvedFilters)) return null;
+
+        DataSourceSpec spec = new DataSourceSpec(
+                "GLOBAL::" + def.getName(),
+                Type.valueOf(def.getSource().getType()),
+                def.getSource().getTable(),
+                def.getSource().getColumn(),
+                resolvedFilters,
+                "GlobalParam"
+        );
+
+        Object result = dbResolver.resolve(spec);
+        return typeConverter.convert(result, def.getDataType(), def.getName());
+    }
+
+    // --- Helpers ---
+
+    private Map<String, Set<String>> buildDependencyGraph(List<GlobalParamDef> globals) {
+        Map<String, Set<String>> map = new HashMap<>();
+        Map<String, GlobalParamDef> defs = globals.stream().collect(Collectors.toMap(GlobalParamDef::getName, p->p));
+
+        for (GlobalParamDef def : globals) {
+            Set<String> deps = new HashSet<>();
+
+            // Analyze Expression
+            if (def.getMode() == ReportTemplate.ParamMode.EXPRESSION && def.getExpression() != null) {
+                Matcher m = REF_PATTERN.matcher(def.getExpression());
+                while (m.find()) {
+                    String ref = m.group(1) != null ? m.group(1) : m.group(2);
+                    if (defs.containsKey(ref)) deps.add(ref);
+                }
+            }
+
+            // Analyze Query Filters
+            if (def.getMode() == ReportTemplate.ParamMode.QUERY && def.getSource() != null) {
+                extractDepsFromObject(def.getSource().getFilters(), deps, defs);
+            }
+
+            map.put(def.getName(), deps);
+        }
+        return map;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void extractDepsFromObject(Object obj, Set<String> deps, Map<String, GlobalParamDef> defs) {
+        if (obj == null) return;
+        String s = obj.toString();
+        Matcher m = REF_PATTERN.matcher(s);
+        while(m.find()) {
+            String ref = m.group(1) != null ? m.group(1) : m.group(2);
+            if(defs.containsKey(ref)) deps.add(ref);
+        }
+        // Recursion for Maps/Lists
+        if (obj instanceof Map) ((Map<?,?>)obj).values().forEach(v -> extractDepsFromObject(v, deps, defs));
+        if (obj instanceof List) ((List<?>)obj).forEach(v -> extractDepsFromObject(v, deps, defs));
+    }
+
+    private boolean canResolve(String expr, Map<String, Object> context) {
+        Matcher m = REF_PATTERN.matcher(expr);
+        while (m.find()) {
+            String ref = m.group(1) != null ? m.group(1) : m.group(2);
+            if (!context.containsKey(ref)) return false;
+        }
+        return true;
+    }
+
+    private boolean containsUnresolvedRefs(Object obj) {
+        if (obj == null) return false;
+        if (obj.toString().contains("$G{")) return true;
+        if (obj instanceof Map) {
+            for (Object v : ((Map<?,?>)obj).values()) if (containsUnresolvedRefs(v)) return true;
+        }
+        if (obj instanceof List) {
+            for (Object v : ((List<?>)obj) ) if (containsUnresolvedRefs(v)) return true;
+        }
+        return false;
+    }
+}
+package com.tcs.fincore.ReportBuilder.service.runtime;
+
+import org.apache.commons.jexl3.JexlArithmetic;
+import org.apache.commons.jexl3.JexlBuilder;
+import org.apache.commons.jexl3.JexlEngine;
+import org.apache.commons.jexl3.introspection.JexlPermissions;
+import org.springframework.stereotype.Component;
+
+import java.util.Map;
+
+/**
+ * Centralized JEXL engine factory to keep expression configuration DRY and secure.
+ */
+@Component
+public class JexlEngineFactory {
+
+    private static final JexlPermissions SAFE_PERMISSIONS = JexlPermissions.parse(
+            "com.tcs.fincore.ReportBuilder.util.DateUtilsHelper",
+            "java.lang.Math",
+            "java.lang.String",
+            "java.lang.Number",
+            "java.time.LocalDate",
+            "java.time.LocalDateTime"
+    );
+
+    public JexlEngine createSecureEngine() {
+        return new JexlBuilder()
+                .cache(512)
+                .strict(true)
+                .silent(false)
+                .permissions(SAFE_PERMISSIONS)
+                .create();
+    }
+
+    public JexlEngine createCalculationEngine(JexlArithmetic arithmetic) {
+        return new JexlBuilder()
+                .cache(512)
+                .silent(false)
+                .strict(true)
+                .arithmetic(arithmetic)
+                .namespaces(Map.of("math", Math.class))
+                .create();
+    }
+}
+package com.tcs.fincore.ReportBuilder.service.runtime;
+
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import org.springframework.stereotype.Component;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * PRODUCTION COMPONENT: Robust Type Conversion.
+ * Ensures JEXL math and SQL params get correct Java types (BigDecimal, LocalDate).
+ */
+@Component
+public class ParamTypeConverter {
+
+    // Pre-compiled formatters for performance
+    private static final List<DateTimeFormatter> SUPPORTED_DATE_FMTS = List.of(
+            DateTimeFormatter.ISO_LOCAL_DATE,       // 2023-12-31
+            DateTimeFormatter.ofPattern("dd-MM-yyyy"),
+            DateTimeFormatter.ofPattern("dd/MM/yyyy"),
+            DateTimeFormatter.ofPattern("yyyy/MM/dd")
+    );
+
+    public Object convert(Object rawValue, String targetType, String paramName) {
+        if (rawValue == null) return null;
+
+        // Default to STRING if type is unspecified
+        String type = targetType == null ? "STRING" : targetType.toUpperCase(Locale.ROOT);
 
         try {
-            ReportVariant v = jdbc.queryForObject(
-                    sql,
-                    Map.of("tid", templateId, "vcode", variantCode),
-                    new VariantRowMapper()
+            return switch (type) {
+                case "STRING" -> String.valueOf(rawValue);
+
+                case "NUMBER" -> {
+                    if (rawValue instanceof Number n) yield new BigDecimal(n.toString());
+                    String s = rawValue.toString().trim().replace(",", "");
+                    yield s.isBlank() ? null : new BigDecimal(s);
+                }
+
+                case "DATE" -> parseDate(rawValue, paramName);
+
+                case "BOOLEAN" -> {
+                    if (rawValue instanceof Boolean b) yield b;
+                    yield Boolean.parseBoolean(rawValue.toString());
+                }
+
+                default -> throw new ValidationException("Unsupported Global Param Type: " + type);
+            };
+        } catch (RuntimeException e) {
+            throw new ValidationException(String.format(
+                    "Type Mismatch for '%s': Cannot convert '%s' to %s. Error: %s",
+                    paramName, rawValue, type, e.getMessage()));
+        }
+    }
+
+    private LocalDate parseDate(Object obj, String paramName) {
+        if (obj instanceof LocalDate) return (LocalDate) obj;
+        if (obj instanceof java.sql.Date d) return d.toLocalDate();
+        if (obj instanceof java.util.Date d) return new java.sql.Date(d.getTime()).toLocalDate();
+
+        String str = obj.toString().trim();
+        if (str.isBlank()) return null;
+
+        for (DateTimeFormatter fmt : SUPPORTED_DATE_FMTS) {
+            try { return LocalDate.parse(str, fmt); } catch (DateTimeParseException ignored) { }
+        }
+        throw new ValidationException("Invalid Date format for '" + paramName + "': " + str +
+                ". Expected ISO (yyyy-MM-dd) or common formats.");
+    }
+}
+package com.tcs.fincore.ReportBuilder.service.runtime;
+
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.model.variant.FilterRule;
+import com.tcs.fincore.ReportBuilder.model.variant.ReportVariant;
+import com.tcs.fincore.ReportBuilder.model.variant.VariantParamDef;
+import com.tcs.fincore.ReportBuilder.util.GlobalParamResolver;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+import java.util.stream.Collectors;
+
+/**
+ * PRODUCTION-READY: Report Runtime Service V2.4
+ * FIXED: Order of Placeholder Injection in applyBatchParams.
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class ReportRuntimeService {
+
+    private final GlobalParamEngine globalParamEngine;
+    private final GlobalParamResolver globalParamResolver;
+    
+    public void prepareRuntimeContext(
+            ReportTemplate template,
+            ReportVariant variant,
+            Map<String, Object> inputParams) {
+
+        log.debug("Preparing runtime context. Input Params keys: {}",
+                inputParams != null ? inputParams.keySet() : "null");
+
+        Map<String, Object> runtimeContext = globalParamEngine.resolveContext(
+                template,
+                inputParams,
+                true
+        );
+        applyColumnFilters(template);
+        resolveTemplateGlobals(template, runtimeContext);
+        if (variant != null) {
+            applyVariantAndParams(template, variant, runtimeContext);
+        }
+    }
+
+    /**
+     * Prepares the template for BATCH analysis.
+     */
+    public void applyBatchParams(
+            ReportTemplate template,
+            ReportVariant variant,
+            Map<String, Object> commonParams,
+            String varyingParamName,
+            Map<String, Map<String, Object>> preFetchedGlobals) {
+
+        log.info("Applying batch params for template: {}, varying: {}",
+                template.getReportMeta().getReportId(), varyingParamName);
+
+        Map<String, Object> batchContext = new HashMap<>(commonParams != null ? commonParams : Map.of());
+        batchContext = buildBatchGlobalContext(template, batchContext, varyingParamName);
+
+        // ---  Inject Varying Dimension Placeholder FIRST ---
+        if (varyingParamName != null) {
+            // Force the placeholder, overwriting any nulls/defaults
+            batchContext.put(varyingParamName, "BATCH_VAR_PLACEHOLDER");
+            log.debug("Injected BATCH_VAR_PLACEHOLDER for '{}'", varyingParamName);
+        }
+
+        // Inject placeholders for OTHER missing globals to prevent resolution errors
+        if (template.getGlobalParams() != null) {
+            for (ReportTemplate.GlobalParamDef def : template.getGlobalParams()) {
+                if (!batchContext.containsKey(def.getName())) {
+//                    batchContext.put(def.getName(), "0");
+//                    log.debug("Injected safety placeholder '0' for skipped global '{}'", def.getName());
+
+                    //  If we have pre-fetched values, inject the whole COLLECTION.
+                    //  This forces QueryPatternAnalyzer to create an IN clause (Bulk Filter).
+                    if (preFetchedGlobals != null && preFetchedGlobals.containsKey(def.getName())) {
+                        Collection<Object> distinctValues = new HashSet<>(preFetchedGlobals.get(def.getName()).values());
+                        batchContext.put(def.getName(), new ArrayList<>(distinctValues));
+                        log.debug("Injected BULK list for global '{}' ({} values)", def.getName(), distinctValues.size());
+                    } else {
+                        batchContext.put(def.getName(), "0"); // Fallback placeholder
+                    }
+                }
+            }
+        }
+
+        applyColumnFilters(template);
+        resolveTemplateGlobals(template, batchContext);
+
+        if (variant != null) {
+            applyVariantRulesInternal(template, variant, batchContext, varyingParamName);
+        }
+    }
+
+    private Map<String, Object> buildBatchGlobalContext(
+            ReportTemplate template,
+            Map<String, Object> params,
+            String varyingParamName) {
+        return globalParamEngine.resolveContext(template, params, false);
+    }
+
+    private void applyColumnFilters(ReportTemplate template) {
+        if (template.getReportData() == null ||
+                template.getReportData().getColumns() == null ||
+                template.getReportData().getRows() == null) {
+            return;
+        }
+
+        List<ReportTemplate.ColumnDefinition> cols = template.getReportData().getColumns();
+        Map<Integer, List<ReportTemplate.TemplateColumnFilter>> activeColFilters = new HashMap<>();
+        for (int i = 0; i < cols.size(); i++) {
+            if (cols.get(i).getTemplateColumnFilters() != null &&
+                    !cols.get(i).getTemplateColumnFilters().isEmpty()) {
+                activeColFilters.put(i, cols.get(i).getTemplateColumnFilters());
+            }
+        }
+
+        if (activeColFilters.isEmpty()) return;
+
+        for (ReportTemplate.Row row : template.getReportData().getRows()) {
+            if (row.getCells() == null) continue;
+            for (Map.Entry<Integer, List<ReportTemplate.TemplateColumnFilter>> entry : activeColFilters.entrySet()) {
+                int colIdx = entry.getKey();
+                List<ReportTemplate.TemplateColumnFilter> colFilters = entry.getValue();
+
+                if (colIdx >= row.getCells().size()) continue;
+                ReportTemplate.Cell cell = row.getCells().get(colIdx);
+                if (cell == null) continue;
+
+                if (cell.getType() != null && cell.getType().startsWith("DB_") && cell.getSource() != null) {
+                    applyFiltersToMapIfTableMatches(cell.getSource(), colFilters);
+                }
+                else if ("FORMULA".equalsIgnoreCase(cell.getType()) && cell.getVariables() != null) {
+                    cell.getVariables().values().stream()
+                            .filter(v -> v instanceof Map)
+                            .map(v -> (Map<String, Object>) v)
+                            .filter(m -> String.valueOf(m.get("type")).startsWith("DB_"))
+                            .forEach(m -> applyFiltersToMapIfTableMatches(m, colFilters));
+                }
+            }
+        }
+    }
+
+    private void applyFiltersToMapIfTableMatches(
+            Map<String, Object> sourceMap,
+            List<ReportTemplate.TemplateColumnFilter> colFilters) {
+
+        String cellTableName = (String) sourceMap.get("table");
+        if (cellTableName == null) return;
+
+        for (ReportTemplate.TemplateColumnFilter cf : colFilters) {
+            if (cf.getTableName().equalsIgnoreCase(cellTableName)) {
+                mergeFiltersIntoSource(sourceMap, cf.getFilters());
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void resolveTemplateGlobals(ReportTemplate template, Map<String, Object> context) {
+        if (template.getReportMeta() != null && template.getReportMeta().getExtras() != null) {
+            Object resolvedExtras = globalParamResolver.resolveRecursive(
+                    template.getReportMeta().getExtras(),
+                    context
             );
-            v.setParams(loadParams(v.getVariantId()));
-            v.setFilterRules(loadRules(v.getVariantId()));
-            return v;
-        } catch (EmptyResultDataAccessException ex) {
-            throw new ValidationException("Active variant not found for templateId=" +
-                    templateId + ", variantCode=" + variantCode);
+            template.getReportMeta().setExtras((List<Map<String, Object>>) resolvedExtras);
+        }
+
+        if (template.getReportData().getRows() == null) return;
+        for (ReportTemplate.Row row : template.getReportData().getRows()) {
+            if (row.getDynamicConfig() != null) {
+                row.setDynamicConfig((Map<String, Object>)
+                        globalParamResolver.resolveRecursive(row.getDynamicConfig(), context));
+            }
+
+            if (row.getCells() == null) continue;
+            for (ReportTemplate.Cell cell : row.getCells()) {
+                if (cell == null) continue;
+                String type = cell.getType() != null ? cell.getType().toUpperCase() : "TEXT";
+
+                if ("TEXT".equals(type)) {
+                    cell.setValue(globalParamResolver.resolveValue(cell.getValue(), context));
+                }
+
+                if (cell.getSource() != null) {
+                    cell.setSource((Map<String, Object>)
+                            globalParamResolver.resolveRecursive(cell.getSource(), context));
+                }
+
+                if ("FORMULA".equals(type)) {
+                    if (cell.getVariables() != null) {
+                        cell.setVariables((Map<String, Object>)
+                                globalParamResolver.resolveRecursive(cell.getVariables(), context));
+                    }
+//                    if (cell.getExpression() != null && cell.getExpression().contains("$G{")) {
+//                        Object resolvedExpr = globalParamResolver.resolveValue(cell.getExpression(), context);
+//                        cell.setExpression(String.valueOf(resolvedExpr));
+//                    }
+                    // 2. Safe Interpolation for Formulas
+                    if (cell.getExpression() != null && cell.getExpression().contains("$G{")) {
+                        // Use custom interpolation that adds quotes to Strings
+                        String newExpr = interpolateFormulaSafe(cell.getExpression(), context);
+                        cell.setExpression(newExpr);
+                    }
+
+                }
+            }
         }
     }
 
-    private List<VariantParamDef> loadParams(String variantId) {
-        String sql = """
-                SELECT PARAM_ID, VARIANT_ID, PARAM_NAME, LABEL, PARAM_TYPE,
-                       REQUIRED_YN, MULTI_VALUED_YN, VALIDATION_REGEX, UI_HINT
-                  FROM RB_VARIANT_PARAM_DEF
-                 WHERE VARIANT_ID = :vid
-                 ORDER BY PARAM_NAME
-                """;
+    private String interpolateFormulaSafe(String expression, Map<String, Object> context) {
+        // Pattern to find $G{VAR}
+        java.util.regex.Pattern p = java.util.regex.Pattern.compile("\\$G\\{([a-zA-Z0-9_]+)\\}");
+        java.util.regex.Matcher m = p.matcher(expression);
 
-        return jdbc.query(sql, Map.of("vid", variantId), new ParamRowMapper());
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            String key = m.group(1);
+            Object val = context.get(key);
+            String replacement;
+
+            if (val == null) {
+                replacement = "null";
+            } else if (val instanceof Number || val instanceof Boolean) {
+                // Numbers/Booleans injected as-is (Safe)
+                replacement = String.valueOf(val);
+            } else {
+                // Strings: Escape and Wrap in Single Quotes
+                // This turns 05999 into '05999', preventing Octal parsing errors
+                String safeVal = String.valueOf(val).replace("'", "\\'");
+                replacement = "'" + safeVal + "'";
+            }
+
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
     }
 
-    private List<FilterRule> loadRules(String variantId) {
-        String sql = """
-                SELECT RULE_ID, VARIANT_ID, SCOPE_TYPE, SCOPE_VALUE,
-                       PARAM_NAME, DB_COLUMN, OPERATOR
-                  FROM RB_FILTER_RULE
-                 WHERE VARIANT_ID = :vid
-                """;
-
-        return jdbc.query(sql, Map.of("vid", variantId), new RuleRowMapper());
+    public void applyVariantAndParams(ReportTemplate template, ReportVariant variant, Map<String, Object> params) {
+        applyVariantRulesInternal(template, variant, params, null);
     }
 
-    // --- RowMappers ---
+    private void applyVariantRulesInternal(
+            ReportTemplate template,
+            ReportVariant variant,
+            Map<String, Object> params,
+            String varyingParamName) {
 
-    private static class VariantRowMapper implements RowMapper<ReportVariant> {
-        @Override
-        public ReportVariant mapRow(ResultSet rs, int rowNum) throws SQLException {
-            ReportVariant v = new ReportVariant();
-            v.setVariantId(rs.getString("VARIANT_ID"));
-            v.setTemplateId(rs.getString("TEMPLATE_ID"));
-            v.setVariantCode(rs.getString("VARIANT_CODE"));
-            v.setVariantName(rs.getString("VARIANT_NAME"));
-            v.setDescription(rs.getString("DESCRIPTION"));
-            v.setStatus(rs.getString("STATUS"));
-            return v;
+        if (variant == null) return;
+        validateParameters(variant, params, varyingParamName);
+
+        Map<String, String> paramTypes = buildParamTypesMap(variant);
+        List<FilterRule> rules = variant.getFilterRules() != null ? variant.getFilterRules() : List.of();
+        if (template.getReportData().getRows() == null) return;
+
+        for (ReportTemplate.Row row : template.getReportData().getRows()) {
+            if (row.getCells() != null) {
+                for (ReportTemplate.Cell cell : row.getCells()) {
+                    if (cell == null || cell.getType() == null) continue;
+                    String type = cell.getType().toUpperCase(Locale.ROOT);
+
+                    if (type.startsWith("DB_")) {
+                        applyRulesToSource(cell.getSource(), rules, params, paramTypes, varyingParamName, false);
+                    } else if ("FORMULA".equalsIgnoreCase(type) && cell.getVariables() != null) {
+                        cell.getVariables().values().stream()
+                                .filter(v -> v instanceof Map)
+                                .map(v -> (Map<String, Object>) v)
+                                .forEach(m -> applyRulesToSource(m, rules, params, paramTypes, varyingParamName, false));
+                    }
+                }
+            }
+            if ("DYNAMIC".equalsIgnoreCase(row.getRowType()) && row.getDynamicConfig() != null) {
+                applyRulesToSource(row.getDynamicConfig(), rules, params, paramTypes, varyingParamName, true);
+            }
         }
     }
 
-    private static class ParamRowMapper implements RowMapper<VariantParamDef> {
-        @Override
-        public VariantParamDef mapRow(ResultSet rs, int rowNum) throws SQLException {
-            VariantParamDef p = new VariantParamDef();
-            p.setParamId(rs.getLong("PARAM_ID"));
-            p.setVariantId(rs.getString("VARIANT_ID"));
-            p.setParamName(rs.getString("PARAM_NAME"));
-            p.setLabel(rs.getString("LABEL"));
-            p.setParamType(rs.getString("PARAM_TYPE"));
-            p.setRequired("Y".equalsIgnoreCase(rs.getString("REQUIRED_YN")));
-            p.setMultiValued("Y".equalsIgnoreCase(rs.getString("MULTI_VALUED_YN")));
-            p.setValidationRegex(rs.getString("VALIDATION_REGEX"));
-            p.setUiHint(rs.getString("UI_HINT"));
-            return p;
+    @SuppressWarnings("unchecked")
+    private void applyRulesToSource(
+            Map<String, Object> source,
+            List<FilterRule> rules,
+            Map<String, Object> params,
+            Map<String, String> paramTypes,
+            String varyingParamName,
+            boolean isDynamicRow) {
+
+        if (source == null) return;
+        String table = (String) source.get("table");
+        Map<String, Object> filters = new HashMap<>();
+        if (source.get("filters") instanceof Map) {
+            filters.putAll((Map<String, Object>) source.get("filters"));
+        }
+
+        for (FilterRule r : rules) {
+//            if (varyingParamName != null && r.getParamName().equals(varyingParamName)) continue;
+            if (!isRuleApplicable(r, table, isDynamicRow)) continue;
+
+            Object val = params.get(r.getParamName());
+            if (val == null) continue;
+
+            String column = r.getDbColumn();
+            String op = r.getOperator() != null ? r.getOperator() : "=";
+            String type = paramTypes.getOrDefault(r.getParamName(), "STRING");
+            Map<String, Object> newCondition = new HashMap<>();
+            newCondition.put("op", op);
+            newCondition.put("value", val);
+            newCondition.put("dataType", type);
+
+            Object existing = filters.get(column);
+            List<Object> conditionList = new ArrayList<>();
+            if (existing instanceof List) conditionList.addAll((List<Object>) existing);
+            else if (existing instanceof Map) conditionList.add(existing);
+
+            conditionList.add(newCondition);
+            filters.put(column, conditionList);
+        }
+
+        source.put("filters", filters);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void mergeFiltersIntoSource(Map<String, Object> source, Map<String, Object> newFilters) {
+        if (newFilters == null || newFilters.isEmpty()) return;
+        Map<String, Object> existingFilters;
+        if (source.get("filters") instanceof Map) {
+            existingFilters = new HashMap<>((Map<String, Object>) source.get("filters"));
+        } else {
+            existingFilters = new HashMap<>();
+        }
+
+        for (Map.Entry<String, Object> entry : newFilters.entrySet()) {
+            String dbCol = entry.getKey();
+            Object newConditions = entry.getValue();
+            Object existingConditions = existingFilters.get(dbCol);
+            List<Object> mergedList = new ArrayList<>();
+
+            if (existingConditions instanceof List) {
+                mergedList.addAll((List<Object>) existingConditions);
+            } else if (existingConditions != null) {
+                mergedList.add(existingConditions);
+            }
+
+            if (newConditions instanceof List) {
+                mergedList.addAll((List<Object>) newConditions);
+            } else if (newConditions != null) {
+                mergedList.add(newConditions);
+            }
+
+            existingFilters.put(dbCol, mergedList);
+        }
+        source.put("filters", existingFilters);
+    }
+
+    private void validateParameters(ReportVariant variant, Map<String, Object> params, String varyingParamName) {
+        if (variant.getParams() == null) return;
+        for (VariantParamDef def : variant.getParams()) {
+            if (varyingParamName != null && def.getParamName().equals(varyingParamName)) continue;
+            if (def.isRequired() && !params.containsKey(def.getParamName())) {
+                throw new ValidationException("Missing required parameter: " + def.getParamName());
+            }
         }
     }
 
-    private static class RuleRowMapper implements RowMapper<FilterRule> {
-        @Override
-        public FilterRule mapRow(ResultSet rs, int rowNum) throws SQLException {
-            FilterRule r = new FilterRule();
-            r.setRuleId(rs.getLong("RULE_ID"));
-            r.setVariantId(rs.getString("VARIANT_ID"));
-            r.setScopeType(rs.getString("SCOPE_TYPE"));
-            r.setScopeValue(rs.getString("SCOPE_VALUE"));
-            r.setParamName(rs.getString("PARAM_NAME"));
-            r.setDbColumn(rs.getString("DB_COLUMN"));
-            r.setOperator(rs.getString("OPERATOR"));
-            return r;
+    private boolean isRuleApplicable(FilterRule r, String table, boolean dynamicRow) {
+        String st = r.getScopeType() == null ? "ALL_DB" : r.getScopeType().toUpperCase(Locale.ROOT);
+        String sv = r.getScopeValue();
+        return switch (st) {
+            case "ALL_DB" -> true;
+            case "TABLE" -> table != null && table.equalsIgnoreCase(sv);
+            case "DYNAMIC_TABLE" -> dynamicRow && table != null && table.equalsIgnoreCase(sv);
+            default -> false;
+        };
+    }
+
+    private Map<String, String> buildParamTypesMap(ReportVariant variant) {
+        if (variant == null || variant.getParams() == null) return Map.of();
+        return variant.getParams().stream()
+                .collect(Collectors.toMap(VariantParamDef::getParamName,
+                        d -> d.getParamType() != null ? d.getParamType() : "STRING", (a, b) -> a));
+    }
+}
+storage :
+package com.tcs.fincore.ReportBuilder.service.storage;
+
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.model.variant.ReportVariant;
+import com.tcs.fincore.ReportBuilder.model.variant.VariantParamDef;
+import com.tcs.fincore.ReportBuilder.repository.ETLDateRepository;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static com.tcs.fincore.ReportBuilder.util.DateUtilsHelper.toLocalDate;
+
+
+/**
+ * Resolves report execution date used for HDFS output path.
+ *
+ * Resolution order:
+ * 1) User payload date (variant DATE param preferred)
+ * 2) Known date-like keys from payload
+ * 3) FINCORE_ETL_DATE fallback query
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class ReportExecutionDateResolver {
+
+    private static final List<String> FALLBACK_DATE_KEYS = List.of(
+            "reportDate", "report_date", "asOnDate", "as_of_date", "etlDate", "businessDate", "processingDate"
+    );
+    private final ETLDateRepository etlDateRepository;
+
+
+    public LocalDate resolveStorageDate(Map<String, Object> inputParams, ReportVariant variant) {
+        Map<String, Object> safeParams = inputParams != null ? inputParams : Map.of();
+
+        Optional<LocalDate> payloadDate = resolveFromVariantDateParams(safeParams, variant)
+                .or(() -> resolveFromKnownPayloadKeys(safeParams));
+
+        if (payloadDate.isPresent()) {
+            return payloadDate.get();
         }
+
+        return toLocalDate(etlDateRepository.resolveFromEtlDateTable()).orElseThrow(() ->
+                    new ValidationException("ETL date query returned a value that could not be parsed as date."));
+    }
+
+    private Optional<LocalDate> resolveFromVariantDateParams(Map<String, Object> inputParams, ReportVariant variant) {
+        if (variant == null || variant.getParams() == null || variant.getParams().isEmpty()) {
+            return Optional.empty();
+        }
+
+        for (VariantParamDef param : variant.getParams()) {
+            if (param == null || param.getParamName() == null) {
+                continue;
+            }
+
+            if (!"DATE".equalsIgnoreCase(param.getParamType())) {
+                continue;
+            }
+
+            Object rawValue = inputParams.get(param.getParamName());
+            Optional<LocalDate> parsed = toLocalDate(rawValue);
+            if (parsed.isPresent()) {
+                log.debug("Resolved storage date from variant DATE parameter '{}': {}",
+                        param.getParamName(), parsed.get());
+                return parsed;
+            }
+        }
+
+        return Optional.empty();
+    }
+
+    private Optional<LocalDate> resolveFromKnownPayloadKeys(Map<String, Object> inputParams) {
+        for (String key : FALLBACK_DATE_KEYS) {
+            Optional<LocalDate> parsed = toLocalDate(inputParams.get(key));
+            if (parsed.isPresent()) {
+                log.debug("Resolved storage date from payload key '{}': {}", key, parsed.get());
+                return parsed;
+            }
+        }
+        return Optional.empty();
+    }
+
+}
+package com.tcs.fincore.ReportBuilder.service.storage;
+
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+
+@Slf4j
+@Service
+public class ReportStoragePathService {
+
+    public Path ensureDateBasedReportDirectory(FileSystem fileSystem,
+                                               String basePath,
+                                               LocalDate date,
+                                               String reportId,
+                                               String subDirectory) throws IOException {
+        String dateStr = date.format(DateTimeFormatter.ISO_LOCAL_DATE);
+        String safeReportId = sanitizePathSegment(reportId);
+
+        String resolvedSubDir = (subDirectory == null || subDirectory.isBlank())
+                ? ""
+                : "/" + sanitizePathSegment(subDirectory);
+
+        Path path = new Path(basePath, dateStr + "/" + safeReportId + resolvedSubDir);
+        if (!fileSystem.exists(path)) {
+            boolean created = fileSystem.mkdirs(path);
+            if (!created) {
+                throw new IOException("Failed to create HDFS directory: " + path);
+            }
+            log.debug("Created HDFS directory: {}", path);
+        }
+        return path;
+    }
+
+    public String sanitizePathSegment(String value) {
+        if (value == null || value.isBlank()) {
+            throw new ValidationException("Path segment cannot be null or blank");
+        }
+        String sanitized = value.replaceAll("[^A-Za-z0-9_\\-]", "_");
+        if (sanitized.contains("..") || sanitized.startsWith("/") || sanitized.startsWith("\\")) {
+            throw new ValidationException("Invalid path segment: " + value);
+        }
+        return sanitized.length() > 64 ? sanitized.substring(0, 64) : sanitized;
+    }
+}
+template:
+package com.tcs.fincore.ReportBuilder.service.template;
+
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec;
+
+import java.util.List;
+import java.util.Map;
+
+public interface TemplateProcessorService {
+
+    void validate(ReportTemplate template);
+
+    /**
+     * Assigns deterministic cell ids: cell_R__{rowId}_C__{colId}.
+     */
+    void assignIds(ReportTemplate template);
+
+    /**
+     * Extract all DB specs (direct cell DB_* + inline DB_* in formula variables).
+     */
+    List<DataSourceSpec> extractDbSpecs(ReportTemplate template);
+
+    /**
+     * expand dynamic rows if any (no-op unless dynamicConfig present).
+     */
+    void expandDynamicRows(ReportTemplate template);
+
+    /**
+     * Extract specs from Global Parameters (Mode=QUERY)
+     */
+    List<DataSourceSpec> extractGlobalParamSpecs(ReportTemplate t, Map<String, Object> staticContext);
+
+    /**
+     * Convert template + computed cell values to ExportModel.
+     */
+    ExportModel toExportModel(ReportTemplate template, Map<String, Object> computedValues);
+}
+
+
+
+package com.tcs.fincore.ReportBuilder.service.template;
+
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.model.ExportModel;
+import com.tcs.fincore.ReportBuilder.model.ReportTemplate;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec;
+import com.tcs.fincore.ReportBuilder.service.aggregation.DataSourceSpec.Type;
+import com.tcs.fincore.ReportBuilder.util.FilterSqlBuilder;
+import com.tcs.fincore.ReportBuilder.util.GlobalParamResolver;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+
+@Slf4j
+@Service
+public class TemplateProcessorServiceImpl implements TemplateProcessorService {
+
+    @Value("${report.batch.max-specs-per-template:10000}")
+    private int maxDynamicRowLimit;
+
+    private final NamedParameterJdbcTemplate jdbc;
+    private final GlobalParamResolver globalParamResolver;
+    private static final Set<String> VALID_ORDER_DIRECTIONS = Set.of("ASC", "DESC");
+
+    @Value("${report.logo.path:/path/to/sbi-logo.png}")
+    private String defaultLogoPath;
+
+    public TemplateProcessorServiceImpl(NamedParameterJdbcTemplate jdbc, GlobalParamResolver globalParamResolver) {
+        this.jdbc = jdbc;
+        this.globalParamResolver = globalParamResolver;
+    }
+
+    @Override
+    public void validate(ReportTemplate t) {
+        if (t == null) {
+            throw new ValidationException("Template is null");
+        }
+
+        if (t.getReportMeta() == null || t.getReportMeta().getReportName() == null ||
+                t.getReportMeta().getReportName().isBlank()) {
+            throw new ValidationException("reportName is required");
+        }
+
+        if (t.getReportData() == null) {
+            throw new ValidationException("reportData is required");
+        }
+
+        if (t.getReportData().getColumns() == null || t.getReportData().getColumns().isEmpty()) {
+            throw new ValidationException("At least one column definition is required");
+        }
+
+        if (t.getReportData().getRows() == null) {
+            t.getReportData().setRows(new ArrayList<>());
+        }
+
+        Set<String> colIds = new HashSet<>();
+        for (ReportTemplate.ColumnDefinition c : t.getReportData().getColumns()) {
+            if (c.getId() == null || c.getId().isBlank()) {
+                throw new ValidationException("Column id cannot be null/blank");
+            }
+            if (!colIds.add(c.getId())) {
+                throw new ValidationException("Duplicate column id: " + c.getId());
+            }
+        }
+
+        log.debug("Template validation passed: {} with {} columns, {} rows",
+                t.getReportMeta().getReportName(),
+                t.getReportData().getColumns().size(),
+                t.getReportData().getRows().size());
+    }
+
+    @Override
+    public void assignIds(ReportTemplate t) {
+        int rowNum = 0;
+
+        for (ReportTemplate.Row row : t.getReportData().getRows()) {
+            if (row.getCells() == null) {
+                continue;
+            }
+
+            if (row.getId() == null || row.getId().isBlank()) {
+                throw new ValidationException("Row id cannot be null/blank at row index: " + rowNum);
+            }
+
+            int colNum = 0;
+            for (ReportTemplate.Cell cell : row.getCells()) {
+                if (cell.getId() == null || cell.getId().isBlank()) {
+                    if (colNum >= t.getReportData().getColumns().size()) {
+                        throw new ValidationException(
+                                "Cell at row " + rowNum + " col " + colNum + " exceeds column definitions");
+                    }
+
+                    String colId = t.getReportData().getColumns().get(colNum).getId();
+                    cell.setId("cell_" + row.getId() + "_" + colId);
+                }
+                colNum++;
+            }
+            rowNum++;
+        }
+
+        log.debug("Assigned IDs to {} rows", rowNum);
+    }
+
+    @Override
+    public List<DataSourceSpec> extractDbSpecs(ReportTemplate t) {
+        List<DataSourceSpec> out = new ArrayList<>();
+
+        if (t.getReportData().getRows() == null) {
+            return out;
+        }
+
+        for (ReportTemplate.Row row : t.getReportData().getRows()) {
+            if (row.getCells() == null) continue;
+
+            for (ReportTemplate.Cell cell : row.getCells()) {
+                String type = cell.getType() == null ? "TEXT" : cell.getType().toUpperCase(Locale.ROOT);
+
+                if (type.startsWith("DB_")) {
+                    try {
+                        Map<String, Object> src = cell.getSource();
+                        if (src == null) {
+                            throw new ValidationException(
+                                    "DB_* cell missing 'source' field: " + cell.getId());
+                        }
+
+                        String table = (String) src.get("table");
+                        String column = (String) src.get("column");
+
+                        if (table == null || table.isBlank()) {
+                            throw new ValidationException(
+                                    "DB cell " + cell.getId() + " missing table name");
+                        }
+
+                        if (column == null || column.isBlank()) {
+                            throw new ValidationException(
+                                    "DB cell " + cell.getId() + " missing column name");
+                        }
+
+                        out.add(new DataSourceSpec(
+                                cell.getId(),
+                                Type.valueOf(type),
+                                table,
+                                column,
+                                safeMap(src.get("filters")),
+                                "cell:" + cell.getId()
+                        ));
+
+                    } catch (IllegalArgumentException e) {
+                        throw new ValidationException(
+                                "Invalid DB type '" + type + "' for cell " + cell.getId());
+                    }
+                }
+
+                if ("FORMULA".equalsIgnoreCase(type) && cell.getVariables() != null) {
+                    for (Map.Entry<String, Object> var : cell.getVariables().entrySet()) {
+                        if (var.getValue() instanceof Map<?, ?>) {
+                            try {
+                                Map<String, Object> map = safeMap(var.getValue());
+                                String vType = String.valueOf(map.getOrDefault("type", ""))
+                                        .toUpperCase(Locale.ROOT);
+
+                                if (vType.startsWith("DB_")) {
+                                    String table = (String) map.get("table");
+                                    String column = (String) map.get("column");
+
+                                    if (table == null || table.isBlank()) {
+                                        throw new ValidationException(
+                                                "Inline DB variable '" + var.getKey() +
+                                                        "' in cell " + cell.getId() + " missing table");
+                                    }
+
+                                    if (column == null || column.isBlank()) {
+                                        throw new ValidationException(
+                                                "Inline DB variable '" + var.getKey() +
+                                                        "' in cell " + cell.getId() + " missing column");
+                                    }
+
+                                    out.add(new DataSourceSpec(
+                                            cell.getId() + "::var::" + var.getKey(),
+                                            Type.valueOf(vType),
+                                            table,
+                                            column,
+                                            safeMap(map.get("filters")),
+                                            "inline:" + var.getKey()
+                                    ));
+                                }
+                            } catch (IllegalArgumentException e) {
+                                log.warn("Invalid DB type in inline variable '{}' of cell {}",
+                                        var.getKey(), cell.getId());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        log.debug("Extracted {} DB specs from template", out.size());
+        return out;
+    }
+
+    @Override
+    public void expandDynamicRows(ReportTemplate template) {
+        if (template.getReportData().getRows() == null) {
+            return;
+        }
+
+        List<ReportTemplate.Row> newRows = new ArrayList<>();
+        int dynamicRowsExpanded = 0;
+
+        for (ReportTemplate.Row row : template.getReportData().getRows()) {
+            if (!"DYNAMIC".equalsIgnoreCase(row.getRowType())) {
+                newRows.add(row);
+                continue;
+            }
+
+            Map<String, Object> cfg = row.getDynamicConfig();
+            if (cfg == null) {
+                throw new ValidationException("DYNAMIC row requires dynamicConfig");
+            }
+
+            String type = String.valueOf(cfg.get("type")).toUpperCase(Locale.ROOT);
+
+            if (!"DB_LIST".equals(type)) {
+                throw new ValidationException("Unsupported dynamic type: " + type);
+            }
+
+            String table = (String) cfg.get("table");
+
+            @SuppressWarnings("unchecked")
+            List<String> selectFields = (List<String>) cfg.get("select");
+
+            if (table == null || table.isBlank()) {
+                throw new ValidationException("DYNAMIC.DB_LIST missing table name");
+            }
+
+            if (selectFields == null || selectFields.isEmpty()) {
+                throw new ValidationException("DYNAMIC.DB_LIST missing select[] fields");
+            }
+
+            Map<String, Object> filters = safeMap(cfg.get("filters"));
+            String orderBy = cfg.containsKey("orderby") ? (String) cfg.get("orderby") : null;
+            int limit = cfg.containsKey("limit") ? ((Number) cfg.get("limit")).intValue() : 300;
+
+            if (limit < 1 || limit > maxDynamicRowLimit) {
+                throw new ValidationException(
+                        "DYNAMIC row limit must be between 1 and " + maxDynamicRowLimit + ", got: " + limit);
+            }
+
+            try {
+                List<Map<String, Object>> dbRows = fetchDynamic(table, selectFields, filters, orderBy, limit);
+
+                int rowCount = 1;
+                for (Map<String, Object> dbRow : dbRows) {
+                    ReportTemplate.Row r = new ReportTemplate.Row();
+                    r.setRowType("DATA");
+                    r.setId("DynamicRow" + rowCount);
+                    rowCount++;
+
+                    List<ReportTemplate.Cell> cells = new ArrayList<>();
+                    for (String field : selectFields) {
+                        ReportTemplate.Cell c = new ReportTemplate.Cell();
+                        c.setType("TEXT");
+                        c.setValue(dbRow.get(field));
+                        cells.add(c);
+                    }
+
+                    r.setCells(cells);
+                    newRows.add(r);
+                }
+
+                dynamicRowsExpanded += dbRows.size();
+                log.info("Expanded dynamic row -> {} new data rows from table {}", dbRows.size(), table);
+
+            } catch (RuntimeException e) {
+                log.error("Failed to expand dynamic row from table {}: {}", table, e.getMessage());
+                throw new ValidationException("Dynamic row expansion failed: " + e.getMessage(), e);
+            }
+        }
+
+        template.getReportData().setRows(newRows);
+
+        if (dynamicRowsExpanded > 0) {
+            log.info("Total dynamic rows expanded: {}", dynamicRowsExpanded);
+        }
+    }
+
+    private List<Map<String, Object>> fetchDynamic(
+            String table,
+            List<String> fields,
+            Map<String, Object> filters,
+            String orderBy,
+            int limit) {
+
+        FilterSqlBuilder.validateIdentifier(table);
+        fields.forEach(FilterSqlBuilder::validateIdentifier);
+
+        StringBuilder sql = new StringBuilder("SELECT ");
+        sql.append(String.join(",", fields));
+        sql.append(" FROM ").append(table);
+        sql.append(" WHERE 1=1");
+
+        Map<String, Object> params = new HashMap<>();
+
+        FilterSqlBuilder.appendFilters(sql, params, filters);
+
+        if (orderBy != null && !orderBy.isBlank()) {
+            validateOrderByClause(orderBy, fields);
+            sql.append(" ORDER BY ").append(orderBy);
+        }
+
+        sql.append(" FETCH FIRST ").append(limit).append(" ROWS ONLY");
+
+        log.debug("Executing dynamic row SQL: {}", sql);
+
+        try {
+            return jdbc.queryForList(sql.toString(), params);
+        } catch (RuntimeException e) {
+            log.error("Dynamic row query failed: {}", e.getMessage());
+            throw new ValidationException("Failed to fetch dynamic rows: " + e.getMessage(), e);
+        }
+    }
+
+    private void validateOrderByClause(String orderBy, List<String> allowedColumns) {
+        if (orderBy == null || orderBy.isBlank()) {
+            return;
+        }
+
+        String[] parts = orderBy.split(",");
+
+        for (String part : parts) {
+            String trimmed = part.trim();
+            String[] tokens = trimmed.split("\\s+");
+
+            if (tokens.length == 0 || tokens.length > 2) {
+                throw new ValidationException(
+                        "Invalid ORDER BY clause: '" + trimmed + "'. Expected: COLUMN [ASC|DESC]");
+            }
+
+            String column = tokens[0];
+            String direction = tokens.length == 2 ? tokens[1].toUpperCase() : "ASC";
+
+            if (!allowedColumns.contains(column)) {
+                throw new ValidationException(
+                        "ORDER BY column '" + column + "' not in SELECT fields: " + allowedColumns);
+            }
+
+            if (!VALID_ORDER_DIRECTIONS.contains(direction)) {
+                throw new ValidationException(
+                        "Invalid ORDER BY direction: '" + direction + "'. Must be ASC or DESC");
+            }
+
+            if (column.contains(";") || column.contains("--") || column.contains("/*") ||
+                    column.contains("*/") || column.contains("'") || column.contains("\"")) {
+                throw new ValidationException(
+                        "Invalid characters in ORDER BY column: " + column);
+            }
+        }
+    }
+
+    /**
+     * Extracts DB Specs from Global Parameters (Mode = QUERY).
+     * Applies static context (e.g., resolved dates) to filters before extraction.
+     */
+    @Override
+    public List<DataSourceSpec> extractGlobalParamSpecs(ReportTemplate t, Map<String, Object> staticContext) {
+        List<DataSourceSpec> out = new ArrayList<>();
+        if (t.getGlobalParams() == null) return out;
+
+        for (ReportTemplate.GlobalParamDef def : t.getGlobalParams()) {
+            if (def.getMode() != ReportTemplate.ParamMode.QUERY || def.getSource() == null) {
+                continue;
+            }
+
+            try {
+                // 1. Resolve Static Dependencies in Filters (e.g. $G{REPORT_DATE} -> '2025-01-01')
+                // We do NOT fail on missing deps here because the Varying Dimension (e.g. $G{BRANCH_CODE})
+                // will be missing (or set to placeholder) in staticContext.
+                Map<String, Object> resolvedSource = (Map<String, Object>)
+                        globalParamResolver.resolveRecursive(def.getSource(), staticContext);
+
+                // 2. Extract Fields
+                String table = (String) resolvedSource.get("table");
+                String column = (String) resolvedSource.get("column");
+                String typeStr = (String) resolvedSource.get("type");
+
+                if (table == null || column == null || typeStr == null) {
+                    log.warn("Skipping invalid Global Param Query def: {}", def.getName());
+                    continue;
+                }
+
+                // 3. Build Spec
+                // SpecID format: "GLOBAL::{ParamName}"
+                out.add(new DataSourceSpec(
+                        "GLOBAL::" + def.getName(),
+                        DataSourceSpec.Type.valueOf(typeStr.toUpperCase()),
+                        table,
+                        column,
+                        safeMap(resolvedSource.get("filters")),
+                        "GlobalParam:" + def.getName()
+                ));
+
+            } catch (RuntimeException e) {
+                log.error("Failed to extract spec for Global Param '{}': {}", def.getName(), e.getMessage());
+                // Don't crash entire batch analysis for one bad param, but log it.
+            }
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> safeMap(Object o) {
+        if (o instanceof Map<?, ?> m) {
+            Map<String, Object> nm = new LinkedHashMap<>();
+            m.forEach((k, v) -> nm.put(String.valueOf(k), v));
+            return nm;
+        }
+        return Map.of();
+    }
+
+    @Override
+    public ExportModel toExportModel(ReportTemplate t, Map<String, Object> computed) {
+        List<ExportModel.Column> exportCols = new ArrayList<>();
+        for (ReportTemplate.ColumnDefinition c : t.getReportData().getColumns()) {
+            exportCols.add(new ExportModel.Column(c.getId(), c.getName(), c.getFormat()));
+        }
+
+        List<ExportModel.Row> exportRows = new ArrayList<>();
+
+        for (ReportTemplate.Row row : t.getReportData().getRows()) {
+            List<Object> cellValues = new ArrayList<>();
+
+            if (row.getCells() != null) {
+                for (ReportTemplate.Cell cell : row.getCells()) {
+                    if ("TEXT".equalsIgnoreCase(cell.getType())) {
+                        if (cell.getRender() != null && !cell.getRender().isEmpty()) {
+                            Map<String, Object> m = new LinkedHashMap<>();
+                            m.put("value", cell.getValue());
+                            m.putAll(cell.getRender());
+                            cellValues.add(m);
+                        } else {
+                            cellValues.add(cell.getValue());
+                        }
+                        continue;
+                    }
+
+                    Object v = computed.get(cell.getId());
+                    Map<String, Object> wrapped = new LinkedHashMap<>();
+                    wrapped.put("value", v);
+
+                    if (cell.getRender() != null) {
+                        wrapped.putAll(cell.getRender());
+                    }
+                    cellValues.add(wrapped);
+                }
+            }
+
+            exportRows.add(new ExportModel.Row(row.getRowType(), cellValues));
+        }
+
+        // Get logo path from template metadata or use default
+        String logoPath = defaultLogoPath;
+        if (t.getTemplateMeta() != null /*&& t.getTemplateMeta().getHeaderLayout() != null*/) {
+            // You can extend TemplateMeta to include logoPath if needed
+            // For now using default configured path
+        }
+
+        return new ExportModel(
+                t.getReportMeta().getReportName(),
+                t.getReportMeta().getExtras(),
+                exportCols,
+                exportRows,
+                t.getTemplateMeta().getPageSize(),
+                t.getTemplateMeta().getPageOrientation(),
+                logoPath  // Pass logo path to ExportModel
+        );
     }
 }
