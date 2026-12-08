@@ -1,83 +1,15 @@
-flowchart TD
-    A([Start: main]) --> B[Initialize Spark, HDFS Base, Oracle Props & ETL Date]
-    B --> C[Log Start: cntr_summary_started = 1]
-    C --> D[Query Oracle BALANCE for CGLs 1260505001, 1260505003, 1111111111]
-    D --> E[Build CNTR Summary JSON & Log Status = 2]
-    E --> F[Call suspense_track]
+BALANCE_DATE: Date (today_date['date_string']) of the tracked balance snapshot.
 
-    F --> G[Query Max BALANCE_DATE from Oracle SUSPENSE_TRACKER]
-    G --> H[Generate Daily Dates: last_processed_date + 1 to today]
-    H --> I{More dates in list?}
+BRANCH_CODE: String; first 5 characters of glcc in Delta Lake (substring(glcc, 1, 5)) or BRANCH_CODE column in Oracle.
 
-    I -- Yes --> J[Call suspense_tracker for etl_date]
-    J --> K{process_run_id > 1?}
-    K -- Yes --> L[DELETE from SUSPENSE_TRACKER for posting_date]
-    K -- No --> M[Read Today & Yesterday Balances for 28 Target CGLs]
-    L --> M
+CURRENCY: String; characters 6–8 of glcc in Delta Lake (substring(glcc, 6, 3)) or CURRENCY column in Oracle.
 
-    M --> N[Full Outer Join Today vs Yesterday on BRANCH_CODE, CURRENCY, CGL]
-    N --> O[Classify TYPE & Compute FIRST_ERROR_DATE]
-    O --> P[Filter out IGNORE & Write to Oracle SUSPENSE_TRACKER]
-    P --> I
+CGL: String; characters 9–18 of glcc in Delta Lake (substring(glcc, 9, 10)) or CGL column in Oracle.
 
-    I -- No --> Q[Stop Spark Session & Exit 0]
+BALANCE: Numeric; coalesce(T_BAL, 0) from today's CLOSING_BALANCE (Delta Lake) or BALANCE (Oracle).
 
+INR_BALANCE: Numeric; coalesce(T_INR_BAL, 0) from today's INR_BALANCE.
 
+TYPE: String; NEW_ENTRY, DIFFERENCE, CLOSED, or ZERO_DIFFERENCE (IGNORE rows are filtered out before write).
 
-flowchart LR
-    subgraph Sources ["Data Sources"]
-        DL[(Delta Lake\nGL_DATALAKE_PATH)]
-        OB[(Oracle DB\nBALANCE Table)]
-        ST_READ[(Oracle DB\nSUSPENSE_TRACKER)]
-    end
-
-    subgraph SparkJob ["PySpark Pipeline (CNTR_SUMMARY_COUNT_SCRIPT)"]
-        MAIN[main\nCNTR Summary Generator]
-        TRACK[suspense_track\nDate Catch-Up Controller]
-        TRACKER[suspense_tracker\nDaily Reconciliation Engine]
-    end
-
-    subgraph Targets ["Outputs & Logs"]
-        LOG[(Oracle / ETL Log\nlog_etl)]
-        ST_WRITE[(Oracle DB\nSUSPENSE_TRACKER)]
-    end
-
-    OB --> MAIN
-    MAIN --> LOG
-    MAIN --> TRACK
-    ST_READ --> TRACK
-    TRACK --> TRACKER
-
-    DL -- Primary Read --> TRACKER
-    OB -. Fallback Read .-> TRACKER
-    ST_READ -- Yesterday FIRST_ERROR_DATE --> TRACKER
-
-    TRACKER --> ST_WRITE
-
-
-
-flowchart TD
-    S([Start: suspense_tracker for etl_date]) --> R{Try Delta Lake Read\nGL_DATALAKE_PATH}
-    R -- Success --> P1[Parse glcc into BRANCH_CODE, CURRENCY, CGL\nFilter 28 Target CGLs]
-    R -- Exception --> P2[Fallback: Query Oracle BALANCE\nfor yesterday to today]
-
-    P1 --> SPLIT[Split into today_df and yest_df]
-    P2 --> SPLIT
-
-    SPLIT --> JOIN[Full Outer Join today_df & yest_df\non BRANCH_CODE, CURRENCY, CGL]
-    JOIN --> C1{Y_BAL == 0 AND T_BAL != 0?}
-
-    C1 -- Yes --> T1[TYPE = NEW_ENTRY\nFIRST_ERROR_DATE = today]
-    C1 -- No --> C2{Y_BAL != 0 AND T_BAL != 0 AND\nBalance or INR Balance Changed?}
-
-    C2 -- Yes --> T2[TYPE = DIFFERENCE\nFIRST_ERROR_DATE = coalesce prev, today]
-    C2 -- No --> C3{Y_BAL != 0 AND T_BAL == 0?}
-
-    C3 -- Yes --> T3[TYPE = CLOSED\nFIRST_ERROR_DATE = coalesce prev, today]
-    C3 -- No --> C4{Y_BAL != 0 AND T_BAL != 0 AND\nY_BAL == T_BAL?}
-
-    C4 -- Yes --> T4[TYPE = ZERO_DIFFERENCE\nFIRST_ERROR_DATE = coalesce prev, today]
-    C4 -- No --> T5[TYPE = IGNORE]
-
-    T1 & T2 & T3 & T4 --> W[Write final_df to Oracle SUSPENSE_TRACKER]
-    T5 --> DROP[Drop Row]
+FIRST_ERROR_DATE: Date; set to today_date['date_string'] for NEW_ENTRY or when yesterday's SUSPENSE_TRACKER.FIRST_ERROR_DATE is null; otherwise carried forward from yesterday's FIRST_ERROR_DATE.
