@@ -1,855 +1,911 @@
-config folder:
-package com.tcs.fincore.ReportBuilder.config;
+exception folder:
+package com.tcs.fincore.ReportBuilder.exception;
 
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-import org.springframework.scheduling.annotation.EnableAsync;
-import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
-
-import java.util.concurrent.ThreadPoolExecutor;
-
-/**
- *  NEW: Async configuration for non-blocking HDFS operations
- */
-@Configuration
-@EnableAsync
-@Slf4j
-public class AsyncConfig {
-
-    @Value("${spring.task.execution.pool.core-size:4}")
-    private int corePoolSize;
-
-    @Value("${spring.task.execution.pool.max-size:50}")
-    private int maxPoolSize;
-
-    @Value("${spring.task.execution.pool.queue-capacity:100}")
-    private int queueCapacity;
-
-    @Value("${spring.task.execution.thread-name-prefix:report-async-}")
-    private String threadNamePrefix;
-
-    /**
-     * Executor for async report generation and HDFS writes.
-     *
-     * <p>Uses {@link ThreadPoolExecutor.AbortPolicy} so HTTP request threads are never used to
-     * execute report work when the pool is saturated (which would make async endpoints appear
-     * synchronous).
-     */
-    @Bean(name = "reportExecutor")
-    public ThreadPoolTaskExecutor reportExecutor() {
-        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-
-        // Core threads always alive
-        executor.setCorePoolSize(corePoolSize);
-
-        // Max threads for peak load
-        executor.setMaxPoolSize(maxPoolSize);
-
-        // Queue capacity for backpressure
-        executor.setQueueCapacity(queueCapacity);
-
-        // Thread naming for debugging
-        executor.setThreadNamePrefix(threadNamePrefix);
-
-        // Fail fast when saturated instead of running on the caller thread.
-        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
-
-        // Graceful shutdown
-        executor.setWaitForTasksToCompleteOnShutdown(true);
-        executor.setAwaitTerminationSeconds(60);
-
-        executor.initialize();
-
-        log.info("Initialized async report executor: core={}, max={}, queue={}",
-                executor.getCorePoolSize(),
-                executor.getMaxPoolSize(),
-                executor.getQueueCapacity());
-
-        return executor;
-    }
-
-    /**
-     * Dedicated executor for batch report generation fan-out.
-     * Isolates single-mode async workloads from batch workloads.
-     */
-    @Bean(name = "batchReportGenerationExecutor")
-    public ThreadPoolTaskExecutor batchReportGenerationExecutor() {
-        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setCorePoolSize(10);
-        executor.setMaxPoolSize(60);
-        executor.setQueueCapacity(1000);
-        executor.setThreadNamePrefix("batch-report-gen-");
-        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
-        executor.setWaitForTasksToCompleteOnShutdown(true);
-        executor.setAwaitTerminationSeconds(60);
-        executor.initialize();
-
-        log.info("Initialized batch report generation executor: core={}, max={}, queue={}",
-                executor.getCorePoolSize(), executor.getMaxPoolSize(), executor.getQueueCapacity());
-        return executor;
-    }
-}
-package com.tcs.fincore.ReportBuilder.config;
-
-import com.fasterxml.jackson.annotation.JsonTypeInfo;
-import tools.jackson.databind.json.JsonMapper;
-import tools.jackson.databind.jsontype.BasicPolymorphicTypeValidator;
-import tools.jackson.databind.jsontype.PolymorphicTypeValidator;
-import tools.jackson.databind.DefaultTyping;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.CacheManager;
-import org.springframework.cache.annotation.EnableCaching;
-import org.springframework.cache.interceptor.CacheErrorHandler;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-import org.springframework.data.redis.cache.RedisCacheConfiguration;
-import org.springframework.data.redis.cache.RedisCacheManager;
-import org.springframework.data.redis.connection.RedisConnectionFactory;
-import org.springframework.data.redis.serializer.GenericJacksonJsonRedisSerializer;
-import org.springframework.data.redis.serializer.RedisSerializationContext;
-import org.springframework.data.redis.serializer.StringRedisSerializer;
-
-import java.time.Duration;
-import java.util.HashMap;
-import java.util.Map;
-
-@Slf4j
-@Configuration
-@EnableCaching
-public class CacheConfig {
-
-    @Bean
-    public CacheManager cacheManager(RedisConnectionFactory connectionFactory) {
-
-        PolymorphicTypeValidator typeValidator = BasicPolymorphicTypeValidator.builder()
-                .allowIfSubType("com.tcs.fincore.ReportBuilder.model.")
-                .allowIfSubType("com.tcs.fincore.ReportBuilder.dto.")
-                .allowIfSubType("com.tcs.fincore.ReportBuilder.batch.model.")
-                .allowIfSubType("java.util.")
-                .allowIfSubType("java.time.")
-                .allowIfSubType("java.lang.")
-                .build();
-
-        // (validator, typing, property name)
-        JsonMapper jsonMapper = JsonMapper.builder()
-                .activateDefaultTypingAsProperty(
-                        typeValidator,
-                        DefaultTyping.NON_FINAL,
-                        "@class"  // property name (default is "@class")
-                )
-                .build();
-
-        GenericJacksonJsonRedisSerializer serializer =
-                new GenericJacksonJsonRedisSerializer(jsonMapper);
-
-        RedisCacheConfiguration defaultConfig = RedisCacheConfiguration.defaultCacheConfig()
-                .entryTtl(Duration.ofMinutes(5))
-                .disableCachingNullValues()
-                .serializeKeysWith(
-                        RedisSerializationContext.SerializationPair.fromSerializer(
-                                new StringRedisSerializer()))
-                .serializeValuesWith(
-                        RedisSerializationContext.SerializationPair.fromSerializer(serializer));
-
-        Map<String, RedisCacheConfiguration> cacheConfigurations = new HashMap<>();
-        cacheConfigurations.put("reportTemplates", defaultConfig.entryTtl(Duration.ofMinutes(5)));
-        cacheConfigurations.put("reportVariants", defaultConfig.entryTtl(Duration.ofMinutes(5)));
-
-        RedisCacheManager cacheManager = RedisCacheManager.builder(connectionFactory)
-                .cacheDefaults(defaultConfig)
-                .withInitialCacheConfigurations(cacheConfigurations)
-                .transactionAware()
-                .build();
-
-        log.info("Redis cache manager initialized with secure type validation. Caches: {}", cacheConfigurations.keySet());
-        return cacheManager;
-    }
-
-    @Bean
-    public CacheErrorHandler errorHandler() {
-        return new CacheErrorHandler() {
-            @Override
-            public void handleCacheGetError(RuntimeException ex, org.springframework.cache.Cache cache, Object key) {
-                log.error("Cache GET error for cache='{}': {}", cache.getName(), ex.getMessage());
-            }
-
-            @Override
-            public void handleCachePutError(RuntimeException ex, org.springframework.cache.Cache cache, Object key, Object value) {
-                log.error("Cache PUT error for cache='{}': {}", cache.getName(), ex.getMessage());
-            }
-
-            @Override
-            public void handleCacheEvictError(RuntimeException ex, org.springframework.cache.Cache cache, Object key) {
-                log.error("Cache EVICT error for cache='{}': {}", cache.getName(), ex.getMessage());
-            }
-
-            @Override
-            public void handleCacheClearError(RuntimeException ex, org.springframework.cache.Cache cache) {
-                log.error("Cache CLEAR error for cache='{}': {}", cache.getName(), ex.getMessage());
-            }
-        };
-    }
-}
-package com.tcs.fincore.ReportBuilder.config;
-
-import lombok.extern.slf4j.Slf4j;
-import org.apache.hadoop.fs.FileSystem;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-
-import java.io.IOException;
-import java.net.URI;
-import java.net.URISyntaxException;
-
-@Configuration
-@Slf4j
-public class HadoopConfig {
-    @Value("${hadoop.fs.uri}")
-    private String hadoopFsUri;
-    @Value("${hadoop.fs.user}")
-    private String hadoopUser;
-
-    @Bean
-    public FileSystem fileSystem() {
-
-        log.info("Initializing HDFS connection to: {} as user: {}", hadoopFsUri, hadoopUser);
-        org.apache.hadoop.conf.Configuration config = new org.apache.hadoop.conf.Configuration();
-
-        // 1. Set the default FileSystem URI
-        config.set("fs.defaultFS", hadoopFsUri);
-
-        // 2. OPTIMIZATION: Disable client-side permission checking.
-        // This relies on the server to check permissions, preventing local OS user mismatch errors.
-//        config.set("dfs.client.use.datanode.hostname", "true");
-
-        // 3. ROBUSTNESS: Set timeouts (default is often too high or infinite)
-        config.set("ipc.client.connect.timeout", "5000"); // 5 seconds
-        config.set("ipc.client.rpc-timeout.ms", "30000"); // 30 seconds
-
-        // 4. Replication adjustment (optional, prevents warnings in single-node dev setups)
-        // config.set("dfs.replication", "1");
-        try {
-            // Returns a FileSystem instance. The FileSystem class handles caching internally.
-            // Spring will manage the lifecycle (closing it on shutdown).
-            return FileSystem.get(new URI(hadoopFsUri), config, hadoopUser);
-
-        } catch (IOException | InterruptedException | URISyntaxException e) {
-
-            log.error("CRITICAL: Failed to connect to HDFS at {}", hadoopFsUri, e);
-            throw new RuntimeException("Could not initialize Hadoop FileSystem", e);
-        }
-    }
-}
-package com.tcs.fincore.ReportBuilder.config;
-
-import tools.jackson.databind.DeserializationFeature;
-import tools.jackson.databind.SerializationFeature;
-import tools.jackson.databind.cfg.DateTimeFeature;
-import tools.jackson.databind.json.JsonMapper;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Primary;
-
-@Configuration
-public class JacksonConfig {
-
-    /**
-     * Primary application JsonMapper for Spring Boot 4.1+
-     * - Uses immutable builder pattern (Jackson 3 requirement)
-     * - JavaTimeModule auto-registered by default
-     * - FAIL_ON_UNKNOWN_PROPERTIES disabled for schema evolution tolerance
-     * - ISO-8601 date strings (not timestamps)
-     */
-    @Bean
-    @Primary
-    public JsonMapper jsonMapper() {
-        return JsonMapper.builder()
-                .disable(DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS)
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                .build();
-    }
-}
-package com.tcs.fincore.ReportBuilder.config;
-
-import com.tcs.fincore.ReportBuilder.kafka.dto.KafkaReportTriggerMessage;
-import com.tcs.fincore.ReportBuilder.kafka.dto.KafkaSingleReportTriggerMessage;
-import com.tcs.fincore.ReportBuilder.kafka.dto.ReportLifecycleEvent;
-import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.common.serialization.StringDeserializer;
-import org.apache.kafka.common.serialization.StringSerializer;
-import org.apache.kafka.common.serialization.Serializer;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-import org.springframework.kafka.annotation.EnableKafka;
-import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
-import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
-import org.springframework.kafka.core.DefaultKafkaProducerFactory;
-import org.springframework.kafka.core.KafkaTemplate;
-import org.springframework.kafka.core.ConsumerFactory;
-import org.springframework.kafka.core.ProducerFactory;
-import org.springframework.kafka.listener.DefaultErrorHandler;
-import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
-import org.springframework.kafka.listener.ContainerProperties;
-import org.springframework.kafka.support.ExponentialBackOffWithMaxRetries;
-import org.springframework.kafka.support.serializer.DeserializationException;
-import org.springframework.kafka.support.serializer.ErrorHandlingDeserializer;
-import org.springframework.kafka.support.serializer.JacksonJsonDeserializer;
-import org.springframework.kafka.support.serializer.JacksonJsonSerializer;
-
-import java.util.HashMap;
-import java.util.Map;
-
-@EnableKafka
-@Configuration(proxyBeanMethods = false)
-public class KafkaConfig {
-
-    private static final String TRUSTED_DTO_PACKAGE =
-            "*";
-
-    @Value("${spring.kafka.bootstrap-servers:localhost:9092}")
-    private String bootstrapServers;
-
-    @Value("${kafka.consumer.group-id:report-builder-group}")
-    private String groupId;
-
-    @Value("${kafka.consumer.concurrency:3}")
-    private int concurrency;
-
-    @Value("${kafka.consumer.max-poll-records:5}")
-    private int maxPollRecords;
-
-    @Value("${kafka.consumer.poll-timeout-ms:3000}")
-    private long pollTimeoutMs;
-
-    @Value("${kafka.retry.initial-interval-ms:1000}")
-    private long retryInitialIntervalMs;
-
-    @Value("${kafka.retry.max-interval-ms:30000}")
-    private long retryMaxIntervalMs;
-
-    @Value("${kafka.retry.multiplier:2.0}")
-    private double retryMultiplier;
-
-    @Value("${kafka.retry.max-attempts:3}")
-    private int retryMaxAttempts;
-
-    @Bean
-    public KafkaTemplate<String, Object> deadLetterKafkaTemplate() {
-        KafkaTemplate<String, Object> template =
-                new KafkaTemplate<>(deadLetterProducerFactory());
-        template.setObservationEnabled(true);
-        return template;
-    }
-
-    @Bean
-    public KafkaTemplate<String, ReportLifecycleEvent> reportEventKafkaTemplate() {
-        KafkaTemplate<String, ReportLifecycleEvent> template =
-                new KafkaTemplate<>(reportEventProducerFactory());
-        template.setObservationEnabled(true);
-        return template;
-    }
-
-    @Bean
-    public DefaultErrorHandler kafkaErrorHandler(KafkaTemplate<String, Object> deadLetterKafkaTemplate) {
-        int maxRetries = Math.max(0, retryMaxAttempts - 1);
-
-        ExponentialBackOffWithMaxRetries backOff = new ExponentialBackOffWithMaxRetries(maxRetries);
-        backOff.setInitialInterval(retryInitialIntervalMs);
-        backOff.setMaxInterval(retryMaxIntervalMs);
-        backOff.setMultiplier(retryMultiplier);
-
-        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(deadLetterKafkaTemplate);
-
-        DefaultErrorHandler handler = new DefaultErrorHandler(recoverer, backOff);
-        handler.addNotRetryableExceptions(DeserializationException.class);
-        return handler;
-    }
-
-    @Bean
-    public ConsumerFactory<String, KafkaReportTriggerMessage> batchReportTriggerConsumerFactory() {
-        return buildConsumerFactory(KafkaReportTriggerMessage.class);
-    }
-
-    @Bean
-    public ConcurrentKafkaListenerContainerFactory<String, KafkaReportTriggerMessage>
-    reportGenerationListenerContainerFactory(DefaultErrorHandler kafkaErrorHandler) {
-        ConcurrentKafkaListenerContainerFactory<String, KafkaReportTriggerMessage> factory =
-                new ConcurrentKafkaListenerContainerFactory<>();
-        factory.setConsumerFactory(batchReportTriggerConsumerFactory());
-        factory.setConcurrency(concurrency);
-        factory.setBatchListener(false);
-        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
-        factory.getContainerProperties().setPollTimeout(pollTimeoutMs);
-        factory.setCommonErrorHandler(kafkaErrorHandler);
-        return factory;
-    }
-
-    @Bean
-    public ConsumerFactory<String, KafkaSingleReportTriggerMessage> singleModeReportTriggerConsumerFactory() {
-        return buildConsumerFactory(KafkaSingleReportTriggerMessage.class);
-    }
-
-    @Bean
-    public ConcurrentKafkaListenerContainerFactory<String, KafkaSingleReportTriggerMessage>
-    singleModeReportListenerContainerFactory(DefaultErrorHandler kafkaErrorHandler) {
-        ConcurrentKafkaListenerContainerFactory<String, KafkaSingleReportTriggerMessage> factory =
-                new ConcurrentKafkaListenerContainerFactory<>();
-        factory.setConsumerFactory(singleModeReportTriggerConsumerFactory());
-        factory.setConcurrency(concurrency);
-        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
-        factory.getContainerProperties().setPollTimeout(pollTimeoutMs);
-        factory.setCommonErrorHandler(kafkaErrorHandler);
-        return factory;
-    }
-
-    private <T> DefaultKafkaConsumerFactory<String, T> buildConsumerFactory(Class<T> targetType) {
-        Map<String, Object> props = buildBaseConsumerProps();
-
-        JacksonJsonDeserializer<T> valueDeserializer = new JacksonJsonDeserializer<>(targetType);
-        valueDeserializer.ignoreTypeHeaders();
-        valueDeserializer.addTrustedPackages(TRUSTED_DTO_PACKAGE);
-
-        ErrorHandlingDeserializer<T> errorHandlingDeserializer =
-                new ErrorHandlingDeserializer<>(valueDeserializer);
-
-        DefaultKafkaConsumerFactory<String, T> factory =
-                new DefaultKafkaConsumerFactory<>(props, new StringDeserializer(), errorHandlingDeserializer);
-
-        factory.setConfigureDeserializers(false);
-        return factory;
-    }
-
-    private ProducerFactory<String, Object> deadLetterProducerFactory() {
-        return buildProducerFactory(new JacksonJsonSerializer<>());
-    }
-
-    private ProducerFactory<String, ReportLifecycleEvent> reportEventProducerFactory() {
-        return buildProducerFactory(new JacksonJsonSerializer<>());
-    }
-
-    private <V> DefaultKafkaProducerFactory<String, V> buildProducerFactory(Serializer<V> valueSerializer) {
-        Map<String, Object> props = buildBaseProducerProps();
-
-        DefaultKafkaProducerFactory<String, V> factory =
-                new DefaultKafkaProducerFactory<>(props, new StringSerializer(), valueSerializer);
-
-        factory.setConfigureSerializers(false);
-        return factory;
-    }
-
-    private Map<String, Object> buildBaseConsumerProps() {
-        Map<String, Object> props = new HashMap<>();
-        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
-        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
-        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, maxPollRecords);
-        return props;
-    }
-
-    private Map<String, Object> buildBaseProducerProps() {
-        Map<String, Object> props = new HashMap<>();
-        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        props.put(ProducerConfig.ACKS_CONFIG, "all");
-        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
-        props.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
-        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 120000);
-        props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 30000);
-        return props;
-    }
-}
-controller folder have files and batch/dto folder too:
-batch/dto folder:
-package com.tcs.fincore.ReportBuilder.controller.batch.dto;
-
-import java.util.List;
-
-public record GenerateAllBranchesRequest(
-        String reportId,
-        String templateId,
-        String variantCode,
-        String reportDate,
-        List<String> branchCodes
-) {
-}
-
-normal files in controller folder:
-package com.tcs.fincore.ReportBuilder.controller;
-
-import com.tcs.fincore.ReportBuilder.batch.orchestrator.BatchJobOrchestrator;
-import com.tcs.fincore.ReportBuilder.controller.batch.dto.GenerateAllBranchesRequest;
-import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobRequest;
-import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
-import com.tcs.fincore.ReportBuilder.exception.InfrastructureException;
-import com.tcs.fincore.ReportBuilder.exception.ValidationException;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.task.TaskRejectedException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
-import java.util.List;
+import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 
-@RestController
-@RequestMapping("/api/report-builder/batch")
-@RequiredArgsConstructor
+/**
+ * SECURITY: Global exception handler ensures no internal exception details
+ * are ever returned in HTTP responses. All errors are logged internally
+ * with a correlationId that clients can reference when contacting support.
+ */
 @Slf4j
-public class BatchReportController {
+@RestControllerAdvice
+public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
-    private final BatchJobOrchestrator orchestrator;
+    @ExceptionHandler(ValidationException.class)
+    public ResponseEntity<Map<String, Object>> handleValidation(ValidationException ex) {
+        // Validation errors are safe to surface — they are our own controlled messages
+        log.warn("Validation error: correlationId={} jobId={} templateId={} message={}", UUID.randomUUID(), "N/A", "N/A", ex.getMessage());
+        return ResponseEntity.badRequest().body(errorBody(ex.getMessage(), null));
+    }
 
-    @PostMapping("/submit")
-    public ResponseEntity<?> submitBatchJob(@RequestBody BatchJobRequest request) {
-
+    @ExceptionHandler({ReportProcessingException.class, InfrastructureException.class})
+    public ResponseEntity<Map<String, Object>> handleDomainFailures(RuntimeException ex) {
         String correlationId = UUID.randomUUID().toString();
-        log.info("[{}] Received batch job submission: reportId={}, template={}, variant={}, reports={}",
-                correlationId,
-                request.getReportId(),
-                request.getTemplateId(),
-                request.getVariantCode(),
-                request.getVaryingDimension() != null ?
-                        request.getVaryingDimension().getValues().size() : 0);
-
-        try {
-            BatchJobStatus status = orchestrator.submitJob(request);
-            return ResponseEntity.accepted().body(Map.of(
-                    "status", "ACCEPTED",
-                    "message", "Batch job submitted successfully",
-                    "jobId", status.getJobId(),
-                    "reportId", status.getReportId(),
-                    "templateId", status.getTemplateId(),
-                    "totalReports", status.getProgress().getTotalReports(),
-                    "trackingUrl", "/api/report-builder/batch/status/" + status.getJobId()
-            ));
-
-        } catch (ValidationException e) {
-
-            log.warn("Batch submission validation failed: correlationId={} jobId={} reportId={} templateId={}",
-                    correlationId, "N/A", request.getReportId(), request.getTemplateId(), e);
-            return ResponseEntity.badRequest().body(Map.of(
-                    "status", "ERROR",
-                    "message", e.getMessage(),
-                    "correlationId", correlationId
-            ));
-
-        } catch (TaskRejectedException e) {
-            log.warn("Batch submission rejected because async queue is full: correlationId={} reportId={} templateId={}",
-                    correlationId, request.getReportId(), request.getTemplateId(), e);
-            return ResponseEntity.status(503).body(Map.of(
-                    "status", "ERROR",
-                    "message", "Batch processing queue is full. Please retry shortly.",
-                    "correlationId", correlationId
-            ));
-        } catch (RuntimeException e) {
-            throw new InfrastructureException("Failed to submit batch job", e);
-        }
+        log.error("Unhandled domain failure: correlationId={} jobId={} templateId={} errorType={}",
+                correlationId, "N/A", "N/A", ex.getClass().getSimpleName(), ex);
+        return ResponseEntity
+                .status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(errorBody("Internal report processing failure. Contact support.", correlationId));
     }
 
-    @GetMapping("/status/{jobId}")
-    public ResponseEntity<?> getJobStatus(@PathVariable String jobId) {
-
-
-        if (jobId == null || !jobId.matches("[A-Za-z0-9_\\-]+")) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "status", "ERROR",
-                    "message", "Invalid jobId format."
-            ));
-        }
-
-        try {
-            BatchJobStatus status = orchestrator.getJobStatus(jobId);
-            return ResponseEntity.ok(status);
-
-        } catch (ValidationException e) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
-                    "status", "ERROR",
-                    "message", "Job not found."
-            ));
-
-        } catch (RuntimeException e) {
-            throw new InfrastructureException("Failed to retrieve batch job status", e);
-        }
-    }
-
-    @PostMapping("/cancel/{jobId}")
-    public ResponseEntity<?> cancelJob(@PathVariable String jobId) {
-
-        if (jobId == null || !jobId.matches("[A-Za-z0-9_\\-]+")) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "status", "ERROR",
-                    "message", "Invalid jobId format."
-            ));
-        }
-
-        log.info("Cancellation requested for job: {}", jobId);
-
-        try {
-            orchestrator.cancelJob(jobId);
-            return ResponseEntity.ok(Map.of(
-                    "status", "SUCCESS",
-                    "message", "Job cancellation initiated",
-                    "jobId", jobId
-            ));
-
-        } catch (ValidationException e) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
-                    "status", "ERROR",
-                    "message", e.getMessage()
-            ));
-
-        } catch (RuntimeException e) {
-            throw new InfrastructureException("Failed to cancel batch job", e);
-        }
-    }
-
-    @PostMapping("/generate-all-branches")
-    public ResponseEntity<?> generateAllBranchReports(@RequestBody GenerateAllBranchesRequest request) {
-
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Map<String, Object>> handleAll(Exception ex) {
         String correlationId = UUID.randomUUID().toString();
-        log.info("[{}] Received request to generate reports for all branches", correlationId);
-
-        try {
-            String reportId = request.reportId();
-            String templateId = request.templateId();
-            String variantCode = request.variantCode();
-            String reportDate  = request.reportDate();
-
-            if ((reportId == null || reportId.isBlank())
-                    && (templateId == null || templateId.isBlank())) {
-                return ResponseEntity.badRequest().body(Map.of(
-                        "status", "ERROR", "message", "Either reportId or templateId is required"));
-            }
-
-            List<String> branchCodes = request.branchCodes();
-
-            if (branchCodes == null || branchCodes.isEmpty()) {
-                return ResponseEntity.badRequest().body(Map.of(
-                        "status", "ERROR", "message", "branchCodes list is required"));
-            }
-
-            for (String code : branchCodes) {
-                if (code == null || !code.matches("[A-Za-z0-9_\\-]{1,20}")) {
-                    return ResponseEntity.badRequest().body(Map.of(
-                            "status", "ERROR",
-                            "message", "Invalid branch code format. Codes must be alphanumeric (max 20 chars)."
-                    ));
-                }
-            }
-
-            // Cap the number of branch codes to prevent DoS
-            if (branchCodes.size() > 50_000) {
-                return ResponseEntity.badRequest().body(Map.of(
-                        "status", "ERROR",
-                        "message", "Too many branch codes (max: 50,000)."
-                ));
-            }
-
-            BatchJobRequest batchRequest = new BatchJobRequest();
-            batchRequest.setReportId(reportId);
-            batchRequest.setTemplateId(templateId);
-            batchRequest.setVariantCode(variantCode);
-            batchRequest.setCommonParams(Map.of("reportDate", reportDate));
-
-            BatchJobRequest.VaryingDimension dimension = new BatchJobRequest.VaryingDimension();
-            dimension.setParamName("branchCode");
-            dimension.setValues(branchCodes);
-            batchRequest.setVaryingDimension(dimension);
-
-            batchRequest.setExecutionMode(BatchJobRequest.ExecutionMode.PARALLEL);
-            batchRequest.setBatchSize(500);
-            batchRequest.setParallelThreads(10);
-            batchRequest.setOutputFormats(List.of("pdf", "xlsx"));
-
-            BatchJobStatus status = orchestrator.submitJob(batchRequest);
-
-            return ResponseEntity.accepted().body(Map.of(
-                    "status", "ACCEPTED",
-                    "message", "Batch job submitted for all branches",
-                    "jobId", status.getJobId(),
-                    "reportId", status.getReportId(),
-                    "templateId", status.getTemplateId(),
-                    "totalBranches", branchCodes.size(),
-                    "trackingUrl", "/api/report-builder/batch/status/" + status.getJobId()
-            ));
-
-        } catch (ValidationException e) {
-            log.warn("All-branches request validation failed: correlationId={} jobId={} reportId={} templateId={}",
-                    correlationId, "N/A", request.reportId(), request.templateId(), e);
-            return ResponseEntity.badRequest().body(Map.of(
-                    "status", "ERROR", "message", e.getMessage()));
-
-        } catch (TaskRejectedException e) {
-            log.warn("All-branches submission rejected because async queue is full: correlationId={} reportId={} templateId={}",
-                    correlationId, request.reportId(), request.templateId(), e);
-            return ResponseEntity.status(503).body(Map.of(
-                    "status", "ERROR",
-                    "message", "Batch processing queue is full. Please retry shortly.",
-                    "correlationId", correlationId
-            ));
-        } catch (RuntimeException e) {
-            throw new InfrastructureException("Failed to generate all-branch batch reports", e);
-        }
+        // SECURITY: Full exception (including cause chain) logged internally only
+        log.error("Unhandled exception: correlationId={} jobId={} templateId={} errorType={}", correlationId, "N/A", "N/A", ex.getClass().getName(), ex);
+        return ResponseEntity
+                .status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(errorBody("An unexpected error occurred. Contact support.", correlationId));
     }
 
-    @GetMapping("/health")
-    public ResponseEntity<Map<String, String>> health() {
-        return ResponseEntity.ok(Map.of(
-                "status", "UP",
-                "service", "BatchReportGenerator",
-                "version", "1.0"
-        ));
+    private Map<String, Object> errorBody(String message, String correlationId) {
+        var body = new java.util.LinkedHashMap<String, Object>();
+        body.put("status", "ERROR");
+        body.put("message", message);
+        body.put("timestamp", Instant.now().toString());
+        if (correlationId != null) body.put("correlationId", correlationId);
+        return body;
     }
 }
-package com.tcs.fincore.ReportBuilder.controller;
+package com.tcs.fincore.ReportBuilder.exception;
 
-import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
-import com.tcs.fincore.ReportBuilder.model.ReportViewRequest;
-import com.tcs.fincore.ReportBuilder.exception.InfrastructureException;
+/**
+ * Infrastructure failure — DB down, HDFS unavailable, etc.
+ */
+public class InfrastructureException extends ReportBuilderException {
+    public InfrastructureException(String message, Throwable cause) { super(message, cause); }
+}
+package com.tcs.fincore.ReportBuilder.exception;
+
+/**
+ * Base exception for all ReportBuilder domain errors.
+ * Separates recoverable (ValidationException) from unrecoverable errors.
+ */
+public class ReportBuilderException extends RuntimeException {
+    public ReportBuilderException(String message) { super(message); }
+    public ReportBuilderException(String message, Throwable cause) { super(message, cause); }
+}
+package com.tcs.fincore.ReportBuilder.exception;
+
+/**
+ * Unrecoverable processing failure — the report cannot be generated.
+ */
+public class ReportProcessingException extends ReportBuilderException {
+    public ReportProcessingException(String message, Throwable cause) { super(message, cause); }
+}
+package com.tcs.fincore.ReportBuilder.exception;
+
+public class ValidationException extends RuntimeException {
+    public ValidationException(String msg) { super(msg); }
+    public ValidationException(String msg, Throwable t) { super(msg, t); }
+}
+
+kafka folder have consumer,context,dto and publisher folders:
+consumer folder:
+package com.tcs.fincore.ReportBuilder.kafka.consumer;
+
+import com.tcs.fincore.ReportBuilder.batch.orchestrator.BatchJobOrchestrator;
+import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobRequest;
+import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
 import com.tcs.fincore.ReportBuilder.exception.ValidationException;
-import com.tcs.fincore.ReportBuilder.service.facade.ReportGenerationFacade;
-import com.tcs.fincore.ReportBuilder.service.facade.dto.ReportFileResponse;
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+import com.tcs.fincore.ReportBuilder.kafka.dto.KafkaReportTriggerMessage;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.Validator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.ContentDisposition;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
-import org.springframework.core.task.TaskRejectedException;
-import org.springframework.web.bind.annotation.*;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.stereotype.Component;
 
-import java.util.LinkedHashMap;
-import java.util.Map;
-import java.util.UUID;
+import java.util.Set;
+import java.util.stream.Collectors;
 
-@RestController
-@RequestMapping("/api/report-builder")
-@RequiredArgsConstructor
 @Slf4j
-public class ReportController {
+@Component
+@RequiredArgsConstructor
+public class ReportGenerationConsumer {
 
-    private final ReportGenerationFacade reportFacade;
+    private final BatchJobOrchestrator orchestrator;
+    private final Validator validator;
 
-    /**
-     * Synchronous report generation for immediate download
-     */
-    @PostMapping(value = "/view/{format}", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<?> viewReport(
-            @PathVariable String format,
-            @RequestBody ReportViewRequest request) {
-        String correlationId = UUID.randomUUID().toString();
-        String reportId = request != null ? request.getReportId() : null;
+    @KafkaListener(
+            topics        = "${kafka.topics.report-trigger:report-builder.batch-mode.trigger}",
+            groupId       = "${kafka.consumer.group-id:report-builder-group}",
+            containerFactory = "reportGenerationListenerContainerFactory"
+    )
+    public void consume(
+            ConsumerRecord<String, KafkaReportTriggerMessage> record,
+            Acknowledgment ack,
+            @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+            @Header(KafkaHeaders.OFFSET) long offset) {
 
-        log.info("View report request received: correlationId={} jobId={} reportId={} templateId={} variantCode={} format={}",
-                correlationId, "N/A", reportId, request.getTemplateId(), request.getVariantCode(), format);
+        String kafkaOffset = String.format("partition=%d offset=%d", partition, offset);
+        KafkaReportTriggerMessage message = record.value();
 
+        log.info("Received report trigger message: key={} {} processRunId={} stageId={} runId={}",
+                record.key(), kafkaOffset,
+                message.getProcessRunId(), message.getStageId(), message.getRunId());
+
+        // -- Step 1: Validate ----------------------------------------------------
+        Set<ConstraintViolation<KafkaReportTriggerMessage>> violations = validator.validate(message);
+        if (!violations.isEmpty()) {
+            String errors = violations.stream()
+                    .map(v -> v.getPropertyPath() + ": " + v.getMessage())
+                    .collect(Collectors.joining(", "));
+            log.error("Invalid Kafka message ({}): {}. Acknowledging to prevent redelivery loop.",
+                    kafkaOffset, errors);
+            // Commit offset — bad message should not block the partition
+            ack.acknowledge();
+            return;
+        }
+
+        // -- Step 2: Build execution context ------------------------------------
+        ReportExecutionContext context = ReportExecutionContext.fromKafka(
+                message.getProcessRunId(),
+                message.getStageId(),
+                message.getRunId(),
+                kafkaOffset);
+
+        // -- Step 3: Prepare request with composite job ID ----------------------
+        BatchJobRequest request = message.getPayload();
+        String compositeJobId = message.toCompositeJobId();
+        request.setJobId(compositeJobId);
+
+        log.info("Submitting Kafka-triggered batch job: jobId={} reportId={} templateId={} variant={}",
+                compositeJobId, request.getReportId(), request.getTemplateId(), request.getVariantCode());
+
+        // -- Step 4: Submit to orchestrator -------------------------------------
         try {
-            ReportFileResponse response = reportFacade.generateReportFile(request, format);
+            BatchJobStatus status = orchestrator.submitJob(request, context);
+            log.info("Batch job accepted: jobId={} totalReports={}",
+                    status.getJobId(),
+                    status.getProgress() != null ? status.getProgress().getTotalReports() : "?");
 
-            HttpHeaders headers = new HttpHeaders();
-            headers.add(HttpHeaders.CONTENT_TYPE, response.getMediaType());
-            headers.setContentDisposition(ContentDisposition.attachment()
-                    .filename(response.getFileName())
-                    .build());
-
-            return ResponseEntity.ok()
-                    .headers(headers)
-                    .body(response.getContent());
+            // Acknowledge AFTER successful submission (job is now tracked internally)
+            ack.acknowledge();
 
         } catch (ValidationException e) {
-            log.warn("Validation failure in view report: correlationId={} jobId={} reportId={} templateId={}",
-                    correlationId, "N/A", reportId, request != null ? request.getTemplateId() : null, e);
-            return ResponseEntity.badRequest().body(Map.of(
-                    "status", "ERROR",
-                    "message", e.getMessage(),
-                    "correlationId", correlationId
-            ));
+            // Request content is invalid — ack to prevent infinite retry of same bad request
+            log.error("Validation error for Kafka-triggered job ({}): {}", kafkaOffset, e.getMessage());
+            ack.acknowledge();
+
         } catch (RuntimeException e) {
-            throw new InfrastructureException("Failed to generate report file", e);
+            // Transient/infrastructure failure — do NOT ack; Kafka will redeliver
+            log.error("Failed to submit Kafka-triggered job ({}): {}", kafkaOffset, e.getMessage(), e);
+            // Spring Kafka's SeekToCurrentErrorHandler / DefaultErrorHandler will handle retries + DLT
+            throw new RuntimeException("Failed to submit report job — will retry", e);
         }
     }
+}
+package com.tcs.fincore.ReportBuilder.kafka.consumer;
 
+import com.tcs.fincore.ReportBuilder.exception.ValidationException;
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+import com.tcs.fincore.ReportBuilder.kafka.dto.KafkaSingleReportTriggerMessage;
+import com.tcs.fincore.ReportBuilder.model.ReportViewRequest;
+import com.tcs.fincore.ReportBuilder.service.facade.ReportGenerationFacade;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.Validator;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.stereotype.Component;
 
-    @PostMapping("/generate-for-hdfs")
-    public ResponseEntity<?> generateForHdfs(@RequestBody ReportViewRequest request) {
-        String correlationId = UUID.randomUUID().toString();
-        String reportId = request != null ? request.getReportId() : null;
-        log.info("Received single-mode HDFS generation request: reportId={}, templateId={}, variant={}",
-                request.getReportId(), request.getTemplateId(), request.getVariantCode());
+import java.util.Set;
+import java.util.stream.Collectors;
 
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class SingleModeReportGenerationConsumer {
+
+    private final ReportGenerationFacade reportGenerationFacade;
+    private final Validator validator;
+
+    @KafkaListener(
+            topics           = "${kafka.topics.single-report-trigger:report-builder.single-mode.trigger}",
+            groupId          = "${kafka.consumer.group-id:report-builder-group}",
+            containerFactory = "singleModeReportListenerContainerFactory"
+    )
+    public void consume(
+            ConsumerRecord<String, KafkaSingleReportTriggerMessage> record,
+            Acknowledgment ack,
+            @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+            @Header(KafkaHeaders.OFFSET) long offset) {
+
+        String kafkaOffset = String.format("partition=%d offset=%d", partition, offset);
+        KafkaSingleReportTriggerMessage message = record.value();
+
+        log.info("Received single-mode report trigger: key={} {} processRunId={} stageId={} runId={}",
+                record.key(), kafkaOffset,
+                message.getProcessRunId(), message.getStageId(), message.getRunId());
+
+        // -- Step 1: Bean validation -------------------------------------------
+        Set<ConstraintViolation<KafkaSingleReportTriggerMessage>> violations =
+                validator.validate(message);
+
+        if (!violations.isEmpty()) {
+            String errors = violations.stream()
+                    .map(v -> v.getPropertyPath() + ": " + v.getMessage())
+                    .collect(Collectors.joining(", "));
+            log.error("Invalid single-mode Kafka message ({}): {}. Acknowledging to prevent redelivery loop.",
+                    kafkaOffset, errors);
+            ack.acknowledge();
+            return;
+        }
+
+        // -- Step 2: Build execution context from correlation IDs --------------
+        ReportExecutionContext context = ReportExecutionContext.fromKafka(
+                message.getProcessRunId(),
+                message.getStageId(),
+                message.getRunId(),
+                kafkaOffset);
+
+        // -- Step 3: Extract payload (jobId is derived from context inside the facade) ---
+        // The composite jobId lives in ReportExecutionContext (processRunId_stageId_runId).
+        // We deliberately do NOT set it on the request to avoid adding fields to ReportViewRequest.
+        ReportViewRequest request = message.getPayload();
+        String compositeJobId = message.toCompositeJobId();
+
+        log.info("Submitting Kafka-triggered single-mode job: jobId={} reportId={} templateId={} variant={}",
+                compositeJobId, request.getReportId(), request.getTemplateId(), request.getVariantCode());
+
+        // -- Step 4: Delegate to facade (runs @Async) -------------------------
         try {
-            // Validate required fields before handing off to async pipeline
-            if ((request.getReportId() == null || request.getReportId().isBlank())
-                    && (request.getTemplateId() == null || request.getTemplateId().isBlank())) {
-                return ResponseEntity
-                        .badRequest()
-                        .body(Map.of(
-                                "status", "ERROR",
-                                "message", "Either reportId or templateId is required"
-                        ));
+            reportGenerationFacade.generateAndStoreToHdfs(request, context);
+
+            // Ack AFTER successful submission (job is tracked internally via the composite ID)
+            ack.acknowledge();
+
+            log.info("Single-mode job accepted and submitted asynchronously: jobId={}", compositeJobId);
+
+        } catch (ValidationException e) {
+            // Request content is invalid — ack to prevent infinite retry of the same bad payload
+            log.error("Validation error for single-mode Kafka job ({}): {}", kafkaOffset, e.getMessage());
+            ack.acknowledge();
+
+        } catch (RuntimeException e) {
+            // Transient/infrastructure failure — do NOT ack; let DefaultErrorHandler retry + DLT
+            log.error("Failed to submit single-mode report job ({}): {}", kafkaOffset, e.getMessage(), e);
+            throw new RuntimeException("Failed to submit single-mode report job — will retry", e);
+        }
+    }
+}
+context folder:
+package com.tcs.fincore.ReportBuilder.kafka.context;
+
+import lombok.Builder;
+import lombok.Value;
+
+@Value
+@Builder
+public class ReportExecutionContext {
+
+    /** Trigger source — drives whether lifecycle events are published. */
+    TriggerSource triggerSource;
+
+    /** Upstream process-run identifier. Null for REST-triggered jobs. */
+    String processRunId;
+
+    /** Upstream stage identifier. Null for REST-triggered jobs. */
+    String stageId;
+
+    /** Upstream run identifier. Null for REST-triggered jobs. */
+    String runId;
+
+    /** Kafka partition + offset for traceability. Optional. */
+    String kafkaOffset;
+
+    /**
+     * Convenience factory: create a context for a Kafka-triggered job.
+     */
+    public static ReportExecutionContext fromKafka(
+            String processRunId,
+            String stageId,
+            String runId,
+            String kafkaOffset) {
+        return ReportExecutionContext.builder()
+                .triggerSource(TriggerSource.KAFKA)
+                .processRunId(processRunId)
+                .stageId(stageId)
+                .runId(runId)
+                .kafkaOffset(kafkaOffset)
+                .build();
+    }
+
+    /**
+     * Convenience factory: create a context for a REST-triggered job.
+     * No correlation IDs and no lifecycle events will be published.
+     */
+    public static ReportExecutionContext fromRest() {
+        return ReportExecutionContext.builder()
+                .triggerSource(TriggerSource.REST)
+                .build();
+    }
+
+    /**
+     * Returns true when lifecycle events should be published to Kafka topics.
+     */
+    public boolean isKafkaTriggered() {
+        return TriggerSource.KAFKA == triggerSource;
+    }
+
+    /**
+     * Enumerates all possible trigger sources.
+     * Extend here when new ingress channels (e.g. gRPC, scheduler) are added.
+     */
+    public enum TriggerSource {
+        KAFKA,
+        REST
+    }
+}
+dto folder:
+package com.tcs.fincore.ReportBuilder.kafka.dto;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobRequest;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+@JsonIgnoreProperties(ignoreUnknown = true)
+public class KafkaReportTriggerMessage {
+
+    /**
+     * Process-run identifier from the upstream orchestrator.
+     * Combined with stageId and runId to form the composite batchId.
+     */
+    @NotBlank(message = "processRunId must not be blank")
+    private String processRunId;
+
+    /**
+     * Stage identifier within the process run.
+     */
+    @NotBlank(message = "stageId must not be blank")
+    private String stageId;
+
+    /**
+     * Unique run identifier for this particular execution.
+     */
+    @NotBlank(message = "runId must not be blank")
+    private String runId;
+
+    /**
+     * The actual batch generation request payload.
+     * Contains all BatchJobRequest fields except jobId (overridden by correlation IDs).
+     */
+    @NotNull(message = "payload must not be null")
+    @Valid
+    private BatchJobRequest payload;
+
+    /**
+     * Builds the composite batchId from the three correlation IDs.
+     * This is the canonical identifier for the job across all systems.
+     */
+    public String toCompositeJobId() {
+        return String.join("_", processRunId, stageId, runId);
+    }
+}
+package com.tcs.fincore.ReportBuilder.kafka.dto;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.tcs.fincore.ReportBuilder.model.ReportViewRequest;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+@JsonIgnoreProperties(ignoreUnknown = true)
+public class KafkaSingleReportTriggerMessage {
+
+    /**
+     * Process-run identifier from the upstream orchestrator.
+     * Combined with {@code stageId} and {@code runId} to form the composite jobId.
+     */
+    @NotBlank(message = "processRunId must not be blank")
+    private String processRunId;
+
+    /**
+     * Stage identifier within the process run.
+     */
+    @NotBlank(message = "stageId must not be blank")
+    private String stageId;
+
+    /**
+     * Unique run identifier for this particular execution.
+     */
+    @NotBlank(message = "runId must not be blank")
+    private String runId;
+
+    /**
+     * The single-report generation request payload.
+     * Contains the templateId, variantCode, and runtime params.
+     */
+    @NotNull(message = "payload must not be null")
+    @Valid
+    private ReportViewRequest payload;
+
+    /**
+     * Builds the composite jobId from the three correlation IDs.
+     * This is the canonical identifier for the job across all systems.
+     */
+    public String toCompositeJobId() {
+        return String.join("_", processRunId, stageId, runId);
+    }
+}
+package com.tcs.fincore.ReportBuilder.kafka.dto;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+import lombok.Builder;
+import lombok.Value;
+
+import java.time.Instant;
+import java.time.LocalDateTime;
+
+@Value
+@Builder
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public class ReportLifecycleEvent {
+
+    // -- Correlation IDs (echoed from trigger) ----------------------------------
+    String processRunId;
+    String stageId;
+    String runId;
+    String reportType;
+
+    // -- Job identity -----------------------------------------------------------
+    /** Composite job ID derived from the three correlation IDs. */
+    String jobId;
+
+    String reportId;
+    String templateId;
+    String variantCode;
+
+    // -- Event metadata ---------------------------------------------------------
+//    EventType eventType;
+    JobStatus status;
+    String remarks;
+
+    Instant eventTimestamp;
+//    Instant jobStartTime;
+//    Instant jobCompletionTime;
+
+    LocalDateTime startTime;
+    LocalDateTime endTime;
+
+
+    // -- Optional detail --------------------------------------------------------
+    Integer totalReports;
+    Integer completedReports;
+    Integer failedReports;
+    Double percentageComplete;
+
+    /** Populated only for FAILED events. */
+    String errorMessage;
+    String errorType;
+
+    // -- Factory methods --------------------------------------------------------
+
+    public static ReportLifecycleEvent started(
+            ReportExecutionContext ctx,
+            String jobId,
+            String reportId,
+            String templateId,
+            String variantCode,
+            String remarks) {
+
+        return ReportLifecycleEvent.builder()
+                .processRunId(ctx.getProcessRunId())
+                .stageId(ctx.getStageId())
+                .runId(ctx.getRunId())
+                .jobId(jobId)
+                .reportId(reportId)
+                .templateId(templateId)
+                .variantCode(variantCode)
+//                .eventType(EventType.JOB_STARTED)
+                .remarks(remarks)
+                .status(JobStatus.STARTED)
+                .eventTimestamp(Instant.now())
+                .startTime(LocalDateTime.now())
+                .build();
+    }
+
+    public static ReportLifecycleEvent completed(
+            ReportExecutionContext ctx,
+            String jobId,
+            String reportId,
+            String templateId,
+            String variantCode,
+            int totalReports,
+            int completedReports,
+            int failedReports,
+            LocalDateTime startTime,
+            String remarks) {
+
+        return ReportLifecycleEvent.builder()
+                .processRunId(ctx.getProcessRunId())
+                .stageId(ctx.getStageId())
+                .runId(ctx.getRunId())
+                .jobId(jobId)
+                .reportId(reportId)
+                .templateId(templateId)
+                .variantCode(variantCode)
+//                .eventType(EventType.JOB_COMPLETED)
+                .status(failedReports > 0 ? JobStatus.FAILED : JobStatus.COMPLETED)
+                .remarks(remarks)
+                .eventTimestamp(Instant.now())
+                .startTime(startTime)
+                .endTime(LocalDateTime.now())
+                .totalReports(totalReports)
+                .completedReports(completedReports)
+                .failedReports(failedReports)
+                .percentageComplete(totalReports > 0
+                        ? (completedReports * 100.0) / totalReports : 0.0)
+                .build();
+    }
+
+    public static ReportLifecycleEvent failed(
+            ReportExecutionContext ctx,
+            String jobId,
+            String reportId,
+            String templateId,
+            String variantCode,
+            String errorMessage,
+            String errorType,
+            LocalDateTime startTime,
+            String remarks) {
+
+        return ReportLifecycleEvent.builder()
+                .processRunId(ctx.getProcessRunId())
+                .stageId(ctx.getStageId())
+                .runId(ctx.getRunId())
+                .jobId(jobId)
+                .reportId(reportId)
+                .templateId(templateId)
+                .variantCode(variantCode)
+//                .eventType(EventType.JOB_FAILED)
+                .remarks(remarks)
+                .status(JobStatus.FAILED)
+                .eventTimestamp(Instant.now())
+                .startTime(startTime)
+                .endTime(LocalDateTime.now())
+                .errorMessage(errorMessage)
+                .errorType(errorType)
+                .build();
+    }
+
+    /**
+     * Returns the Kafka message key.
+     * Using the composite ID ensures all events for a given run go to the same partition.
+     */
+    public String toKafkaMessageKey() {
+        return String.join("_", processRunId, stageId, runId);
+    }
+
+    // -- Enums ------------------------------------------------------------------
+
+    public enum JobStatus {
+        STARTED,
+        COMPLETED,
+        FAILED
+    }
+}
+
+publisher folder:
+package com.tcs.fincore.ReportBuilder.kafka.publisher;
+
+import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+import com.tcs.fincore.ReportBuilder.kafka.dto.ReportLifecycleEvent;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
+import org.springframework.stereotype.Component;
+
+import java.time.LocalDateTime;
+import java.util.concurrent.CompletableFuture;
+
+/**
+ * Kafka-backed implementation of {@link ReportEventPublisher}.
+ *
+ * <p>Publishes {@link ReportLifecycleEvent} messages to the configured Kafka topics.
+ * Events are sent asynchronously (fire-and-forget with logging on failure) so that
+ * Kafka unavailability never blocks the report generation pipeline.
+ *
+ * <p>Events are only published when the {@link ReportExecutionContext} identifies
+ * the job as Kafka-triggered — REST-triggered jobs are silently skipped.
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class KafkaReportEventPublisher implements ReportEventPublisher {
+
+    private final KafkaTemplate<String, ReportLifecycleEvent> kafkaTemplate;
+
+    // -- Topic configuration --------------------------------------------------
+
+    @Value("${kafka.topics.report-started:report-builder.batch-mode.started}")
+    private String batchStartedTopic;
+
+    @Value("${kafka.topics.report-completed:report-builder.batch-mode.completed}")
+    private String batchCompletedTopic;
+
+    @Value("${kafka.topics.single-report-started:report-builder.single-mode.started}")
+    private String singleStartedTopic;
+
+    @Value("${kafka.topics.single-report-completed:report-builder.single-mode.completed}")
+    private String singleCompletedTopic;
+
+    // =========================================================================
+    // Batch Mode
+    // =========================================================================
+
+    @Override
+    public void publishBatchStarted(ReportExecutionContext context, BatchJobStatus status) {
+        if (!shouldPublish(context)) return;
+        String remark = String.format("RB batch generation started for templateId: %s, reportId: %s, variantCode: %s.", status.getTemplateId(), status.getReportId(), status.getVariantCode());
+        ReportLifecycleEvent event = ReportLifecycleEvent.started(
+                context,
+                status.getJobId(),
+                status.getReportId(),
+                status.getTemplateId(),
+                status.getVariantCode(),
+                remark
+                );
+
+        send(batchStartedTopic, event);
+    }
+
+    @Override
+    public void publishBatchTerminal(ReportExecutionContext context,
+                                     BatchJobStatus status,
+                                     LocalDateTime jobStartTime) {
+        if (!shouldPublish(context)) return;
+
+        ReportLifecycleEvent event = buildBatchTerminalEvent(context, status, jobStartTime);
+        send(batchCompletedTopic, event);
+    }
+
+    // =========================================================================
+    // Single Mode
+    // =========================================================================
+
+    @Override
+    public void publishSingleStarted(ReportExecutionContext context,
+                                     String jobId,
+                                     String reportId,
+                                     String templateId,
+                                     String variantCode) {
+        if (!shouldPublish(context)) return;
+        String remark = String.format("RB single generation started for templateId: %s, reportId: %s, variantCode: %s.", templateId, reportId, variantCode);
+        ReportLifecycleEvent event = ReportLifecycleEvent.started(
+                context, jobId, reportId, templateId, variantCode, remark);
+
+        send(singleStartedTopic, event);
+    }
+
+    @Override
+    public void publishSingleCompleted(ReportExecutionContext context,
+                                       String jobId,
+                                       String reportId,
+                                       String templateId,
+                                       String variantCode,
+                                       LocalDateTime jobStartTime) {
+        if (!shouldPublish(context)) return;
+        String remark = String.format("RB single generation completed for templateId: %s, reportId: %s, variantCode: %s.", templateId, reportId, variantCode);
+        // Single mode = exactly 1 report, no partial completions
+        ReportLifecycleEvent event = ReportLifecycleEvent.completed(
+                context, jobId, reportId, templateId, variantCode,
+                /* totalReports   */ 1,
+                /* completedReports */ 1,
+                /* failedReports  */ 0,
+                jobStartTime,
+                remark);
+
+        send(singleCompletedTopic, event);
+    }
+
+    @Override
+    public void publishSingleFailed(ReportExecutionContext context,
+                                    String jobId,
+                                    String reportId,
+                                    String templateId,
+                                    String variantCode,
+                                    String errorMessage,
+                                    String errorType,
+                                    LocalDateTime jobStartTime) {
+        if (!shouldPublish(context)) return;
+        String remark = String.format("RB single generation failed for reportId: %s, templateId: %s, err : %s, errType : %s", reportId, templateId, errorMessage, errorType);
+        ReportLifecycleEvent event = ReportLifecycleEvent.failed(
+                context, jobId, reportId, templateId, variantCode,
+                errorMessage, errorType, jobStartTime, remark);
+
+        send(singleCompletedTopic, event);
+    }
+
+    // =========================================================================
+    // Internal helpers
+    // =========================================================================
+
+    private boolean shouldPublish(ReportExecutionContext context) {
+        if (context == null || !context.isKafkaTriggered()) {
+            log.debug("Skipping event publish — trigger source is not KAFKA");
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Sends {@code event} to {@code topic} asynchronously.
+     * Failures are logged as errors but never propagate to the caller — Kafka unavailability
+     * must not block or fail the report generation pipeline.
+     */
+    private void send(String topic, ReportLifecycleEvent event) {
+        String messageKey = event.toKafkaMessageKey();
+        CompletableFuture<SendResult<String, ReportLifecycleEvent>> future =
+                kafkaTemplate.send(topic, messageKey, event);
+
+        future.whenComplete((result, ex) -> {
+            if (ex != null) {
+                log.error("Failed to publish {} event to topic '{}' for jobId={}: {}",
+                        event.getStatus(), topic, event.getJobId(), ex.getMessage(), ex);
+            } else {
+                log.debug("Published {} event to topic '{}' partition={} offset={} jobId={}",
+                        event.getStatus(), topic,
+                        result.getRecordMetadata().partition(),
+                        result.getRecordMetadata().offset(),
+                        event.getJobId());
             }
-
-            // REST-triggered ? no Kafka lifecycle events will be published.
-            // The facade generates a timestamp-based jobId internally from the context.
-            ReportExecutionContext context = ReportExecutionContext.fromRest();
-
-            reportFacade.generateAndStoreToHdfs(request, context);
-
-            // Build a matching jobId for the response using the same pattern the facade uses
-            String idForJob = (request.getReportId() != null && !request.getReportId().isBlank())
-                    ? request.getReportId()
-                    : request.getTemplateId();
-            String jobId = "single_" + idForJob + "_" + System.currentTimeMillis();
-
-            Map<String, Object> response = new LinkedHashMap<>();
-            response.put("status", "ACCEPTED");
-            response.put("message", "Single-mode report generation initiated asynchronously");
-            response.put("jobId", jobId);
-            response.put("reportId", request.getReportId());
-            response.put("templateId", request.getTemplateId());
-            response.put("variantCode", request.getVariantCode() != null ? request.getVariantCode() : "default");
-
-            return ResponseEntity.accepted().body(response);
-
-        } catch (ValidationException e) {
-            log.warn("Validation failure for HDFS generation: correlationId={} jobId={} reportId={} templateId={}",
-                    correlationId, "N/A", reportId, request != null ? request.getTemplateId() : null, e);
-            return ResponseEntity.badRequest().body(Map.of(
-                    "status", "ERROR",
-                    "message", e.getMessage(),
-                    "correlationId", correlationId
-            ));
-        } catch (TaskRejectedException e) {
-            log.warn("Async executor saturated for single-mode HDFS generation: correlationId={} reportId={} templateId={}",
-                    correlationId, reportId, request != null ? request.getTemplateId() : null, e);
-            return ResponseEntity.status(503).body(Map.of(
-                    "status", "ERROR",
-                    "message", "Report generation queue is full. Please retry shortly.",
-                    "correlationId", correlationId
-            ));
-        } catch (RuntimeException e) {
-            throw new InfrastructureException("Failed to initiate single-mode HDFS report generation", e);
-        }
+        });
     }
-
-
 
     /**
-     *  NEW: Health check endpoint for report service
+     * Builds the correct terminal event for a batch job based on its final state.
      */
-    @GetMapping("/health")
-    public ResponseEntity<Map<String, String>> health() {
-        return ResponseEntity.ok(Map.of(
-                "status", "UP",
-                "service", "ReportBuilder",
-                "version", "1.1"
-        ));
+    private ReportLifecycleEvent buildBatchTerminalEvent(ReportExecutionContext context,
+                                                         BatchJobStatus status,
+                                                         LocalDateTime jobStartTime) {
+        if (status.getStatus() == BatchJobStatus.JobState.FAILED) {
+            String errorMessage = status.getErrors() != null ? status.getErrors().getLastErrorMessage() : "Unknown error";
+            String errorType = "BatchJobFailure";
+            String remark = String.format("RB batch generation failed for reportId: %s, templateId: %s, err: %s, errType: %s", status.getReportId(), status.getTemplateId(), errorMessage, errorType);
+
+            return ReportLifecycleEvent.failed(
+                    context,
+                    status.getJobId(),
+                    status.getReportId(),
+                    status.getTemplateId(),
+                    status.getVariantCode(),
+                    errorMessage,
+                    errorType,
+                    jobStartTime,
+                    remark);
+        }
+
+        BatchJobStatus.ProgressInfo progress = status.getProgress();
+        int total     = progress != null ? progress.getTotalReports()     : 0;
+        int completed = progress != null ? progress.getCompletedReports() : 0;
+        int failed    = progress != null ? progress.getFailedReports()    : 0;
+
+        String remark = String.format("RB batch generation completed for reportId: %s, templateId: %s, failedReports: %d, completedReports: %d, totalReports: %d.", status.getReportId(), status.getTemplateId(), failed, completed, total);
+
+        return ReportLifecycleEvent.completed(
+                context,
+                status.getJobId(),
+                status.getReportId(),
+                status.getTemplateId(),
+                status.getVariantCode(),
+                total, completed, failed,
+                jobStartTime, remark);
     }
+}
+package com.tcs.fincore.ReportBuilder.kafka.publisher;
+
+import com.tcs.fincore.ReportBuilder.batch.dto.BatchJobStatus;
+import com.tcs.fincore.ReportBuilder.kafka.context.ReportExecutionContext;
+
+import java.time.Instant;
+import java.time.LocalDateTime;
+
+public interface ReportEventPublisher {
+
+    // =========================================================================
+    // Batch Mode (multi-report jobs)
+    // =========================================================================
+
+    /**
+     * Publishes a JOB_STARTED lifecycle event for a batch-mode job.
+     *
+     * @param context trigger source and correlation IDs
+     * @param status  current job status (must contain jobId, templateId, variantCode)
+     */
+    void publishBatchStarted(ReportExecutionContext context, BatchJobStatus status);
+
+    /**
+     * Publishes the terminal lifecycle event (COMPLETED or FAILED) for a batch-mode job.
+     *
+     * @param context      trigger source and correlation IDs
+     * @param status       final job status
+     * @param jobStartTime the instant the job was accepted, for duration calculation
+     */
+    void publishBatchTerminal(ReportExecutionContext context, BatchJobStatus status, LocalDateTime jobStartTime);
+
+    // =========================================================================
+    // Single Mode (single-report jobs)
+    // =========================================================================
+
+    /**
+     * Publishes a JOB_STARTED lifecycle event for a single-mode report job.
+     *
+     * @param context     trigger source and correlation IDs
+     * @param jobId       composite job identifier (processRunId_stageId_runId)
+     * @param templateId  the report template being generated
+     * @param variantCode the variant code (may be null)
+     */
+    void publishSingleStarted(ReportExecutionContext context,
+                              String jobId,
+                              String reportId,
+                              String templateId,
+                              String variantCode);
+
+    /**
+     * Publishes a JOB_COMPLETED lifecycle event for a single-mode report job.
+     *
+     * @param context      trigger source and correlation IDs
+     * @param jobId        composite job identifier
+     * @param templateId   the report template
+     * @param variantCode  the variant code (may be null)
+     * @param jobStartTime the instant the job was accepted, for duration calculation
+     */
+    void publishSingleCompleted(ReportExecutionContext context,
+                                String jobId,
+                                String reportId,
+                                String templateId,
+                                String variantCode,
+                                LocalDateTime jobStartTime);
+
+    void publishSingleFailed(ReportExecutionContext context,
+                             String jobId,
+                             String reportId,
+                             String templateId,
+                             String variantCode,
+                             String errorMessage,
+                             String errorType,
+                             LocalDateTime jobStartTime);
 }
