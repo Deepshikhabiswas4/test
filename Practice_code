@@ -1,1 +1,171 @@
-,
+flowchart LR
+    subgraph Sources ["Sources & State"]
+        HDFS_IN[(HDFS Raw Files\nCBS-FILES/.../BGL*)]
+        TRK_IN[(Oracle DB\nBGL_FILE_TRACKER)]
+    end
+
+    subgraph SparkJob ["PySpark Pipeline (BGL_PIPELINE)"]
+        MAIN[main\nOrchestrator & Date Loop]
+        PARSE[File Parser\nparsed_df]
+        AGG[Summary Aggregator\nsummary_df]
+    end
+
+    subgraph Targets ["Delta Lake & Tracker Outputs"]
+        DL_BGL[(Delta Lake\nBANCS24/BGL)]
+        DL_SUM[(Delta Lake\nPRODUCT_WISE/cgl_dictionary_datalake)]
+        TRK_OUT[(Oracle DB\nBGL_FILE_TRACKER)]
+    end
+
+    TRK_IN -- Last Processed Date & Status --> MAIN
+    HDFS_IN -- read_patterns & text read --> PARSE
+    PARSE -- Delta Overwrite --> DL_BGL
+    PARSE --> AGG
+    AGG -- Delta Overwrite + replaceWhere --> DL_SUM
+    MAIN -- FILE NOT PRESENT / PROCESSED / FAILED --> TRK_OUT
+
+
+
+Diagram Placement 2 — End-to-End Pipeline Execution Flowchart (Put in Section 7.1):
+flowchart TD
+    A([Start: main]) --> B[Init Spark, HDFS_BASE, Dates, process_run_id & run_id]
+    B --> C[Query MAX FILE_DATE where STATUS = PROCESSED from BGL_FILE_TRACKER]
+    C --> D{today <= last_processed_date?}
+    D -- Yes --> E[Raise Exception & Stop Spark in finally]
+    D -- No --> F[Generate Dates from from_date to today]
+    F --> G{More dates?}
+
+    G -- Yes --> H[Check CBS-FILES/date/misc/BGL* via read_patterns]
+    H --> I{Any unfound paths?}
+    I -- Yes --> J[Insert FILE NOT PRESENT in BGL_FILE_TRACKER if not exists]
+    I -- No --> K[Read & Parse Pipe-Delimited BGL File into parsed_df]
+    K --> L[Write parsed_df to Delta BANCS24/BGL]
+    L --> M[Aggregate summary_df & Write to Delta cgl_dictionary_datalake]
+    M --> N[Update or Insert PROCESSED in BGL_FILE_TRACKER]
+    J --> G
+    N --> G
+
+    G -- No --> O[Stop Spark Session in finally]
+
+
+7.2 Technology Stack —
+Language & Compute: Python, PySpark (pyspark.sql.functions, delta.tables.DeltaTable, py4j.java_gateway.java_import).
+Storage / Data Lake: HDFS ({HDFS_BASE}), Delta Lake (format("delta")).
+Relational Database: Oracle (BGL_FILE_TRACKER via read_oracle, write_oracle, update_oracle).
+Shared Utilities: common.createSpark, common.fileUtil, common.dateUtil, common.processRun, common.constants, common.create_path_if_not_exists, common.read_write_oracle, common.date_converter, common.pattern.
+
+7.3 Detailed Component Design —
+get_last_processed_date(spark)
+Responsibility: Queries Oracle BGL_FILE_TRACKER for MAX(FILE_DATE) where STATUS='PROCESSED' and returns LAST_PROCESSED_DATE.
+Interfaces: Calls read_oracle(spark, query).
+Internal Structure: Runs SQL query and collects row 0.
+Dependencies: read_oracle.
+Key Design Decisions: Uses only 'PROCESSED' rows to determine the last successfully processed date.
+is_processed(spark, file_name)
+Responsibility: Helper function that checks BGL_FILE_TRACKER for COUNT(*) where FILE_NAME='{file_name}' and STATUS='PROCESSED'.
+Interfaces: Calls read_oracle(spark, query); returns boolean (CNT > 0).
+Internal Structure: Executes count query and evaluates collect()[0]["CNT"] > 0.
+Dependencies: read_oracle.
+Key Design Decisions: Defined in module; not invoked in the current main flow.
+
+main(args)
+Responsibility: Orchestrates date validation, daily loop execution, file parsing, Delta Lake writes for detail and summary datasets, and BGL_FILE_TRACKER status updates.
+Interfaces: Optional sys.argv[1], HDFS file paths, Delta Lake paths, Oracle BGL_FILE_TRACKER.
+Internal Structure: Outer try/except/finally with per-date pattern check, file-processing try/except, summary try/except, and tracker try/except.
+Dependencies: Process, get_hdfs_base, create_spark_session, get_etl_date, get_process_run_id, get_run_id, read_patterns, create_path_if_not_exists, read_oracle, write_oracle, update_oracle, DeltaTable.
+Key Design Decisions: Overwrites daily BANCS24/BGL Delta path with schema options and overwrites cgl_dictionary_datalake using replaceWhere(f"TYPE = '{type_name}'")
+
+
+7.4 Data Architecture —
+Input Source (HDFS): {HDFS_BASE}/CBS-FILES/{folder_date}/misc/BGL* (pipe-delimited \| text files, stripping trailing .txt.gz from FILE_NAME).
+Target Delta Lake Paths:
+Detail path (output_path): {HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/BANCS24/BGL (year = %Y, month = %b uppercase, day = %d).
+Summary path (summary_output_path): {HDFS_BASE}/druid-data-lake/{year}/{month}/{day}/PRODUCT_WISE/cgl_dictionary_datalake.
+Oracle Table (BGL_FILE_TRACKER): Tracks FILE_NAME, FILE_DATE, STATUS ('FILE NOT PRESENT', 'PROCESSED', 'FAILED'), and ROW_COUNT.
+Data Migration Strategy & Volume Estimates: TBD.
+
+
+7.5 Integration Points —
+HDFS / Delta Lake: Reads raw files via read_patterns and spark.read.format("text"); creates directories via create_path_if_not_exists; writes Delta tables via DataFrame .write.format("delta").
+Oracle (BGL_FILE_TRACKER): Reads last processed date and missing-file status via read_oracle; inserts rows via write_oracle; updates prior 'FILE NOT PRESENT' rows to 'PROCESSED' via update_oracle.
+
+8.
+Request / Response Schemas: Optional CLI argument sys.argv[1] (process_run_id). No HTTP request/response payloads.
+Rate Limits, Pagination, Error Codes: Process exits with status 0 on normal completion (via finally cleanup), or non-zero (1 in summary/tracker exception branches or re-raised exception in main). Other details: TBD.
+Example Request/Response Snippets: N/A
+
+9.
+Authentication & Authorization Model: Delegated to Spark/HDFS filesystem configuration and common.read_write_oracle / common.createSpark (TBD).
+Data Encryption (at rest, in transit): Handled by underlying HDFS/Delta Lake and Oracle JDBC/database configuration (TBD).
+Input Validation & Injection Prevention: SQL queries interpolate output_date and file_name strings; input dates come from get_etl_date(spark) and tracker queries.
+Secrets Management: Delegated to common.read_write_oracle and environment/Spark configuration (TBD).
+Audit Logging: Console logs and Oracle BGL_FILE_TRACKER records (FILE_NAME, FILE_DATE, STATUS, ROW_COUNT).
+
+
+10. 
+Unit / Integration / E2E Test Plan: TBD (test today <= last_processed_date rejection, FILE NOT PRESENT insertion and deduplication, pipe-delimited parsing and leading-zero stripping in STATUS, Delta Lake detail & summary outputs, 'FILE NOT PRESENT' to 'PROCESSED' update, and 'FAILED' status recording).
+Acceptance Criteria per Requirement: Each FR-001 through FR-008 verified against expected Delta Lake data, row counts, and BGL_FILE_TRACKER rows.
+Test Environments: TBD.
+Performance & Security Testing Approach: TBD.
+
+11.
+Deployment Pipeline (CI/CD): TBD.
+Environment Plan (dev, staging, prod): Controlled via get_hdfs_base(), get_etl_date(spark), Process.BGL_PIPELINE, and Oracle connection settings (specific environments TBD).
+Monitoring, Alerting, Logging: Standard output print statements and Oracle BGL_FILE_TRACKER status values (FILE NOT PRESENT, PROCESSED, FAILED).
+Rollback Procedure: TBD (note that output_path uses mode("overwrite") and summary_output_path uses mode("overwrite") with replaceWhere on TYPE).
+Runbooks & Escalation Contacts: TBD.
+
+12. 
+Design Review	TBD	Approved Technical Specification Document
+MVP	TBD	BGL_PIPELINE file ingestion, Delta Lake outputs, and BGL_FILE_TRACKER tracking
+GA Release	TBD	Production rollout across daily BGL schedule
+
+13. 
+
+Oracle subquery alias syntax in read_oracle (SELECT ... FROM BGL_FILE_TRACKER ...) without alias t`)	Medium	High	Verify read_oracle compatibility across Oracle versions and add explicit alias if required
+Unbound file_name in outer file-error handler if failure happens before file_name is assigned	Medium	Medium	Initialize file_name = "UNKNOWN" before reading file_df
+Duplicate or misaligned sys.exit() / nested except blocks in tracker update section	Medium	Medium	Clean up nested except blocks and standardize exit codes
+Overwriting PRODUCT_WISE/cgl_dictionary_datalake with replaceWhere(f"TYPE = '{type_name}'")
+
+
+15 
+A. Detailed Diagrams —
+Diagram Placement 3 — Detailed File Parsing, Aggregation & Tracker Logic (Put in Section 15.A):
+
+
+flowchart TD
+    S([Start Date Iteration: current_date]) --> P[read_patterns on CBS-FILES/date/misc/BGL*]
+    P --> U{len of unfound > 0?}
+
+    U -- Yes --> C1{FILE NOT PRESENT exists for output_date?}
+    C1 -- No --> I1[Insert NOT FOUND / FILE NOT PRESENT into BGL_FILE_TRACKER]
+    C1 -- Yes --> SK1[Skip Duplicate NOT FOUND Insert]
+
+    U -- No --> R[Read Text File, Strip .txt.gz, Extract FILE_NAME, type_name, file_date]
+    R --> PR[Split by Pipe and Map 8 Columns + DATE]
+    PR --> W1[Write parsed_df to Delta BANCS24/BGL]
+    W1 --> AG[Group by CGL, CURRENCY, PRODUCT, TYPE, DATE & Sum AMOUNT as BALANCE]
+    AG --> W2[Write summary_df to Delta cgl_dictionary_datalake with replaceWhere TYPE]
+    W2 --> C2{FILE NOT PRESENT exists for output_date?}
+
+    C2 -- Yes --> UP[Update BGL_FILE_TRACKER to PROCESSED with FILE_NAME & ROW_COUNT]
+    C2 -- No --> IN[Insert PROCESSED Record into BGL_FILE_TRACKER]
+
+    R -. On Exception .-> FL[Insert file_name, output_date, FAILED into BGL_FILE_TRACKER]
+
+B. Data dictionary —
+parsed_df / BANCS24/BGL columns: ACCOUNT_NO (chars 8–14 of field 0 concatenated with field 1), BRANCH_CODE (field 1), PRODUCT (field 2), SEGMENT (field 3), AMOUNT (field 4), GLCC (field 5), ACCOUNT_NAME (field 6), STATUS (field 7 with leading zeros stripped, defaulting to "0" if empty), DATE (date_obj).
+summary_df / PRODUCT_WISE/cgl_dictionary_datalake columns: CGL (chars 9–18 of GLCC), CURRENCY (chars 6–8 of GLCC), PRODUCT, BALANCE (sum(AMOUNT) cast to decimal(25,4)), TYPE (file_name.split("_")[0].upper()), DATE (date_obj.strftime("%d-%m-%Y")).
+
+BGL_FILE_TRACKER columns: FILE_NAME, FILE_DATE, STATUS ('FILE NOT PRESENT', 'PROCESSED', 'FAILED'), ROW_COUNT (integer row count on 'PROCESSED').
+D. Acronym list —
+BGL: Bank General Ledger
+CBS: Core Banking System
+CGL: Control / General Ledger
+EARS: Easy Approach to Requirements Syntax
+ETL: Extract, Transform, Load
+GLCC: General Ledger Composite Code
+HDFS: Hadoop Distributed File System
+MoSCoW: Must, Should, Could, Won't
+SLA: Service Level Agreement
+SRE: Site Reliability Engineering
+
