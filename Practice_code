@@ -238,6 +238,26 @@ if not is_year_end:
     log_etl(spark, process_run_id, "creating_opening_bal", 2, "Opening balance created")
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     if(check_MonthEnd_minus1()):
           try:
               if(RUN_ID>1):
