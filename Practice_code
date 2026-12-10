@@ -1,230 +1,416 @@
+from pyspark.sql import SparkSession, functions as F, types as T 
+from pyspark.sql.functions import col, lit, current_timestamp, coalesce, when, substring, expr,concat, to_date,count ,to_json ,struct,input_file_name,element_at,split,regexp_extract,regexp_replace,concat_ws,last_day,dayofmonth,month
+from pyspark.sql.functions import collect_list, struct, to_json, sum , broadcast, lower
+from pyspark.sql.types import StructType, StructField, StringType, TimestampType, LongType, BinaryType
+import traceback
+from common.constants import Process
+from confluent_kafka import Producer
+import sys
+import math
+from datetime import date, timedelta, datetime
+from pyspark.sql.functions import desc,broadcast
+import os
+from os.path import basename  
+import re
+from threading import Lock
+import time
+# =========== Common Methods =============================
+from common.log_etl_modified import log_etl
+from common.properties import get_oracle_properties
+from common.dateUtil import get_etl_date
+from common.fileUtil import files_to_read
+from common.fileUtil import paths_for_read
+from common.processRun import get_run_id
+from common.logger import setup_logger
+from common.fileUtil import get_hdfs_base
+from common.createSpark import create_spark_session
+from common.fileUtil import tables_to_read
+from common.read_write_oracle import write_oracle
+from common.read_write_oracle import read_oracle
+from common.processRun import get_process_run_id
+from py4j.java_gateway import java_import
+from common.utilites import create_hdfs_dir
+def controllFile(spark,run_id,startTime,HDFS_PATH,logger,etl_date,process_run_id):
+    try:
+        # log_etl(spark,"CONTROLL",run_id , "CONTROLL File Reading Started",8,1,startTime)
+        
+        df_raw = spark.read.text(HDFS_PATH).withColumn("log_file_path", input_file_name())
+        
+        # log_etl(spark,"CONTROLL",run_id,"ERROR IN READING  CONTROLL FILES: 200 : 74",8,3,startTime)
+            
+        # log_etl(spark,"CONTROLL",run_id , "CONTROLL File Reading Completed",9,2,startTime)
+        # log_etl(spark,"CONTROLL",run_id , "Analytics on CONTROLL data started",10,2,startTime)
+        df_raw = df_raw.filter(~col("value").rlike("^\\d+\\s+total$"))
+        try:
+            filemaster_query = f"""(select * from FILE_TYPE_MASTER ) a"""
+            df = read_oracle(spark,filemaster_query)
+            df_new = df.cache()
+            #df.show(20,truncate=false)
+            print(f"Loading Master Data... Count: {df.count()}")
+            log_etl(spark, process_run_id, "file_master_started",2,"File master reading completed.")
+            file_master_df = df_new
+        except Exception as e:
+            log_etl(spark, process_run_id, "file_master_started",3,"Error in File master reading.")
+            logger.info(f"Error in reading file master {e}")
+            spark.stop()
+            os._exit(1) 
 
-4. 
-Apache Spark runtime with Delta Lake (delta.tables.DeltaTable, format("delta")) and JVM JDBC (java.sql.DriverManager).
-HDFS / Delta Lake storage at {HDFS_BASE} and path resolved via paths_for_read("glif", today, posting_date_str)["GL_DATALAKE_PATH"].
-Oracle Database with tables resolved via tables_to_read("glif") (BALANCE, TRANSACTIONS) plus interest_capitalisation_date, currency_master, CALENDER_CONFIG, CGL_MASTER, CIRCLE_MASTER, p_l_transfer, GL_BALANCE_YEAR_END, and FINCORE_DATE.
+        df_raw = df_raw.withColumn(
+            "log_file_name",
+            element_at(split(col("log_file_path"), "/"), -1)
+        )
+        df_raw = df_raw.withColumn(
+            "region",
+            regexp_extract(col("log_file_name"), r"_([^_]+)_(\d{8})\.log$", 1)
+        ).withColumn(      
+            "run_date",
+            regexp_extract(col("log_file_name"), r"_([^_]+)_(\d{8})\.log$", 2)
+        )
+        # -----------------------------------
+        # 3. SPLIT ROW COUNT & FILE PATH
+        # -----------------------------------
+        df = df_raw.withColumn(
+            "row_count",
+            split(col("value"), r"\s+").getItem(0).cast("int")
+        ).withColumn(
+            "file_path",
+            split(col("value"), r"\s+").getItem(1)
+        ).drop("value")
 
-Known Constraints:
-Year-end logic (else branch of if not is_year_end:) executes when today.month == 3 and today.day == 31.
-When RUN_ID > 1, Oracle {BALANCE} rows for BALANCE_DATE = to_date('{etl_plus_1_str}','yyyy-mm-dd') and {TRANSACTIONS} rows for TRANSACTION_DATE = TO_DATE('{etl_plus_1_str}', 'yyyy-mm-dd') with SOURCE_FLAG IN ('I') (and 'R','S' when check_MonthEnd_minus1() is true) are deleted via JDBC.
-Code-level defects/quirks observed in source: conn used in the check_MonthEnd_minus1() block is only created inside if (RUN_ID > 1): in the earlier block, so if RUN_ID == 1 and check_MonthEnd_minus1() is true, conn would be unbound; opening_balance_df is only created inside if not is_year_end: or when is_year_end and not cal_active_df.isEmpty(), so if is_year_end and cal_active_df.isEmpty() (or else inactive year), opening_balance_df is undefined before Step 4; in the normal-day check_MonthEnd_minus1() block, opening_balance_df.groupBy(...).agg(...) drops BALANCE_DATE from the grouped/aggregated columns before F.first(col("BALANCE_DATE")) is projected (note: BALANCE_DATE is not in groupBy("CGL","CURRENCY","BRANCH_CODE")); and in Step 6 the header comment says Updating FINCORE_DATE_DEV while the SQL updates FINCORE_DATE.
+        # -----------------------------------
+        # 4. EXTRACT BASE FILE NAME
+        # -----------------------------------
+        df = df.withColumn(
+            "base_name",
+            element_at(split(col("file_path"), "/"), -1)
+        )
+        # -----------------------------------
+        # 5. CHECK IF FILE ENDS WITH NUMBER
+        # -----------------------------------
+        df = df.withColumn(
+            "suffix",
+            regexp_extract(col("base_name"), r"_(\d+)$", 1)
+        )
+        df = df.withColumn(
+            "prefix",
+            when(col("suffix") != "",
+                regexp_replace(col("base_name"), r"_(\d+)$", "")
+            ).otherwise(col("base_name"))
+        )
+        # -----------------------------------
+        # 6. BUILD UPDATED FILE NAME
+        # -----------------------------------
+        df_final = df.withColumn(
+            "updated_file_name",
+            when(
+                col("suffix") != "",
+                concat_ws("_", col("prefix"), col("run_date"), col("region"), col("suffix"))
+            ).otherwise(
+                concat_ws("_", col("prefix"), col("run_date"), col("region"))
+            )
+        ).withColumn(
+            "STREAM",
+            when(col("suffix") != "", "Y").otherwise("N")  # or just leave blank: ""
+        ).withColumn(
+            "FILE_PATTERN",
+            col("prefix")  # simply copy the prefix column
+        )
+        
+        result = df_final.join(
+        file_master_df.select("FILE_PATTERN", "STREAM", "FREQUENCY"),
+            on=["FILE_PATTERN", "STREAM"],
+            how="inner"
+        )
+        print(f"file master df count  {file_master_df.count()}")
+        file_master_df.show(20,False)
+        
+        # Date calculations
+        result = result.withColumn("date_obj", to_date(col("run_date"), "ddMMyyyy")) \
+                    .withColumn("is_month_end", col("date_obj") == last_day(col("date_obj"))) \
+                    .withColumn("is_year_end", col("run_date").endswith("0331"))
+        
+        print(f"result 1 count  {result.count()}")
+        result.show(20,False)
+        # The Join already proved the file exists, now just check if the timing is right
+        result_df = result.withColumn(
+            "INCLUDE",
+            when(col("FREQUENCY") == "D/M/Y", "YES")
+            .when((col("FREQUENCY") == "M/Y") & (col("is_month_end") | col("is_year_end")), "YES")
+            .when((col("FREQUENCY") == "Y") & (col("is_year_end")), "YES")
+            .otherwise("NO")
+        )
+        print(f"result 2 count  {result_df.count()}")
+        result_df.show(20,False)
+        controll_df = result_df.filter(col("INCLUDE") == "YES") \
+            .select("updated_file_name", "row_count") \
+            .withColumnRenamed("updated_file_name", "FILE_NAME") \
+            .withColumnRenamed("row_count", "HDFS_ROW_COUNT") \
+            .withColumn("FILE_TYPE", when(lower(col("FILE_NAME")).startswith("glif"), "GLIF").otherwise("CBS")) \
+            .withColumn("ETL_DATE", lit(etl_date)) 
+        return controll_df
+    except Exception as e:
+        logger.info(f"Error processing CONTROLL files {e}")
+        raise
+        # log_etl(spark,"CONTROLL",run_id ,"ERROR IN Analytics on CONTROLL data: 201 : 91",10,3,startTime)
+       
+        
 
-5.
-FR-001	The pipeline shall initialize HDFS_BASE, Spark session GLIF_Transfer[ETL+1]_PIPELINE, today (get_etl_date), etl_plus_1_str (today + 1 day), BATCH_ID_LITERAL, journal_id, PROCESS_ID (Process.ETL_PLUS_ONE), RUN_ID, logger, and process_run_id at startup, exiting with code 1 if get_journal_id fails.	Must
-FR-002	The pipeline shall query interest_capitalisation_date for FREQUENCY and DAY, and set interest_cap via get_financial_month(Freq, month) when str(Interest_cap_day) == day.	Must
+def process_file_path(batch_df, batch_id):
+    # Extract unique file paths
+    try:
+        global count_holder , failedFiles , successFiles 
+        if not batch_df.isEmpty():
+            spark = batch_df.sparkSession  # Get session from DataFrame
+            for row in batch_df.select("path").distinct().collect():
+                full_path = row["path"]
+                controllfilebase(full_path, spark,count_holder,failedFiles,successFiles)
+    except Exception as e:
+        print("error in batch processing ",e)
 
-FR-003	The pipeline shall delete prior {BALANCE} rows for etl_plus_1_str and {TRANSACTIONS} rows for etl_plus_1_str with SOURCE_FLAG IN ('I') via Oracle JDBC when RUN_ID > 1.	Must
-FR-004	The pipeline shall read closing balances for posting_date_str from Delta Lake GL_DATALAKE_PATH (parsing glcc into BRANCH_CODE, CURRENCY, CGL and mapping CLOSING_BALANCE to BALANCE), falling back to reading Oracle {BALANCE} if Delta Lake reading fails.	Must
+def controllfilebase(full_path: str, spark,count_holder,failedFiles , successFiles):
+    today = get_etl_date(spark)
+    print(today)
+    PROCESS_ID= Process.CONTROL_PIPELINE
+    process_run_id = sys.argv[1] if len(sys.argv) > 1 else get_process_run_id(spark,PROCESS_ID,today.strftime("%Y-%m-%d"))
+    run_id = get_run_id(spark,today.strftime("%Y-%m-%d"),PROCESS_ID) 
+    # run_id = 1
+    logger = setup_logger("controll",today,run_id)
+    try:
+        startTime= datetime.now()
+        #============================ CONFIG & DATE ============================
+        oracle_properties=get_oracle_properties()
+        # print(oracle_properties)
+        
+        yesterday = today - timedelta(days=1)
+        spark_date = today.strftime("%Y-%m-%d")
+        
+        
+        logger.info(f"File detected {full_path}")
+        logger.info(f"runid :{run_id}  process_run_id:{process_run_id}")
+        file_name = basename(full_path)
+        
+        # Regex Breakdown:
+        # ^([A-Z0-9])      -> Group 1: First character
+        # .*?_             -> Skip to first underscore
+        # ([A-Z0-9]+)      -> Group 2: Everything before the next underscore (the date)
+        # _\d{8}           -> The differentiator (8-digit date)
 
-FR-005	When not is_year_end, the pipeline shall construct opening_balance_df for etl_plus_1_str using interest_cap_func if interest_cap is true (or closing_balance_df otherwise), and if check_MonthEnd_minus1() is true, delete SOURCE_FLAG IN ('R','S') for etl_plus_1_str (when RUN_ID > 1), write reverse_provision(spark, TRANSACTIONS) to {TRANSACTIONS}, convert currency using currency_master, and union/aggregate into opening_balance_df.	Must
-FR-006	When is_year_end (today.month == 3 and today.day == 31), the pipeline shall check CALENDER_CONFIG where ACTIVE_FLAG = 1 (exiting with code 1 if empty), filter CGL_MASTER (BAL_FWD = 1), apply CGL 7/8 foreign-currency offset rows, circle-branch 2110505001 filter (CIRCLE_MASTER), general CGL filter, CGL 5% (bal_fwd='1') negation aggregation (5000000000), and p_l_transfer (branch_code = circle_branch_code) rows into opening_balance_df.	Must
-FR-007	The pipeline shall write delta_final_df (GLCC, CLOSING_BALANCE, BALANCE_DATE) to Delta Lake GL_DATALAKE_PATH in overwrite mode with replaceWhere for BALANCE_DATE = '{etl_plus_1_str}', and write opening_balance_df (CGL, CURRENCY, BRANCH_CODE, BALANCE_DATE, BALANCE, INR_BALANCE) to Oracle {BALANCE} (plus overwrite_oracle to GL_BALANCE_YEAR_END when is_year_end is true).	Must
-FR-008	The pipeline shall update FINCORE_DATE (USERS_DATE to etl_plus_1_str and LAST_UPDATED_DATE to SYSTIMESTAMP where ROWNUM = 1), log job completion (gl_data_transfer_started, status 2), stop Spark, and exit with status 0 (or log failure status 3, stop Spark, and exit 1 on fatal error).	Must
+        match = re.search(r'^(.)[^_]*_([^_]+)_', file_name)
+        
+        if match:
+            file_code = f"{match.group(1)}{match.group(2)}"
+        else:
+            file_code = "UNKNOWN"
 
-. USE CASES:
-Trigger: Scheduled execution of the ETL+1 pipeline with optional sys.argv[1] (process_run_id).
-Main Flow:
-Initialize Spark (GLIF_Transfer[ETL+1]_PIPELINE), HDFS_BASE, today, etl_plus_1_str, BATCH_ID_LITERAL, journal_id, PROCESS_ID, RUN_ID, logger, and process_run_id; log gl_data_transfer_started (status 1).
-Read interest_capitalisation_date and determine interest_cap if str(Interest_cap_day) == day.
-Resolve GL_DATALAKE_PATH and Oracle tables (TRANSACTIONS, BALANCE); if RUN_ID > 1, delete prior etl_plus_1_str rows from {BALANCE} and SOURCE_FLAG IN ('I') rows from {TRANSACTIONS}.
-Read closing balances for posting_date_str from Delta Lake GL_DATALAKE_PATH (falling back to Oracle {BALANCE} on error) and cache closing_balance_df.
-If not is_year_end: generate opening_balance_df (via interest_cap_func if interest_cap is true, else closing_balance_df); if check_MonthEnd_minus1() is true, delete SOURCE_FLAG IN ('R','S') on etl_plus_1_str (when RUN_ID > 1), run reverse_provision, write to {TRANSACTIONS}, join currency_master to compute INR_BALANCE, union with opening_balance_df, and group/aggregate.
-Write delta_final_df to Delta Lake GL_DATALAKE_PATH with replaceWhere on BALANCE_DATE = '{etl_plus_1_str}'.
-Write opening_balance_df to Oracle {BALANCE} (and to GL_BALANCE_YEAR_END via overwrite_oracle if is_year_end).
-Update FINCORE_DATE (USERS_DATE to etl_plus_1_str, LAST_UPDATED_DATE to SYSTIMESTAMP where ROWNUM = 1), log gl_data_transfer_started (status 2), stop Spark, and exit 0.
+        posting_date_str = today.strftime("%Y-%m-%d")
+        today_str = today.strftime("%Y%m%d")
+ 
+        yesterday=yesterday.strftime("%Y-%m-%d")
+ 
+        print(f"=== Using current date for POST_DATE: {posting_date_str} ===")
+ 
+        JDBC_URL = oracle_properties["url"]
+        ORACLE_USER = oracle_properties["user"]
+        ORACLE_PASSWORD = oracle_properties["password"]
+        ORACLE_DRIVER = oracle_properties["driver"]
+               
+        RECON_DATE = today.strftime("%Y-%m-%d")
+ 
+             
+        hdfs_paths = paths_for_read("controll", today, today_str)
+        HDFS_PATH = hdfs_paths["HDFS_PATH"]
+        
+        TABLES = tables_to_read("controll")
+        CONTROLL = TABLES["CONTROLL_FILE_MASTER"]
+        try:
+            print("function called")
+            final_df = controllFile(spark,run_id,startTime,full_path,logger,today,process_run_id)
+            final_df.dropDuplicates(["FILE_NAME"])
+            print(f"function returned df count {final_df.count()}")
+            logger.info(f"Final dataframe fetched from  controll file")
+        except Exception as e:
+            logger.info(f"Error in controll file processing {e}")
+            failedFiles.append(f"{file_code}")
+            log_etl(spark,process_run_id , "control_file_error",3,f"Error in controll file processing: {failedFiles}")
+            return
+    
+        try:
+            print("function writeorcale started")
+            write_oracle(final_df,CONTROLL)
+            
+            successFiles.append(f"{file_code}")
+            
+            log_etl(spark,process_run_id , "control_file_saved_sucessfully",2,f"Controll file saved {successFiles}")
+            with lock:
+                count_holder[0] += 1
+            print(f"Batch  processed. Count = {count_holder[0]}")
 
-Alternate Flows:
-is_year_end is true (today.month == 3 and today.day == 31) and CALENDER_CONFIG (ACTIVE_FLAG = 1) is non-empty: Builds opening_balance_df from CGL_MASTER (BAL_FWD = 1), CGL 7/8 offset logic, 2110505001 with CIRCLE_MASTER, general CGLs, 5% (bal_fwd='1') negated group sum (CGL = '5000000000'), and p_l_transfer (branch_code = circle_branch_code), aggregated by CGL, CURRENCY, and BRANCH_CODE.
-Delta Lake closing balance read fails: Falls back to read_oracle querying {BALANCE} for BALANCE_DATE = TO_DATE('{posting_date_str}', 'YYYY-MM-DD').
+            # Stop after 2 batches
+            # if count_holder[0] >= 2:
+            #     print("Stopping Spark Streaming after 2 batches.")
+            #     print("function writeorcale done")  
+            #     log_etl(spark, process_run_id, "controll_file_pipeline_started",2, f"controll file prosessing completed.")
+            #     log_etl(spark,process_run_id , "controll_file_error",2,f"All files processed successfuly")
+            #     spark.stop()
+            #     import os
+            #     os._exit(0) 
+            # count = count+1
+            # print("aaaaaaaaaa1111 ",count)
+            # if(count>=2):
+            #     logger.info(f"Final aggregation completed successfully")
+            #     spark.stop()
+            #     exit()
+            
+        except Exception as e:
+            print(e)
+            logger.info(f"Error in writing in db ", exc_info=True)
+            failedFiles.append(f"{file_code}")
+            log_etl(spark,process_run_id , "control_file_error",3,f"Error in saving controll file1: {failedFiles}")
+            
 
-Exceptions:
-get_journal_id fails: Prints error, stops Spark, and exits with status 1.
-Oracle deletion fails (RUN_ID > 1): Logs GLIF_deletion_oracle status 3, stops Spark, and exits with status 1.
-Both Delta Lake and Oracle closing balance reads fail: Logs reading_closing_balance status 3, stops Spark, and exits with status 1.
-Year-end CALENDER_CONFIG (ACTIVE_FLAG = 1) is empty: Prints message, stops Spark, and exits with status 1.
-FINCORE_DATE update fails: Logs job_failed status 3, stops Spark, exits 1, and raises error.
+    except Exception as e:
+            print(e)
+            logger.info(f"Error in ETL Pipeline ", exc_info=True)
+            # log_etl(spark,"CONTROLL",run_id ,"ERROR IN ETL PIPELINE: 204 : 202",10,3,startTime)
+            
 
-6.
-Category	Requirement	Measurement Method
-Performance	TBD (Caches closing_balance_df and year-end base_df / opening_balance_df; uses broadcast joins on currency_list, cgl_master_df, and circle_master_df)	Spark UI / batch execution duration
-Security	Oracle JDBC credentials retrieved via get_oracle_properties() and read_write_oracle helpers	Code & configuration review (TBD)
-Reliability	Delta Lake to Oracle fallback for closing balances; rerun cleanup for RUN_ID > 1; explicit log_etl and logger status tracking	Integration / rerun / failure testing
-Scalability	Spark distributed DataFrame transformations and partition-scoped Delta writes (replaceWhere)	Volume / load test on daily and March 31 datasets (TBD)
-Usability	Not applicable (batch ETL pipeline without UI)	N/A
-Compliance	Processing audit trail recorded in log_etl, application logs, and FINCORE_DATE.LAST_UPDATED_DATE.   Log & database audit review (TBD)
+def main(args):
+    HDFS_BASE = get_hdfs_base()
+    spark = create_spark_session("Controll File", HDFS_BASE)
+    today = get_etl_date(spark)
+    today_str = today.strftime("%Y%m%d")
+    PROCESS_ID= Process.CONTROL_PIPELINE
+    hdfs_paths = paths_for_read("controll", today, today_str)
+    process_run_id = sys.argv[1] if len(sys.argv) > 1 else get_process_run_id(spark,PROCESS_ID,today.strftime("%Y-%m-%d"))
+    pipeline_run_id = get_run_id(spark,today.strftime("%Y-%m-%d"),PROCESS_ID) 
+    
+    try:
+        HDFS_BASE = get_hdfs_base()
+        today = get_etl_date(spark)
+        today_str = today.strftime("%Y%m%d")
+        hdfs_paths = paths_for_read("controll", today, today_str)
+        process_run_id = sys.argv[1] if len(sys.argv) > 1 else get_process_run_id(spark,PROCESS_ID,today.strftime("%Y-%m-%d"))
+        pipeline_run_id = get_run_id(spark,today.strftime("%Y-%m-%d"),PROCESS_ID) 
+        posting_date_str = today.strftime("%Y-%m-%d")
+        checkpointControl = f"{hdfs_paths['checkpt']}/{pipeline_run_id}"
+        if(pipeline_run_id>1):
+            try:
+                log_etl(spark, process_run_id, "controll_deletion_oracle", 1, "Controll file deletion started")
+                oracle_properties=get_oracle_properties()
 
-7. 
-7.1 High-Level Design —
-GLIF_Transfer[ETL+1]_PIPELINE (GLIF_DATA_TRANSFER) is a daily PySpark batch job that reads closing balances for posting_date_str (today), computes opening balances for etl_plus_1_str (today + 1 day) under normal-day (including optional interest capitalisation and month-end-1 provision reversals) or March 31 year-end rules, writes outputs to Delta Lake (GL_DATALAKE_PATH) and Oracle ({BALANCE}, GL_BALANCE_YEAR_END), and updates FINCORE_DATE.
-Diagram Placement 1 — Component & Data Flow Diagram (Put in Section 7.1):
-flowchart LR
-    subgraph Sources ["Data & Master Sources"]
-        DL_IN[(Delta Lake\nGL_DATALAKE_PATH)]
-        OB_IN[(Oracle DB\nBALANCE Table)]
-        TR_IN[(Oracle DB\nTRANSACTIONS Table)]
-        CFG[(Oracle Masters & Config\ninterest_capitalisation_date,\ncurrency_master, CALENDER_CONFIG,\nCGL_MASTER, CIRCLE_MASTER,\np_l_transfer)]
-    end
+                oracle_url = oracle_properties["url"]
+                oracle_user = oracle_properties["user"]
+                oracle_password = oracle_properties["password"]
+                oracle_driver = oracle_properties["driver"]
+                conn = spark._sc._gateway.jvm.java.sql.DriverManager.getConnection(oracle_url,oracle_user,oracle_password)
+           
+                sql_query=f"""
+                Delete from CONTROLL_FILE_MASTER where ETL_DATE = to_date('{posting_date_str}','yyyy-mm-dd')
+                """
+                conn.setAutoCommit(False)             
+                statement = conn.createStatement()
+                print("stmt")
+                statement.execute(sql_query)
+                conn.commit()
+                
+                log_etl(spark, process_run_id, "controll_deletion_oracle", 2, "Controll file deletion success")
+            except Exception as e:
+                
+                log_etl(spark, process_run_id, "controll_deletion_oracle", 3, "Controll file deletion failed")
+                spark.stop()
+                sys.exit(1)
+            # try:
+            #     log_etl(spark, process_run_id, "checkptdeletion", 1, "Check point deletion started")
+                
+            #     # 1. Register the Hadoop classes in your Python environment
+            #     java_import(spark._jvm, "org.apache.hadoop.fs.FileSystem")
+            #     java_import(spark._jvm, "org.apache.hadoop.fs.Path")
+                
+            #     # 2. Initialize the FileSystem object
+            #     conf = spark._jsc.hadoopConfiguration()
+            #     fs = spark._jvm.FileSystem.get(conf)
+                
+            #     # 3. Define the path to delete
+            #     delete_path = spark._jvm.Path(checkpointControl)
+                
+            #     # 4. Check existence and delete (True for recursive)
+            #     if fs.exists(delete_path):
+            #         fs.delete(delete_path, True)
+                  
+            #     log_etl(spark, process_run_id, "checkptdeletion", 2, "Check point deletion success")
+                
 
-    subgraph SparkJob ["PySpark Pipeline (GLIF_Transfer[ETL+1]_PIPELINE)"]
-        INIT[Setup, Capitalisation Check\n& Rerun Cleanup]
-        NORM[Normal-Day Flow\nInterest Cap & Reverse Provision]
-        YEND[Year-End Flow Mar 31\nBAL_FWD, 7/8 Offset, 5% & P&L]
-        OUT[Delta & Oracle Writers\n+ FINCORE_DATE Updater]
-    end
+            # except Exception as e:
+            #     logger.error(f"Error {e} while deleting from checkpoint folder")
+            #     log_etl(spark, process_run_id, "checkptdeletion", 3, "Check point deletion failed")
+            #     spark.stop()
+            #     sys.exit(1)
 
-    subgraph Targets ["Target Stores & Logs"]
-        DL_OUT[(Delta Lake\nGL_DATALAKE_PATH)]
-        OB_OUT[(Oracle DB\nBALANCE & GL_BALANCE_YEAR_END)]
-        FC_OUT[(Oracle DB\nFINCORE_DATE)]
-        LOG[(ETL & App Logs\nlog_etl & logger)]
-    end
+        log_etl(spark, process_run_id, "control_file_pipeline_started",1)
+        HDFS_PATH = hdfs_paths["HDFS_PATH"]
+        logger = setup_logger("controll",today,pipeline_run_id)
+        log_etl(spark, process_run_id, "source_dir_check", 1, f"checking if source dir : {HDFS_PATH} exists")
+        if not create_hdfs_dir(spark, HDFS_PATH, logger=logger):
+            log_etl(spark, process_run_id, "source_dir_check", 3, f"Could not create or find path: {HDFS_PATH}")
+            spark.stop()
+            os._exit(1)
+        log_etl(spark, process_run_id, "source_dir_check", 2, f"Source dir : {HDFS_PATH} exists")
+        log_etl(spark, process_run_id, "file_master_started",1,"File master reading started.")
+        
+        log_etl(spark, process_run_id, "control_file_error",1,"Log for error files")
+        log_etl(spark, process_run_id, "control_file_saved_sucessfully",1,"Log for success files")
+        binary_schema = StructType([
+                    StructField("path", StringType(), True),
+                    StructField("modificationTime", TimestampType(), True),
+                    StructField("length", LongType(), True),
+                    StructField("content", BinaryType(), True)
+        ])
+        file_extension = "*.log" 
+        file_stream = spark.readStream \
+            .format("binaryFile") \
+            .schema(binary_schema) \
+            .option("pathGlobFilter", file_extension) \
+            .load(HDFS_PATH)
+        file_stream = file_stream.select("path")
+        query = file_stream.writeStream \
+        .foreachBatch(process_file_path) \
+        .option("checkpointLocation", checkpointControl) \
+        .start() \
+        # Wait for termination
+        
+        while query.isActive:
+            time.sleep(2)
+            with lock:
+                if count_holder[0] >= 32:
+                    print("Stopping Spark Streaming after 3 batches.")
+                    print("function writeorcale done")  
+                    log_etl(spark, process_run_id, "control_file_pipeline_started",2, f"controll file prosessing completed.")
+                    log_etl(spark,process_run_id , "control_file_error",2,f"All files processed successfuly")
+                    query.stop()
+                    query.awaitTermination()
+                    spark.stop() 
+                    break
+            
+        
+    except Exception as e:
+        logger.info(f"Error in controll pipeline {e}")
+        log_etl(spark, process_run_id, "control_file_pipeline_started",3,"error in controll file parsing.")
+        for q in spark.streams.active:
+            q.stop()    
+        spark.stop()
+        os._exit(1)
 
-    CFG --> INIT
-    DL_IN -- Primary Closing Bal --> INIT
-    OB_IN -- Fallback Closing Bal --> INIT
-    TR_IN -- Reversal Source --> NORM
-    CFG --> NORM
-    CFG --> YEND
+    #spark.stop()
 
-    INIT --> NORM
-    INIT --> YEND
-    NORM --> OUT
-    YEND --> OUT
+if __name__ == "__main__":
+    count_holder = [0]
+    successFiles = []
+    failedFiles = []
+    lock = Lock()
+    main(sys.argv)
+    
 
-    OUT --> DL_OUT
-    OUT --> OB_OUT
-    OUT --> FC_OUT
-    INIT & NORM & YEND & OUT --> LOG
-
-Diagram Placement 2 — End-to-End Pipeline Execution Flowchart (Put in Section 7.1):
-flowchart TD
-    A([Start: ETL+1 Pipeline]) --> B[Init Spark, Dates, BATCH_ID, journal_id, RUN_ID & Logger]
-    B --> C[Check interest_capitalisation_date & Financial Month]
-    C --> D{RUN_ID > 1?}
-    D -- Yes --> E[Delete etl_plus_1_str from BALANCE & SOURCE_FLAG I from TRANSACTIONS]
-    D -- No --> F[Read Closing Balance from Delta GL_DATALAKE_PATH or Oracle BALANCE]
-    E --> F
-
-    F --> G{Is Year-End Mar 31?}
-    G -- No --> H[Build Opening Balance: interest_cap_func or Closing Bal]
-    H --> I{check_MonthEnd_minus1?}
-    I -- Yes --> J[Delete R/S if RUN_ID > 1, Run reverse_provision, Convert Currency & Merge]
-    I -- No --> K[Write Delta GL_DATALAKE_PATH with replaceWhere etl_plus_1_str]
-    J --> K
-
-    G -- Yes --> L{CALENDER_CONFIG ACTIVE_FLAG = 1 Exists?}
-    L -- No --> M[Stop Spark & Exit 1]
-    L -- Yes --> N[Apply BAL_FWD=1, CGL 7/8 Offset, 2110505001, CGL 5% Negation & p_l_transfer]
-    N --> K
-
-    K --> O[Write Opening Balance to Oracle BALANCE & GL_BALANCE_YEAR_END if Year-End]
-    O --> P[Update FINCORE_DATE USERS_DATE to etl_plus_1_str]
-    P --> Q([Log Completion, Stop Spark & Exit 0])
-
-7.2 Technology Stack —
-Language & Compute: Python, PySpark (pyspark.sql.functions, pyspark.sql.types, delta.tables.DeltaTable).
-Storage / Data Lake: HDFS ({HDFS_BASE}), Delta Lake (GL_DATALAKE_PATH).
-Relational Database: Oracle (accessed via common.read_write_oracle and JVM java.sql.DriverManager JDBC).
-Shared Utilities: common.log_etl_modified, common.logger, common.properties, common.dateUtil, common.fileUtil, common.processRun, common.createSpark, common.read_write_oracle, common.constants, common.provision, common.check_monthend, common.PPF_FCNB, common.batch_journal_id.
-
-
-7.3 Detailed Component Design —
-Setup, Capitalisation & Rerun Cleanup Block
-Responsibility: Initializes Spark (GLIF_Transfer[ETL+1]_PIPELINE), resolves dates (today, etl_plus_1_str), fetches BATCH_ID_LITERAL, journal_id, RUN_ID, and process_run_id, evaluates interest_cap from interest_capitalisation_date, and deletes prior etl_plus_1_str records from {BALANCE} and {TRANSACTIONS} (SOURCE_FLAG IN ('I')) when RUN_ID > 1.
-Interfaces: get_hdfs_base, create_spark_session, get_etl_date, get_batch_id, get_journal_id, read_oracle, get_financial_month, Process.ETL_PLUS_ONE, get_run_id, setup_logger, get_process_run_id, log_etl, paths_for_read, tables_to_read, JDBC connection.
-Internal Structure: Sequential setup followed by if (RUN_ID > 1): JDBC delete blocks for {BALANCE} and {TRANSACTIONS}.
-Dependencies: common.* date, process, config, logging, and JDBC helpers.
-Key Design Decisions: Uses direct JDBC connection (DriverManager.getConnection) with explicit setAutoCommit(False) and conn.commit() for delete/update statements.
-
-Closing Balance Reader & Normal-Day / Provision Reversal Block
-Responsibility: Loads closing balances for posting_date_str from Delta Lake GL_DATALAKE_PATH (fallback to Oracle {BALANCE}), caches closing_balance_df, and builds opening_balance_df when not is_year_end (applying interest_cap_func if interest_cap is true and handling check_MonthEnd_minus1() via reverse_provision, {TRANSACTIONS} write, and currency_master conversion).
-Interfaces: paths_for_read, read_oracle, interest_cap_func, check_MonthEnd_minus1, reverse_provision, write_oracle, currency_master.
-Internal Structure: try/except Delta read with Oracle fallback; if not is_year_end: branch with nested if interest_cap==True: and if(check_MonthEnd_minus1()):.
-Dependencies: interest_cap_func, get_financial_month, check_MonthEnd_minus1, reverse_provision, write_oracle, read_oracle.
-Key Design Decisions: Caches closing_balance_df and broadcasts currency_list when computing INR_BALANCE for reversed provision rows.
-
-Year-End (is_year_end) & Output / FINCORE_DATE Update Block
-Responsibility: On March 31 (today.month == 3 and today.day == 31), verifies CALENDER_CONFIG (ACTIVE_FLAG = 1), applies CGL_MASTER (BAL_FWD = 1), CGL 7/8 offset rows, 2110505001 (CIRCLE_MASTER), general CGLs, negated 5% (bal_fwd='1') summary (CGL = '5000000000'), and p_l_transfer (branch_code = circle_branch_code); then writes Delta Lake GL_DATALAKE_PATH, Oracle {BALANCE} (and GL_BALANCE_YEAR_END when is_year_end), and updates FINCORE_DATE
-Interfaces: Delta Lake (GL_DATALAKE_PATH), Oracle ({BALANCE}, GL_BALANCE_YEAR_END, FINCORE_DATE), write_oracle, overwrite_oracle, log_etl, logger.
-Internal Structure: else: year-end block followed by Step 4 (Delta write), Step 5 (Oracle write), Step 6 (FINCORE_DATE JDBC update), and final cleanup/exit.
-Dependencies: read_oracle, write_oracle, overwrite_oracle, get_oracle_properties, log_etl, logger.
-Key Design Decisions: Uses replaceWhere(f"BALANCE_DATE = '{etl_plus_1_str}'") on Delta Lake overwrite and overwrite_oracle for GL_BALANCE_YEAR_END on March 31.
-
-7.4 Data Architecture —
-Delta Lake Path (GL_DATALAKE_PATH): Read for BALANCE_DATE == posting_date_str (parsing glcc into BRANCH_CODE [1–5], CURRENCY [6–8], CGL [9–18] and CLOSING_BALANCE -> BALANCE); written in overwrite mode with replaceWhere(f"BALANCE_DATE = '{etl_plus_1_str}'") containing GLCC, CLOSING_BALANCE (decimal(25,4)), and BALANCE_DATE
-Oracle Tables:
-{BALANCE} (oracle_tables["BALANCE"]): Deleted for BALANCE_DATE = to_date('{etl_plus_1_str}','yyyy-mm-dd') when RUN_ID > 1; queried as fallback for BALANCE_DATE = TO_DATE('{posting_date_str}', 'YYYY-MM-DD') and for cgl like '5%' (bal_fwd='1') on year-end; written with CGL, CURRENCY, BRANCH_CODE, BALANCE_DATE, BALANCE (decimal(25,4)), and INR_BALANCE (decimal(25,2)).
-{TRANSACTIONS} (oracle_tables["TRANSACTIONS"]): Deleted for TRANSACTION_DATE = TO_DATE('{etl_plus_1_str}', 'yyyy-mm-dd') with SOURCE_FLAG IN ('I') when RUN_ID > 1 (and SOURCE_FLAG IN ('R','S') when check_MonthEnd_minus1() and RUN_ID > 1); written with reverse_provision output.
-Reference/Config/Target Tables: interest_capitalisation_date, currency_master, CALENDER_CONFIG, CGL_MASTER, CIRCLE_MASTER, p_l_transfer, GL_BALANCE_YEAR_END, and FINCORE_DATE.
-
-
-7.5 Integration Points —
-Delta Lake (GL_DATALAKE_PATH): Primary closing balance read and partition-scoped (replaceWhere) opening balance write.
-Oracle JDBC & Helpers (read_oracle, write_oracle, overwrite_oracle, DriverManager): Reads reference/config tables and fallback balances, executes delete/update DDL/DML (BALANCE, TRANSACTIONS, FINCORE_DATE), and writes {BALANCE} and GL_BALANCE_YEAR_END.
-Domain Function Modules: interest_cap_func / get_financial_month (common.PPF_FCNB), check_MonthEnd_minus1 (common.check_monthend), and reverse_provision (common.provision).
-Logging & Process Tracking: log_etl, setup_logger, get_run_id, get_process_run_id, get_batch_id, get_journal_id.
-
-8. 
-Request / Response Schemas: Optional CLI argument sys.argv[1] (process_run_id). No HTTP request/response payloads.
-Rate Limits, Pagination, Error Codes: Exits with status 0 on successful completion or 1 on fatal/step error. Other details: TBD.
-Example Request/Response Snippets: N/A.
-
-9.
-Authentication & Authorization Model: Delegated to Spark/HDFS configuration, get_oracle_properties(), and common.read_write_oracle helpers (TBD).
-Data Encryption (at rest, in transit): Handled by underlying HDFS/Delta Lake and Oracle JDBC/database configuration (TBD).
-Input Validation & Injection Prevention: SQL queries interpolate formatted date strings (posting_date_str, etl_plus_1_str) and table names from tables_to_read("glif"); dates originate from get_etl_date(spark).
-Secrets Management: Oracle credentials (url, user, password) are fetched via get_oracle_properties() rather than hardcoded in the script (TBD).
-Audit Logging: log_etl stage events, logger info/error entries, and FINCORE_DATE.LAST_UPDATED_DATE = SYSTIMESTAMP.
-
-10. 
-Unit / Integration / E2E Test Plan: TBD (test normal-day roll-forward, interest_cap trigger, check_MonthEnd_minus1() provision reversal and currency conversion, March 31 year-end rules with active/inactive CALENDER_CONFIG, RUN_ID > 1 reruns, Delta-to-Oracle fallback, and FINCORE_DATE update).
-Acceptance Criteria per Requirement: Each FR-001 through FR-008 verified against Delta Lake GL_DATALAKE_PATH, Oracle {BALANCE}, GL_BALANCE_YEAR_END, {TRANSACTIONS}, FINCORE_DATE, and log_etl.
-Test Environments: TBD.
-Performance & Security Testing Approach: TBD.
-
-11. 
-Deployment Pipeline (CI/CD): TBD.
-Environment Plan (dev, staging, prod): Controlled via get_hdfs_base(), paths_for_read("glif", ...), tables_to_read("glif"), get_etl_date(spark), and get_oracle_properties() (specific environments TBD).
-Monitoring, Alerting, Logging: logger (setup_logger("GLIF_DATA_TRANSFER", RUN_ID, posting_date_str)), log_etl stage statuses (1 = started, 2 = success, 3 = failure), and print output.
-Rollback Procedure: For RUN_ID > 1, prior etl_plus_1_str records in {BALANCE} and {TRANSACTIONS} (SOURCE_FLAG IN ('I'), and 'R','S' on month-end-1) are deleted and Delta Lake GL_DATALAKE_PATH is overwritten via replaceWhere for BALANCE_DATE = '{etl_plus_1_str}'; full rollback runbook TBD.
-Runbooks & Escalation Contacts: TBD.
-
-12. 
-Design Review	TBD	Approved Technical Specification Document
-MVP	TBD	Normal-day & year-end ETL+1 balance generation, Delta/Oracle writes, and FINCORE_DATE update
-GA Release	TBD	Production rollout across GLIF / FINCORE daily & year-end schedule
-
-15.
-A. Detailed Diagrams —
-Diagram Placement 3 — Year-End (March 31) Balance Transformation Flow (Put in Section 15.A):
-
-flowchart TD
-    S([Start Year-End: Mar 31]) --> C{CALENDER_CONFIG ACTIVE_FLAG = 1?}
-    C -- No --> E[Stop Spark & Exit 1]
-    C -- Yes --> B[Prepare base_df with BALANCE_DATE = etl_plus_1_str]
-    B --> F[Filter CGL_MASTER where BAL_FWD = 1 -> fwd_base_df]
-
-    F --> R1[CGL 7 & 8 Non-INR Rows + Negated INR Offset Rows]
-    F --> R2[CGL 2110505001 Inner Join CIRCLE_MASTER]
-    F --> R3[General CGLs Excluding 7/8 & 2110505001]
-    B --> R4[Oracle BALANCE CGL 5% & BAL_FWD=1 Grouped & Negated as CGL 5000000000]
-    B --> R5[Oracle p_l_transfer where branch_code = circle_branch_code as CGL 2110505001 INR]
-
-    R1 & R2 & R3 & R4 & R5 --> U[Union All & GroupBy CGL, CURRENCY, BRANCH_CODE]
-    U --> O([Cached opening_balance_df for etl_plus_1_str])
-
-B. Data dictionary —
-closing_balance_df (Delta Lake source): BRANCH_CODE (glcc pos 1–5), CURRENCY (glcc pos 6–8), CGL (glcc pos 9–18), BALANCE_DATE, BALANCE (aliased from CLOSING_BALANCE), INR_BALANCE.
-delta_final_df (Delta Lake output GL_DATALAKE_PATH): GLCC (concat(BRANCH_CODE, CURRENCY, CGL)), CLOSING_BALANCE (BALANCE cast to decimal(25,4)), BALANCE_DATE.
-opening_balance_df / Oracle {BALANCE} & GL_BALANCE_YEAR_END: CGL, CURRENCY, BRANCH_CODE, BALANCE_DATE, BALANCE (decimal(25,4)), INR_BALANCE (decimal(25,2)).
-FINCORE_DATE: USERS_DATE (etl_plus_1_str), LAST_UPDATED_DATE (SYSTIMESTAMP).
-C. Reference links — TBD.
-D. Acronym list —
-CGL: Control / General Ledger
-EARS: Easy Approach to Requirements Syntax
-ETL: Extract, Transform, Load
-GLCC: General Ledger Composite Code
-JDBC: Java Database Connectivity
-MoSCoW: Must, Should, Could, Won't
-SLA: Service Level Agreement
-SRE: Site Reliability Engineering
+    
+ 
+ 
+ 
