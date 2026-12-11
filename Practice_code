@@ -1,43 +1,9 @@
-Monitors HDFS control log files (*.log) via Spark Structured Streaming, matches parsed file prefixes/stream flags against Oracle FILE_TYPE_MASTER and frequency rules (D/M/Y, M/Y, Y), and writes qualifying control records (FILE_NAME, HDFS_ROW_COUNT, FILE_TYPE, ETL_DATE) into Oracle CONTROLL_FILE_MASTER.
-In Scope: Spark session (Controll File) and process/run ID initialization (Process.CONTROL_PIPELINE, process_run_id, pipeline_run_id / run_id); rerun cleanup of CONTROLL_FILE_MASTER for ETL_DATE = posting_date_str when pipeline_run_id > 1; source directory check/creation via create_hdfs_dir; streaming ingestion of *.log files using binaryFile and foreachBatch (process_file_path -> controllfilebase -> controllFile); matching against FILE_TYPE_MASTER (FILE_PATTERN, STREAM, FREQUENCY) and month-end/year-end timing rules; writing qualifying rows to CONTROLL_FILE_MASTER via write_oracle; stopping streaming when count_holder[0] >= 32.
-Out of Scope: Implementations of common.* modules (log_etl_modified, properties, dateUtil, fileUtil, processRun, logger, createSpark, read_write_oracle, constants, utilites), commented-out checkpoint deletion and Kafka/log calls, and downstream consumers of CONTROLL_FILE_MASTER.
+FR-001	The pipeline shall initialize HDFS_BASE, Spark session "Controll File", today (get_etl_date), PROCESS_ID (Process.CONTROL_PIPELINE), hdfs_paths, process_run_id, and pipeline_run_id in main(args).	Must
+FR-002	The pipeline shall delete rows from CONTROLL_FILE_MASTER where ETL_DATE = to_date('{posting_date_str}','yyyy-mm-dd') via Oracle JDBC when pipeline_run_id > 1.	Must
+FR-003	The pipeline shall verify or create HDFS_PATH (hdfs_paths["HDFS_PATH"]) using create_hdfs_dir, and terminate with os._exit(1) if create_hdfs_dir returns falsy.
+FR-004	The pipeline shall start a Spark Structured Streaming binaryFile query on HDFS_PATH with pathGlobFilter="*.log" and checkpointLocation = f"{hdfs_paths['checkpt']}/{pipeline_run_id}", invoking process_file_path on each non-empty micro-batch.	Must
+FR-005	For each distinct path in a micro-batch, controllfilebase shall invoke controllFile to read .log text lines (excluding ^\d+\s+total$), extract region and run_date from log_file_name, parse row_count and file_path, derive prefix (FILE_PATTERN), suffix, STREAM ("Y"/"N"), and updated_file_name, and inner-join with Oracle FILE_TYPE_MASTER on FILE_PATTERN and STREAM.
+FR-006	The pipeline shall evaluate is_month_end (date_obj == last_day(date_obj)) and is_year_end (run_date.endswith("0331")), set INCLUDE = "YES" for D/M/Y, for M/Y when is_month_end or is_year_end, or for Y when is_year_end, filter INCLUDE == "YES", and build controll_df with FILE_NAME, HDFS_ROW_COUNT, FILE_TYPE ("GLIF" or "CBS"), and ETL_DATE.	Must
+FR-007	The pipeline shall write controll_df to Oracle CONTROLL_FILE_MASTER via write_oracle, append file_code to successFiles, log completion via log_etl, and increment count_holder[0] under lock.	Must
+FR-008	The pipeline shall stop the streaming query and Spark session once count_holder[0] >= 32, or stop active streams and Spark and exit with os._exit(1) if an unhandled error occurs in main.
 
-1.4
-Control Log (*.log): HDFS log file read in controllFile containing row-count and file-path entries (excluding summary lines matching ^\d+\s+total$), with region and run_date (ddMMyyyy) extracted from <name>_<region>_<run_date>.log.
-FILE_PATTERN & STREAM: Derived from the target file's base_name: suffix (_(\d+)$), prefix (FILE_PATTERN), and STREAM ("Y" if suffix != "", else "N").
-Frequency Rules (INCLUDE): "YES" when FREQUENCY == "D/M/Y", or (FREQUENCY == "M/Y" and (is_month_end or is_year_end)), or (FREQUENCY == "Y" and is_year_end); otherwise "NO".
-FILE_TYPE: "GLIF" when lower(FILE_NAME) starts with "glif", otherwise "CBS".
-Run IDs: process_run_id (from sys.argv[1] or get_process_run_id) and run_id / pipeline_run_id (from get_run_id).
-1.5 References —
-Control pipeline source script (controllFile, process_file_path, controllfilebase, main)
-Shared utility modules: common.log_etl_modified, common.properties, common.dateUtil, common.fileUtil, common.processRun, common.logger, common.createSpark, common.read_write_oracle, common.constants, common.utilites
-
-2.
-Data engineering, reconciliation, and operations teams tracking HDFS file arrival counts (HDFS_ROW_COUNT) across daily, monthly/year-end, and yearly GLIF and CBS control schedules in Oracle CONTROLL_FILE_MASTER.
-Key Success Criteria:
-Rerun cleanup removes prior CONTROLL_FILE_MASTER rows for posting_date_str when pipeline_run_id > 1, and source directory availability is verified via create_hdfs_dir.
-Each *.log batch is parsed, joined to FILE_TYPE_MASTER on FILE_PATTERN and STREAM, filtered by INCLUDE == "YES" (D/M/Y, M/Y, Y), and written to CONTROLL_FILE_MASTER.
-Streaming loop runs until count_holder[0] >= 32 or an unhandled error stops active streams and exits with non-zero status.
-High-Level Problem → Solution Mapping:
-Problem: Control .log files appear in HDFS with variable stream suffixes, regions, run dates, and reporting frequencies (D/M/Y, M/Y, Y), requiring frequency-aware filtering and centralized tracking in Oracle.
-Solution: A Spark Structured Streaming pipeline (Controll File) with foreachBatch micro-batch processing that parses .log entries, applies FILE_TYPE_MASTER and calendar end rules, and writes qualifying control records to CONTROLL_FILE_MASTER.
-
-
-3.
-Product Owner	Approves control file frequency rules (D/M/Y, M/Y, Y), FILE_TYPE_MASTER mappings, and requirements (TBD)
-Tech Lead	Architecture decisions, Structured Streaming checkpoint/rerun behavior, and Oracle write semantics (TBD)
-QA Lead	Test strategy covering .log parsing, FILE_TYPE_MASTER joins, month/year-end filtering, reruns, and batch stop thresholds (TBD)
-Dev Team	Implementation and maintenance of control pipeline and common.* modules (TBD)
-Ops / SRE	Streaming job scheduling, HDFS checkpoint/source monitoring, Oracle CONTROLL_FILE_MASTER checks, and incident response (TBD)
-
-4.
-Third-Party Systems, Internal Services, APIs, Hardware:
-Apache Spark Structured Streaming runtime (readStream with binaryFile, foreachBatch) and Hadoop/HDFS filesystem ({HDFS_BASE}, paths_for_read("controll", ...), create_hdfs_dir).
-Oracle Database with FILE_TYPE_MASTER and target table resolved via tables_to_read("controll")["CONTROLL_FILE_MASTER"] (CONTROLL_FILE_MASTER), accessed via read_oracle, write_oracle, and JVM JDBC (DriverManager).
-Known Constraints:
-main polls query.isActive every 2 seconds and stops streaming once count_holder[0] >= 32 (note: log message prints "Stopping Spark Streaming after 3 batches." while checking count_holder[0] >= 32).
-log_file_name is matched against _([^_]+)_(\d{8})\.log$ to extract region and run_date (ddMMyyyy).
-Code-level defects/quirks observed in source: in controllfilebase, final_df.dropDuplicates(["FILE_NAME"]) is called without reassigning final_df = ...; logger in main is created after the if (pipeline_run_id>1): block (so any error in that except block references logger before assignment); controllfilebase catches exceptions without re-raising or exiting, whereas controllFile calls os._exit(1) on FILE_TYPE_MASTER read failure;
-and main reads HDFS_BASE, today, hdfs_paths, process_run_id, and pipeline_run_id before and again inside the try block.
-External Teams or Vendors Involved:
-Upstream producers generating control .log files in HDFS_PATH (*.log) and downstream teams consuming CONTROLL_FILE_MASTER and FILE_TYPE_MASTER (TBD).
