@@ -1,3 +1,8 @@
+https://sbionline-my.sharepoint.com/:w:/r/personal/deepshikha_biswas_cbstcs_sbi_co_in/_layouts/15/Doc.aspx?sourcedoc=%7B4E7E749B-8DE9-4BED-9ADD-2C05B881AA2A%7D&file=Document%202.docx&action=editnew&mobileredirect=true&wdPreviousSession=7397da8a-667d-3673-2457-3d3aac085400&wdNewAndOpenCt=1797238230016&wdo=4&wdOrigin=wacFileNew&wdPreviousCorrelation=d58127f9-8253-49bb-9009-884ea4911e88&wdnd=1
+
+
+
+
 In Scope: Spark session (Controll File) and process/run ID initialization (Process.CONTROL_PIPELINE, process_run_id, pipeline_run_id / run_id); rerun cleanup of CONTROLL_FILE_MASTER for ETL_DATE = posting_date_str when pipeline_run_id > 1; source directory check/creation via create_hdfs_dir; streaming ingestion of *.log files using binaryFile and foreachBatch (process_file_path -> controllfilebase -> controllFile); matching against FILE_TYPE_MASTER (FILE_PATTERN, STREAM, FREQUENCY) and month-end/year-end timing rules; writing qualifying rows to CONTROLL_FILE_MASTER via write_oracle; stopping streaming when count_holder[0] >= 32.
 Out of Scope: Implementations of common.* modules (log_etl_modified, properties, dateUtil, fileUtil, processRun, logger, createSpark, read_write_oracle, constants, utilites), commented-out checkpoint deletion and Kafka/log calls, and downstream consumers of CONTROLL_FILE_MASTER.
 
