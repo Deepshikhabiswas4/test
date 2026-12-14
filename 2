@@ -1,1673 +1,2361 @@
-hooks:
-import * as React from "react"
+import React, { useMemo } from "react";
+import {
+  Box,
+  Typography,
+  Button,
+  CircularProgress,
+  Stack,
+  Chip,
+} from "@mui/material";
+import { DataGrid, GridToolbar } from "@mui/x-data-grid";
+import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
+import FileDownloadIcon from "@mui/icons-material/FileDownload";
+import AccountBalanceWalletIcon from "@mui/icons-material/AccountBalanceWallet";
+import dayjs from "dayjs";
+import { useTheme, useMediaQuery } from "@mui/material";
 
-const MOBILE_BREAKPOINT = 768
+const LedgerDataGrid = ({
+  rows,
+  loading,
+  rowCount,
+  paginationModel,
+  setPaginationModel,
+  sortModel,
+  setSortModel,
+  filterModel,
+  setFilterModel,
+  onExcelExport,
+  exporting,
+  selectedCurrency,
+  selectedCircle,
+  sourceOptions,
+  branchOptions,
+  circleOptions,
+  currencyOptions,
+  selectedCgl,
+}) => {
+  const theme = useTheme();
+  const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
+  const isTablet = useMediaQuery(theme.breakpoints.between("sm", "lg"));
 
-export function useIsMobile() {
-  const [isMobile, setIsMobile] = React.useState(undefined)
+  // Format CGL for display (Splitting "9999999999 - Name" into distinct parts)
+  const [cglCode, ...cglNameParts] = (selectedCgl || "").split(" - ");
+  const cglName = cglNameParts.join(" - ");
 
-  React.useEffect(() => {
-    const mql = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT - 1}px)`)
-    const onChange = () => {
-      setIsMobile(window.innerWidth < MOBILE_BREAKPOINT)
-    }
-    mql.addEventListener("change", onChange)
-    setIsMobile(window.innerWidth < MOBILE_BREAKPOINT)
-    return () => mql.removeEventListener("change", onChange)
-  }, [])
+  const transactionColumns = useMemo(() => {
+    const cols = [
+      {
+        field: "transactionDate",
+        headerName: "Date",
+        flex: 0.6,
+        minWidth: 120,
+        filterable: false,
+        valueFormatter: (v) => (v ? dayjs(v).format("DD-MM-YYYY") : "-"),
+      },
+      {
+        field: "branchCode",
+        headerName: "Branch",
+        flex: 1,
+        minWidth: 180,
+        ...(branchOptions?.length
+          ? { type: "singleSelect", valueOptions: branchOptions }
+          : { type: "string" }),
+        renderCell: (params) => (
+          <Box sx={{ lineHeight: "1.2", py: 0.5 }}>
+            <Typography
+              variant="body2"
+              sx={{ fontWeight: 700, fontSize: "0.8rem" }}
+            >
+              {params.row.branchCode}
+            </Typography>
+            <Typography
+              variant="caption"
+              sx={{ color: "text.secondary", fontSize: "0.7rem" }}
+            >
+              {params.row.branchName}
+            </Typography>
+          </Box>
+        ),
+      },
+      { field: "narration", headerName: "Narration", flex: 1.5, minWidth: 250 },
 
-  return !!isMobile
-}
-import { useState, useCallback } from "react";
+      {
+        field: "debitAmount",
+        headerName: "Debit",
+        flex: 1,
+        minWidth: 160,
+        headerAlign: "right",
+        align: "right",
+        filterable: false,
+        renderCell: (params) => {
+          const val = Number(params.value);
+          // if (!val || val === 0) return "-";
 
-export const useConfirmDialog = () => {
-  const [dialogState, setDialogState] = useState({
-    isOpen: false,
-    config: {}, // Holds dynamic props like title, itemName, etc.
-    resolve: null,
-  });
+          const formattedAmount = new Intl.NumberFormat("en-IN", {
+            minimumFractionDigits: 4,
+            maximumFractionDigits: 4,
+          }).format(Math.abs(val || 0));
 
-  // The imperative function called by components
-  const confirm = useCallback((config = {}) => {
-    return new Promise((resolve) => {
-      setDialogState({
-        isOpen: true,
-        config,
-        resolve,
+          return (
+            <Box
+              sx={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                height: "100%",
+                width: "100%",
+              }}
+            >
+              <Typography
+                variant="body2"
+                sx={{ color: "#d32f2f", fontWeight: 600 }}
+              >
+                {formattedAmount}
+              </Typography>
+            </Box>
+          );
+        },
+      },
+      {
+        field: "creditAmount",
+        headerName: "Credit",
+        flex: 1,
+        minWidth: 160,
+        headerAlign: "right",
+        align: "right",
+        filterable: false,
+        renderCell: (params) => {
+          const val = Number(params.value);
+          // if (!val || val === 0) return "-";
+
+          const formattedAmount = new Intl.NumberFormat("en-IN", {
+            minimumFractionDigits: 4,
+            maximumFractionDigits: 4,
+          }).format(Math.abs(val || 0));
+
+          return (
+            <Box
+              sx={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                height: "100%",
+                width: "100%",
+              }}
+            >
+              <Typography
+                variant="body2"
+                sx={{ color: "#2e7d32", fontWeight: 600 }}
+              >
+                {formattedAmount}
+              </Typography>
+            </Box>
+          );
+        },
+      },
+      {
+        field: "sourceFlag",
+        headerName: "Source",
+        flex: 0.8,
+        minWidth: 150,
+        type: "singleSelect",
+        valueOptions:
+          sourceOptions?.map((flag) => ({
+            value: flag.flagId,
+            label: flag.flagName,
+          })) || [],
+        valueFormatter: (value) => {
+          const matchedFlag = sourceOptions?.find(
+            (flag) => flag.flagId === value,
+          );
+          return matchedFlag?.flagName || value || "-";
+        },
+      },
+    ];
+
+    if (selectedCircle === "ALL") {
+      cols.splice(1, 0, {
+        field: "circleCode",
+        headerName: "Circle",
+        flex: 1,
+        minWidth: 150,
+        type: "singleSelect",
+        valueOptions: circleOptions,
+        renderCell: (params) => (
+          <Box sx={{ lineHeight: "1.2", py: 0.5 }}>
+            <Typography
+              variant="body2"
+              sx={{ fontWeight: 700, fontSize: "0.8rem" }}
+            >
+              {params.row.circleCode}
+            </Typography>
+            <Typography
+              variant="caption"
+              sx={{ color: "text.secondary", fontSize: "0.7rem" }}
+            >
+              {params.row.circleName}
+            </Typography>
+          </Box>
+        ),
       });
-    });
-  }, []);
-
-  const onConfirm = useCallback(() => {
-    if (dialogState.resolve) dialogState.resolve(true);
-    setDialogState((prev) => ({ ...prev, isOpen: false }));
-  }, [dialogState]);
-
-  const onClose = useCallback(() => {
-    if (dialogState.resolve) dialogState.resolve(false);
-    setDialogState((prev) => ({ ...prev, isOpen: false }));
-  }, [dialogState]);
-
-
-  const dialogProps = {
-    open: dialogState.isOpen,
-    onClose,
-    onConfirm,
-    ...dialogState.config,
-  };
-
-  return { confirm, dialogProps };
-};
-import { useState, useEffect, useCallback, useRef } from "react"
-
-export function useDebouncedInput(
-  initialValue,
-  onDebouncedChange,
-  delay = 300
-) {
-  const [localValue, setLocalValue] = useState(initialValue)
-  const timeoutRef = useRef(null)
-  const isFirstRender = useRef(true)
-
-  useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false
-      return
     }
-    setLocalValue(initialValue)
-  }, [initialValue])
 
-  const handleChange = useCallback(
-    value => {
-      setLocalValue(value)
+    // CHECK IF CURRENCY COLUMN SHOULD RENDER
+    const shouldShowCurrency = Array.isArray(selectedCurrency)
+      ? selectedCurrency.includes("ALL") || selectedCurrency.length > 1
+      : selectedCurrency === "All Currencies" || selectedCurrency === "ALL";
 
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current)
-      }
+    if (shouldShowCurrency) {
+      // Find where "Source" column is to insert Currency right before it dynamically
+      const sourceIndex = cols.findIndex((c) => c.field === "sourceFlag");
+      const insertIndex = sourceIndex !== -1 ? sourceIndex : cols.length;
 
-      timeoutRef.current = setTimeout(() => {
-        onDebouncedChange(value)
-      }, delay)
-    },
-    [onDebouncedChange, delay]
-  )
-
-  useEffect(() => {
-    return () => {
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current)
-      }
+      cols.splice(insertIndex, 0, {
+        field: "currency",
+        headerName: "Currency",
+        flex: 1,
+        minWidth: 150,
+        type: "singleSelect",
+        valueOptions: currencyOptions,
+        renderCell: (params) => (
+          <Box sx={{ lineHeight: "1.2", py: 0.5 }}>
+            <Typography
+              variant="body2"
+              sx={{ fontWeight: 700, fontSize: "0.8rem" }}
+            >
+              {params.row.currency}
+            </Typography>
+            <Typography
+              variant="caption"
+              sx={{ color: "text.secondary", fontSize: "0.7rem" }}
+            >
+              {params.row.currencyName}
+            </Typography>
+          </Box>
+        ),
+      });
     }
-  }, [])
+    return cols;
+  }, [
+    branchOptions,
+    sourceOptions,
+    selectedCircle,
+    selectedCurrency,
+    circleOptions,
+    currencyOptions,
+  ]);
 
-  return [localValue, handleChange]
-}
-import { useAppSelector } from "../store"
+  const columnVisibilityModel = useMemo(
+    () => ({
+      branchName: false,
+      circleName: false,
+      ...(isMobile && {
+        narration: false,
+        sourceFlag: false,
+        circleCode: false,
+      }),
+      ...(isTablet && { narration: false }),
+    }),
+    [isMobile, isTablet],
+  );
 
-export const useTableConfig = () => {
-  const { tableConfigs, loading, error } = useAppSelector(state => state.config)
-
-  const getTableByName = tableName => {
-    return tableConfigs.find(t => t.tableName === tableName)
-  }
-
-  const getSelectableColumns = tableName => {
-    const table = getTableByName(tableName)
-    if (!table) return []
-    return table.columns
-      .filter(c => c.selectable === "Y")
-      .map(c => c.columnName)
-  }
-
-  const getFilterableColumns = tableName => {
-    const table = getTableByName(tableName)
-    if (!table) return []
-    return table.columns
-      .filter(c => c.filterable === "Y")
-      .map(c => c.columnName)
-  }
-
-  const getAllowedAggFuncs = (tableName, columnName) => {
-    const table = getTableByName(tableName)
-    if (!table) return []
-    const column = table.columns.find(c => c.columnName === columnName)
-    if (!column || !column.aggFuncs) return []
-    return column.aggFuncs.split(",").filter(Boolean)
-  }
-
-  const getColumnDataType = (tableName, columnName) => {
-    const table = getTableByName(tableName)
-    if (!table) return null
-    const column = table.columns.find(c => c.columnName === columnName)
-    return column?.dataType || null
-  }
-
-  return {
-    tableConfigs,
-    loading,
-    error,
-    getTableByName,
-    getSelectableColumns,
-    getFilterableColumns,
-    getAllowedAggFuncs,
-    getColumnDataType
-  }
-}
-
-pages:
-import { useLocation } from "react-router-dom";
-import { useEffect } from "react";
-
-const NotFound = () => {
-  const location = useLocation();
-
-  useEffect(() => {
-    console.error(
-      "404 Error: User attempted to access non-existent route:",
-      location.pathname
-    );
-  }, [location.pathname]);
+  const CustomNoRowsOverlay = () => (
+    <Box
+      sx={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100%",
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <ErrorOutlineIcon fontSize="large" color="action" />
+      <Typography variant="h5" fontSize="1.2rem" color="text.secondary">
+        No transactions available for the selected criteria
+      </Typography>
+    </Box>
+  );
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-muted">
-      <div className="text-center">
-        <h1 className="mb-4 text-4xl font-bold">404</h1>
-        <p className="mb-4 text-xl text-muted-foreground">
-          Oops! Page not found
-        </p>
-        <a href="/" className="text-primary underline hover:text-primary/90">
-          Return to Home
-        </a>
-      </div>
-    </div>
+    <Box sx={{ width: "100%", height: "100%", mt: 3 }}>
+      {/* SEPARATE HEADER SECTION */}
+      <Box
+        sx={{
+          p: 2.5,
+          mb: 3,
+          borderRadius: "20px",
+          background: "rgba(255, 255, 255, 0.4)",
+          backdropFilter: "blur(12px)",
+          border: "1px solid rgba(255, 255, 255, 0.3)",
+          boxShadow: "0 8px 32px rgba(0,0,0,0.05)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 2.5,
+        }}
+      >
+        <Stack
+          direction={{ xs: "column", sm: "row" }}
+          spacing={2}
+          justifyContent="space-between"
+          alignItems={{ xs: "stretch", sm: "center" }}
+        >
+          <Box
+            sx={{
+              display: "flex",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 1.5,
+              flexWrap: "wrap",
+            }}
+          >
+            <Typography
+              variant="h6"
+              fontWeight={800}
+              sx={{ color: "#1a1a1a", letterSpacing: "-0.5px" }}
+            >
+              Transactions Ledger
+            </Typography>
+
+            {/* NEW CGL BADGE */}
+            {selectedCgl && (
+              <Box
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  bgcolor: "rgba(88, 70, 159, 0.06)",
+                  px: 1.5,
+                  py: 0.5,
+                  borderRadius: 2,
+                  border: "1px solid rgba(88, 70, 159, 0.15)",
+                }}
+              >
+                <AccountBalanceWalletIcon
+                  sx={{ fontSize: 18, color: "#58469f", mr: 1 }}
+                />
+                <Typography
+                  variant="body2"
+                  sx={{ fontWeight: 800, color: "#58469f", mr: 0.5 }}
+                >
+                  {cglCode}
+                </Typography>
+                {cglName && (
+                  <Typography
+                    variant="caption"
+                    sx={{
+                      color: "text.secondary",
+                      fontWeight: 600,
+                      borderLeft: "1px solid rgba(0,0,0,0.1)",
+                      pl: 0.5,
+                    }}
+                  >
+                    {cglName}
+                  </Typography>
+                )}
+              </Box>
+            )}
+
+            <Chip
+              label={
+                rowCount > 0
+                  ? `${rowCount.toLocaleString("en-IN")} Records Found`
+                  : "No Records"
+              }
+              size="small"
+              sx={{
+                fontWeight: 700,
+                color: "#58469f",
+                bgcolor: "rgba(88, 70, 159, 0.1)",
+                borderRadius: "8px",
+              }}
+            />
+          </Box>
+          <Button
+            variant="contained"
+            size={isMobile ? "medium" : "small"}
+            startIcon={
+              exporting ? (
+                <CircularProgress size={16} color="inherit" />
+              ) : (
+                <FileDownloadIcon />
+              )
+            }
+            onClick={onExcelExport}
+            disabled={!rowCount || loading || exporting}
+            sx={{
+              textTransform: "none",
+              bgcolor: "#58469f",
+              fontWeight: 700,
+              borderRadius: "8px",
+              px: 3,
+              "&:hover": { bgcolor: "#45357a" },
+            }}
+          >
+            {exporting ? "Preparing..." : "Export"}
+          </Button>
+        </Stack>
+
+        {/* DATA GRID SECTION */}
+        <Box
+          sx={{
+            width: "100%",
+            minHeight:0,
+            overflow:"hidden",
+            display:"flex",
+            flexDirection:"column",
+            height: { xs: "65vh", sm: "70vh", md: 490 },
+          }}
+        >
+          <DataGrid
+            rows={rows}
+            columns={transactionColumns}
+            rowCount={rowCount}
+            loading={loading}
+            getRowId={(row) => row.transactionId}
+            pagination
+            paginationMode="server"
+            sortingMode="server"
+            filterMode="server"
+            pageSizeOptions={[10, 20, 50, 100]}
+            paginationModel={paginationModel}
+            onPaginationModelChange={setPaginationModel}
+            sortModel={sortModel}
+            onSortModelChange={setSortModel}
+            filterModel={filterModel}
+            onFilterModelChange={setFilterModel}
+            rowHeight={50}
+            disableRowSelectionOnClick
+            slots={{ noRowsOverlay: CustomNoRowsOverlay }}
+            initialState={{
+              columns: { columnVisibilityModel },
+            }}
+            sx={{
+              flex:1,
+              minHeight:0,
+              minWidth:0,
+              width:"100%",
+              borderRadius: "20px",
+              backgroundColor: "rgba(255,255,255,0.4)",
+              border: "1px solid rgba(255,255,255,0.3)",
+              "& .MuiDataGrid-columnHeaders": {
+                bgcolor: "#f8f9fa",
+                fontWeight: 700,
+              },
+            }}
+          />
+        </Box>
+      </Box>
+    </Box>
   );
 };
 
-export default NotFound;
+export default LedgerDataGrid;
+import React, { useState, useCallback, useMemo, useEffect } from "react";
+import {
+  Card,
+  CardContent,
+  TextField,
+  Button,
+  Autocomplete,
+  Checkbox,
+  Typography,
+  Stack,
+  Box,
+  IconButton,
+  Grid,
+  InputAdornment,
+  Paper,
+  Collapse,
+  Chip,
+  MenuItem,
+} from "@mui/material";
+import { DatePicker } from "@mui/x-date-pickers";
 
-services:
-const API_BASE_URL = "/TC";
+// Icons
+import RestartAltIcon from "@mui/icons-material/RestartAlt";
+import SearchIcon from "@mui/icons-material/Search";
+import VisibilityIcon from "@mui/icons-material/Visibility";
+import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
+import DeleteSweepIcon from "@mui/icons-material/DeleteSweep";
+import AccountBalanceIcon from "@mui/icons-material/AccountBalance";
+import DateRangeIcon from "@mui/icons-material/DateRange";
+import CalendarMonthIcon from "@mui/icons-material/CalendarMonth";
+import ReceiptLongIcon from "@mui/icons-material/ReceiptLong";
+import { createFilterOptions } from "@mui/material/Autocomplete";
 
-// Fetch table configurations
-export const fetchTableConfigs = async (callApi) => {
-  try {
-    const response = await callApi(
-      `${API_BASE_URL}/template-config/allowed-tables`,
-      null,
-      "GET",
+import ManageSearchOutlinedIcon from "@mui/icons-material/ManageSearchOutlined";
+
+// Utilities & Hooks
+import { debounce } from "lodash";
+import useApi from "../../../hooks/useApi";
+import CustomChip from "../../../utils/CustomChip";
+import dayjs from "dayjs";
+import {
+  calculateQuickFilterDates,
+  getAvailableFilters,
+} from "../../../utils/CommonUtilities";
+
+const LedgerForm = ({
+  filters,
+  filtersExpanded,
+  searchPerformed,
+  onToggleFilters,
+  onFilterChange,
+  onReset,
+  onFetch,
+  user,
+  circles,
+  currencies,
+  sourceOptions,
+  FOREIGN_CIRCLE_CODE,
+  CIRCLE_GROUPS,
+  minLimit,
+  maxLimit,
+  fetchLoading,
+}) => {
+  const { callApi } = useApi();
+  const filter = createFilterOptions();
+
+  // Search States
+  const [branchSearch, setBranchSearch] = useState(null);
+  const [branches, setBranches] = useState([]);
+  const [cgls, setCgls] = useState([]);
+  const [loading, setLoading] = useState({ branch: false, cgl: false });
+  const req = { branch: true, cgl: true };
+
+  // Dynamic Tray State: "NONE", "BRANCHES", "CURRENCIES"
+  const [activeTray, setActiveTray] = useState("NONE");
+
+  // Validation States
+  const [fromDateError, setFromDateError] = useState(null);
+  const [toDateError, setToDateError] = useState(null);
+  const [quickFilter, setQuickFilter] = useState("custom");
+
+  // Conditional Rendering Booleans
+
+  const hasWholeBank = user?.roleAccess === "W";
+  const isCircleVisible = !!hasWholeBank;
+  const isBranchVisible = user?.roleAccess !== "B";
+
+  const hasSelectedBranches =
+    !filters.branches?.includes("ALL") && filters.branches?.length > 0;
+
+  const hasSelectedCurrencies =
+    !filters.currencies?.includes("ALL") && filters.currencies?.length > 0;
+
+  // Auto-close tray if its list becomes empty
+  useEffect(() => {
+    if (activeTray === "BRANCHES" && !hasSelectedBranches)
+      setActiveTray("NONE");
+    if (activeTray === "CURRENCIES" && !hasSelectedCurrencies)
+      setActiveTray("NONE");
+  }, [activeTray, hasSelectedBranches, hasSelectedCurrencies]);
+
+  // ================= DYNAMIC DATE FILTERS =================
+  const baseDate = maxLimit?.isValid?.() ? maxLimit : dayjs();
+
+  const availableFilters = useMemo(() => {
+    return getAvailableFilters(baseDate, minLimit);
+  }, [minLimit, baseDate]);
+
+  const handleQuickFilter = (e) => {
+    const option = e.target.value;
+    setQuickFilter(option);
+
+    if (option === "custom") return;
+
+    const { newStart, newEnd } = calculateQuickFilterDates(
+      option,
+      baseDate,
+      minLimit,
     );
-    // console.log(response);
-    return response;
-  } catch (error) {
-    console.error("Error fetching table configs:", error);
-    return null;
-  }
-};
 
-// Fetch existing template
-export const fetchTemplate = async (callApi, templateId) => {
-  if (!templateId) {
-    return null;
-  }
-  try {
-    const response = await callApi(
-      `${API_BASE_URL}/template-config/getTemplate/${templateId}`,
-      null,
-      "GET",
-    );
-    return response?.data;
-  } catch (error) {
-    console.error("Error fetching template:", error);
-    return null;
-  }
-};
+    onFilterChange("fromDate", newStart);
+    onFilterChange("toDate", newEnd);
+  };
 
-// Fetch existing template
-export const getTemplateExportExcel = async (callApi, templateId, params) => {
-  if (!templateId) {
-    return null;
-  }
-  try {
-    const response = await callApi(
-      `${API_BASE_URL}/template-config/export-mapping/excel/${templateId}?${params.toString()}`,
-      null,
-      "GET",
-      "arraybuffer",
-      "application/json",
-      {},
-      false, //return data only to false
-    );
+  // ================= CENTRALIZED DATE VALIDATION =================
+  useEffect(() => {
+    let fromErr = null;
+    let toErr = null;
 
-    if (!response.data) {
-      throw new Error("Failed to generate report");
+    const start = filters?.fromDate;
+    const end = filters?.toDate;
+
+    // 1. Validate From Date
+    if (start) {
+      if (!start.isValid?.()) fromErr = "invalidDate";
+      else if (minLimit?.isValid?.() && start.isBefore(minLimit, "day"))
+        fromErr = "minDate";
+      else if (maxLimit?.isValid?.() && start.isAfter(maxLimit, "day"))
+        fromErr = "maxDate";
     }
-    // Return Blob for file download
-    return response;
-  } catch (error) {
-    console.error(`Excel export failed:"`, error.message);
-    throw error;
-  }
-};
 
-// Save template
-export const saveTemplate = async (callApi, template) => {
-  try {
-    // 1. Determine if this is an update by checking for an existing ID.
-    // NOTE: Change 'template.id' if your template's primary key is named differently (e.g., template.templateId)
-    const existingId = template?.template?.templateMeta?.templateId;
-    console.log("Existing id", existingId, template);
+    // 2. Validate To Date
+    if (end) {
+      if (!end.isValid?.()) toErr = "invalidDate";
+      else if (minLimit?.isValid?.() && end.isBefore(minLimit, "day"))
+        toErr = "minDate";
+      else if (maxLimit?.isValid?.() && end.isAfter(maxLimit, "day"))
+        toErr = "afterEtlDate";
+    }
 
-    const isUpdate = Boolean(existingId);
-
-    // 2. Construct the payload dynamically
-    const createRequestDto = {
-      requestType: "RB_REPORT_TEMPLATE",
-      changeType: isUpdate ? "UPDATE" : "ADD",
-      // If it's an update, pass the ID as a string (since targetId is a String in your Java DTO). Otherwise, null.
-      targetId: isUpdate ? String(existingId) : null,
-      payload: template,
-    };
-
-    const response = await callApi(
-      `${API_BASE_URL}/template-config/template-requests/create`,
-      JSON.stringify(createRequestDto),
-      "POST",
-    );
-
-    return {
-      success: true,
-      requestId: response.id || response.requestId,
-      status: "PENDING_APPROVAL",
-      // Optional: return the action taken so your UI can show a specific success message
-      action: isUpdate ? "UPDATE_SUBMITTED" : "CREATE_SUBMITTED",
-    };
-  } catch (error) {
-    console.error("Error submitting template request:", error);
-    return {
-      success: false,
-      error: error.message || "Failed to submit request to checker.",
-    };
-  }
-};
-
-export const fetchRequestTemplate = async (callApi, requestId) => {
-  if (!requestId) {
-    return null;
-  }
-  try {
-    const response = await callApi(
-      `${API_BASE_URL}/template-config/get-request-template/${requestId}`,
-      null,
-      "GET",
-    );
-    return JSON.parse(response?.data);
-  } catch (error) {
-    console.error("Error fetching template:", error);
-    return null;
-  }
-};
-
-export const modifyTemplate = async (callApi, { requestId, payload, remarks }) => {
-  try {
-    // 1. Determine if this is an update by checking for an existing ID.
-    // NOTE: Change 'template.id' if your template's primary key is named differently (e.g., template.templateId)
-    const existingId = payload?.template?.templateMeta?.templateId;
-    console.log("Existing id", existingId, payload);
-
-    // 2. Construct the payload dynamically
-    const createRequestDto = {
-      requestId,
-      payload,
-      remarks,
-    };
-
-    const response = await callApi(
-      `${API_BASE_URL}/template-config/template-requests/modify`,
-      JSON.stringify(createRequestDto),
-      "PATCH",
-    );
-
-    return {
-      success: true,
-      requestId: response.id || response.requestId,
-      status: "PENDING_APPROVAL",
-      // Optional: return the action taken so your UI can show a specific success message
-      action: "MODIFY_SUBMITTED"
-    };
-  } catch (error) {
-    console.error("Error modifying the template request:", error);
-    return {
-      success: false,
-      error: error.message || "Failed to submit request to checker.",
-    };
-  }
-};
-
-
-
-// Save variants (requires template to be saved first)
-export const saveVariants = async (callApi, templateId, variants) => {
-  try {
-    const response = await fetch(
-      `${API_BASE_URL}/templates/${templateId}/variants`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ variants }),
-      },
-    );
-    if (!response.ok) throw new Error("Failed to save variants");
-    return { success: true };
-  } catch (error) {
-    console.error("Error saving variants:", error);
-    return { success: false, error: error.message };
-  }
-};
-
-store:
-import { createSlice } from "@reduxjs/toolkit";
-
-const initialState = {
-  tableConfigs: [],
-  loading: false,
-  error: null,
-};
-
-const configSlice = createSlice({
-  name: "config",
-  initialState,
-  reducers: {
-    //  Action to start loading
-    setLoading: (state, action) => {
-      state.loading = action.payload;
-    },
-    //  Action to save data on success
-    setTableConfigs: (state, action) => {
-      state.tableConfigs = action.payload;
-      state.loading = false;
-      state.error = null;
-    },
-    //  Action to handle errors
-    setError: (state, action) => {
-      state.error = action.payload;
-      state.loading = false;
-    },
-  },
-});
-
-export const { setLoading, setTableConfigs, setError } = configSlice.actions;
-export default configSlice.reducer;
-import { configureStore } from "@reduxjs/toolkit";
-import { useDispatch, useSelector } from "react-redux";
-import undoable, { groupByActionTypes } from "redux-undo";
-import templateReducer from "./templateSlice";
-import configReducer from "./configSlice";
-
-const undoableTemplateReducer = undoable(templateReducer, {
-  limit: 5,
-  filter: (action) => {
-    const undoableActions = [
-      "template/updateCell",
-      "template/updateCellRender",
-      "template/updateCellFormat",
-      "template/updateCellSource",
-      "template/addColumn",
-      "template/removeColumn",
-      "template/updateColumn",
-      "template/updateColumnFormat",
-      "template/addRow",
-      "template/removeRow",
-      "template/updateRow",
-      "template/reorderRows",
-      "template/updateDynamicConfig",
-      // "template/setRowHeight",
-    ];
-    return undoableActions.includes(action.type);
-  },
-  groupBy: groupByActionTypes([
-    "template/updateCell", // Typing in a cell
-    "template/updateColumn", // Resizing columns
-    //"template/setRowHeight", // Resizing rows
-  ]),
-});
-
-export const store = configureStore({
-  reducer: {
-    template: undoableTemplateReducer,
-    config: configReducer,
-  },
-  middleware: (getDefaultMiddleware) =>
-    getDefaultMiddleware({
-      serializableCheck: false,
-      immutableCheck: false,
-    }),
-});
-
-export const useAppDispatch = () => useDispatch();
-export const useAppSelector = useSelector;
-import { createSelector } from "@reduxjs/toolkit";
-
-const selectTemplate = (state) => state.template.present;
-
-export const selectTemplateMeta = createSelector(
-  [selectTemplate],
-  (template) => template.templateMeta,
-);
-
-export const selectReportMeta = createSelector(
-  [selectTemplate],
-  (template) => template.reportMeta,
-);
-
-export const selectColumns = createSelector(
-  [selectTemplate],
-  (template) => template.columns,
-);
-
-export const selectRowOrder = createSelector(
-  [selectTemplate],
-  (template) => template.rowOrder,
-);
-
-export const selectRowsEntities = createSelector(
-  [selectTemplate],
-  (template) => template.rows,
-);
-
-export const selectCellsEntities = createSelector(
-  [selectTemplate],
-  (template) => template.cells,
-);
-
-export const selectRows = createSelector(
-  [selectRowOrder, selectRowsEntities, selectCellsEntities],
-  (rowOrder, rows, cells) => {
-    return rowOrder.map((rowId) => {
-      const row = rows[rowId];
-      const rowCells = row.cellIds.map((cellId) => cells[cellId]);
-      return {
-        ...row,
-        cells: rowCells,
-      };
-    });
-  },
-);
-
-export const selectRowById = createSelector(
-  [selectRowsEntities, selectCellsEntities, (_, rowId) => rowId],
-  (rows, cells, rowId) => {
-    const row = rows[rowId];
-    if (!row) return null;
-    const rowCells = row.cellIds.map((cellId) => cells[cellId]);
-    return {
-      ...row,
-      cells: rowCells,
-    };
-  },
-);
-
-export const selectVariants = createSelector(
-  [selectTemplate],
-  (template) => template.variants,
-);
-
-export const selectGlobals = createSelector(
-  [selectTemplate],
-  (template) => template.globalParams,
-);
-
-export const selectSelectedCell = createSelector(
-  [selectTemplate],
-  (template) => template.selectedCell,
-);
-
-export const selectFormulaMode = createSelector(
-  [selectTemplate],
-  (template) => template.formulaMode,
-);
-
-export const selectSaving = createSelector(
-  [selectTemplate],
-  (template) => template.saving,
-);
-
-export const selectTemplateSaved = createSelector(
-  [selectTemplate],
-  (template) => template.templateSaved,
-);
-
-export const selectRowCount = createSelector(
-  [selectRowOrder],
-  (rowOrder) => rowOrder.length,
-);
-
-export const selectColumnCount = createSelector(
-  [selectColumns],
-  (columns) => columns.length,
-);
-
-export const selectCellById = createSelector(
-  [selectCellsEntities, (_, cellId) => cellId],
-  (cells, cellId) => cells[cellId],
-);
-
-export const selectSelectedRow = createSelector(
-  [selectRowsEntities, selectSelectedCell],
-  (rows, selectedCell) => (selectedCell ? rows[selectedCell.rowId] : null),
-);
-
-export const selectSelectedCellData = createSelector(
-  [selectCellsEntities, selectSelectedCell],
-  (cells, selectedCell) => {
-    if (!selectedCell) return null;
-    return cells[selectedCell.cellId] || null;
-  },
-);
-
-export const selectSelectedColumn = createSelector(
-  [selectColumns, selectSelectedRow, selectCellsEntities, selectSelectedCell],
-  (columns, row, cells, selectedCell) => {
-    if (!row || !selectedCell) return null;
-    const cellIndex = row.cellIds.indexOf(selectedCell.cellId);
-    return cellIndex >= 0 ? columns[cellIndex] : null;
-  },
-);
-
-// Optimized: Build span map once and cache it
-const buildSpanMapOptimized = createSelector(
-  [selectRowOrder, selectRowsEntities, selectCellsEntities],
-  (rowOrder, rows, cells) => {
-    const spanMap = new Map();
-
-    for (let rowIndex = 0; rowIndex < rowOrder.length; rowIndex++) {
-      const rowId = rowOrder[rowIndex];
-      const row = rows[rowId];
-
-      if (row.rowType === "DYNAMIC") continue;
-
-      for (let cellIndex = 0; cellIndex < row.cellIds.length; cellIndex++) {
-        const cellId = row.cellIds[cellIndex];
-        const cell = cells[cellId];
-
-        if (!cell) continue;
-
-        const colspan = cell.render?.colspan || 1;
-        const rowspan = cell.render?.rowspan || 1;
-
-        if (colspan > 1 || rowspan > 1) {
-          spanMap.set(`${rowId}-${cellId}`, {
-            colspan,
-            rowspan,
-            rowIndex,
-            cellIndex,
-          });
-        }
+    // 3. Cross-field Validation
+    if (start?.isValid?.() && end?.isValid?.() && !fromErr && !toErr) {
+      if (start.isAfter(end, "day")) {
+        fromErr = "fromGreaterThanTo";
+      } else if (end.isAfter(start.clone().add(1, "year"), "day")) {
+        toErr = "rangeExceeds12Months";
       }
     }
 
-    return spanMap;
-  },
-);
+    setFromDateError(fromErr);
+    setToDateError(toErr);
+  }, [filters?.fromDate, filters?.toDate, minLimit, maxLimit]);
 
-// Optimized: Use the cached span map
-export const selectHiddenCells = createSelector(
-  [selectRowOrder, selectRowsEntities, buildSpanMapOptimized],
-  (rowOrder, rows, spanMap) => {
-    const hidden = new Set();
+  // ================= API & SEARCH LOGIC =================
+  const searchLogic = useCallback(
+    async (type, term) => {
+      if (!term || term.length < 3) return;
+      try {
+        setLoading((p) => ({ ...p, [type]: true }));
+        let cp = "";
 
-    // Iterate through cells with spans only (much faster)
-    spanMap.forEach((span, key) => {
-      const [rowId, cellId] = key.split("-");
-      const { colspan, rowspan, rowIndex, cellIndex } = span;
-      const row = rows[rowId];
-
-      // Hide cells affected by colspan
-      for (let c = 1; c < colspan; c++) {
-        const hiddenCellId = row.cellIds[cellIndex + c];
-        if (hiddenCellId) {
-          hidden.add(`${rowId}-${hiddenCellId}`);
-        }
-      }
-
-      // Hide cells affected by rowspan
-      for (let r = 1; r < rowspan; r++) {
-        const targetRowId = rowOrder[rowIndex + r];
-        if (!targetRowId) continue;
-
-        const targetRow = rows[targetRowId];
-        if (!targetRow || targetRow.rowType === "DYNAMIC") continue;
-
-        for (let c = 0; c < colspan; c++) {
-          const hiddenCellId = targetRow.cellIds[cellIndex + c];
-          if (hiddenCellId) {
-            hidden.add(`${targetRowId}-${hiddenCellId}`);
+        if (hasWholeBank) {
+          if (
+            filters.circle !== CIRCLE_GROUPS.ALL &&
+            filters.circle !== CIRCLE_GROUPS.DOMESTIC &&
+            filters.circle !== CIRCLE_GROUPS.FOREIGN
+          ) {
+            cp = `&circleCode=${filters.circle}`;
+          } else if (filters.circle === CIRCLE_GROUPS.FOREIGN) {
+            cp = `&circleCode=${FOREIGN_CIRCLE_CODE}`;
+          } else if (filters.circle === CIRCLE_GROUPS.DOMESTIC) {
+            cp = `&circleCode=${CIRCLE_GROUPS.DOMESTIC}`;
+          } else {
+            cp = `&circleCode=${CIRCLE_GROUPS.ALL}`;
           }
+        } else if (!hasWholeBank) {
+          cp = `&circleCode=${user.circleCode}`;
         }
+
+        const url =
+          type === "branch"
+            ? `/CM/common-master/branches-code-name-only?q=${encodeURIComponent(
+                term,
+              )}${cp}`
+            : `/CM/common-master/cgl-code-description-only?q=${encodeURIComponent(
+                term,
+              )}`;
+
+        const res = await callApi(url, null, "GET");
+        if (res?.data) {
+          const opts = res.data.map((i) =>
+            type === "branch"
+              ? `${i.code}-${i.name}`
+              : `${i.cglNumber} - ${i.description}`,
+          );
+          type === "branch" ? setBranches(opts) : setCgls(opts);
+        }
+      } catch (e) {
+        console.error(e);
+      } finally {
+        setLoading((p) => ({ ...p, [type]: false }));
       }
-    });
+    },
+    [
+      hasWholeBank,
+      callApi,
+      filters.circle,
+      CIRCLE_GROUPS.ALL,
+      CIRCLE_GROUPS.DOMESTIC,
+      CIRCLE_GROUPS.FOREIGN,
+      FOREIGN_CIRCLE_CODE,
+      user.circleCode,
+    ],
+  );
 
-    return hidden;
-  },
-);
+  const fetchSearchData = useMemo(
+    () => debounce((t, v) => searchLogic(t, v), 300),
+    [searchLogic],
+  );
+  useEffect(() => () => fetchSearchData.cancel(), [fetchSearchData]);
 
+  // ================= HANDLERS =================
+  const handleBranchChange = (val) => {
+    const clickedAll = val.includes("ALL") && !filters.branches.includes("ALL");
+    const isEmpty = val.length === 0;
 
+    if (clickedAll || isEmpty) {
+      onFilterChange("branches", ["ALL"]);
+      if (activeTray === "BRANCHES") setActiveTray("NONE");
+      return;
+    }
+    const valWithoutAll = val.filter((v) => v !== "ALL");
+    onFilterChange("branches", valWithoutAll);
+  };
 
-export const selectTableNames = createSelector(
-  [selectRowsEntities, selectCellsEntities],
-  (rows, cells) => {
-    const tables = new Set();
+  const removeBranch = (branchToRemove) => {
+    const updated = filters.branches.filter((b) => b !== branchToRemove);
+    if (updated.length === 0) {
+      onFilterChange("branches", ["ALL"]);
+      setActiveTray("NONE");
+    } else {
+      onFilterChange("branches", updated);
+    }
+  };
 
-    Object.values(rows).forEach((row) => {
-      // 1. Extract table from Row Dynamic Config
-      if (row.dynamicConfig?.table) {
-        tables.add(row.dynamicConfig.table);
+  const removeCurrency = (currencyToRemove) => {
+    const updated = filters.currencies.filter((c) => c !== currencyToRemove);
+    if (updated.length === 0) {
+      onFilterChange("currencies", ["ALL"]);
+      setActiveTray("NONE");
+    } else {
+      onFilterChange("currencies", updated);
+    }
+  };
+
+  const handleCircleChange = (value) => {
+    onFilterChange("branches", ["ALL"]);
+    setBranches([]);
+    if (activeTray === "BRANCHES") setActiveTray("NONE");
+    onFilterChange("circle", value?.value || null);
+  };
+
+  const handleLocalReset = () => {
+    setQuickFilter("custom");
+    setFromDateError(null);
+    setToDateError(null);
+    setActiveTray("NONE");
+    onReset();
+  };
+
+  // ================= HELPERS =================
+  const SectionHeader = ({ icon, title }) => (
+    <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }}>
+      <Box
+        sx={{
+          p: 0.5,
+          bgcolor: "primary.main",
+          borderRadius: 1,
+          color: "white",
+          display: "flex",
+        }}
+      >
+        {icon}
+      </Box>
+      <Typography
+        variant="subtitle2"
+        sx={{ fontWeight: 800, color: "text.primary", letterSpacing: 1 }}
+      >
+        {title}
+      </Typography>
+    </Stack>
+  );
+
+  const getDateErrorMessage = (field, error) => {
+    switch (error) {
+      case "invalidDate":
+        return `Please enter a valid ${field}`;
+      case "minDate":
+        return `${field} cannot be earlier than ${minLimit?.format(
+          "DD-MM-YYYY",
+        )}`;
+      case "maxDate":
+        return `${field} cannot exceed ${maxLimit?.format("DD-MM-YYYY")}`;
+      case "fromGreaterThanTo":
+        return "From Date cannot be greater than To Date";
+      case "toLessThanFrom":
+        return "To Date cannot be less than From Date";
+      case "rangeExceeds12Months":
+        return "Date range cannot exceed 12 months";
+      case "afterEtlDate":
+        return `To Date cannot exceed Fincore ETL Date ${maxLimit?.format(
+          "DD-MM-YYYY",
+        )}`;
+      default:
+        return "";
+    }
+  };
+
+  const validationMessages = [
+    fromDateError && getDateErrorMessage("From Date", fromDateError),
+    toDateError && getDateErrorMessage("To Date", toDateError),
+  ].filter(Boolean);
+
+  // ================= DYNAMIC TRAY CONTENT =================
+  const trayTitle =
+    activeTray === "BRANCHES" ? "SELECTED BRANCHES" : "SELECTED CURRENCIES";
+  const trayItems =
+    activeTray === "BRANCHES" ? filters.branches : filters.currencies;
+  const trayRemoveHandler =
+    activeTray === "BRANCHES" ? removeBranch : removeCurrency;
+  const trayClearAllHandler = () => {
+    if (activeTray === "BRANCHES") onFilterChange("branches", ["ALL"]);
+    if (activeTray === "CURRENCIES") onFilterChange("currencies", ["ALL"]);
+    setActiveTray("NONE");
+  };
+
+  const handleInputChange = (e, value, reason) => {
+    onFilterChange("cgl", value);
+
+    if (reason === "input") {
+      if (value?.length >= 3) {
+        fetchSearchData("cgl", value);
       }
+    } else if (reason === "blur") {
+      setCgls([]);
+    } else if (reason === "clear") {
+      setCgls([]);
+    }
+  };
 
-      // 2. Iterate through cells associated with the row
-      if (Array.isArray(row.cellIds)) {
-        row.cellIds.forEach((cellId) => {
-          const cell = cells[cellId];
+  // ================= UI =================
+  return (
+    <Box sx={{ position: "relative", mb: 2 }}>
+      <Card
+        sx={{
+          borderRadius: "24px",
+          boxShadow: "0 20px 50px rgba(0,0,0,0.1)",
+          border: "1px solid rgba(255,255,255,0.3)",
+        }}
+      >
+        <CardContent sx={{ p: 4 }}>
+          <Stack
+            direction="row"
+            justifyContent="space-between"
+            sx={{ mb: 1.5 }}
+          >
+            <Box>
+              <Typography variant="h4" sx={{ fontWeight: 900 }}>
+                Ledger Explorer
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                Hierarchical data filtering & enquiry
+              </Typography>
+            </Box>
+            {searchPerformed &&(
+             <Button
+              variant="contained"
+              size="small"
+              startIcon={<ManageSearchOutlinedIcon/>}
+              onClick={onToggleFilters}
+              sx={{
+                textTransform: "none",
+                    borderRadius: "8px",
+                    fontWeight: 600,
+                    minWidth: {
+                      xs: "100%",
+                      sm: "140px",
+                    },
+                    width: {
+                      xs: "100%",
+                      sm: "auto",
+                    },
+                    height: {
+                      xs: 38,
+                      sm: 32,
+                    },
+                    px: 1.5,
+                    fontSize: {
+                      xs: "0.8rem",
+                      sm: "0.82rem",
+                    },
+              }}>
+              {filtersExpanded ? "Hide Filters" : "Edit Filters"}
+            </Button>
+            )}
+          </Stack>
 
-          if (!cell) return;
+          {/* Selected filter summary after search */}
+          {searchPerformed && !filtersExpanded && (
+            <Stack
+              direction="row"
+              spacing={1}
+              useFlexGap
+              flexWrap="wrap"
+              sx={{ mb: 1.5 }}
+            >
+              {filters.branches?.length > 0 && (
+                <Chip
+                  size="small"
+                  label={`Branch: ${
+                    filters.branches.includes("ALL")
+                      ? "All Branches"
+                      : filters.branches.join(", ")
+                  }`}
+                  variant="outlined"
+                />
+              )}
 
-          // A. Extract table from Cell Source
-          if (cell.source?.table) {
-            tables.add(cell.source.table);
-          }
+              {filters.circle && (
+                <Chip
+                  size="small"
+                  label={`Circle: ${filters.circle}`}
+                  variant="outlined"
+                />
+              )}
 
-          // B. Extract tables from Cell Variables
-          // We check if variables exist and iterate over the values (e.g., variable N, M, etc.)
-          if (cell.variables) {
-            Object.values(cell.variables).forEach((variable) => {
-              // Ensure variable is an object and has a table property
-              if (variable && typeof variable === "object" && variable.table) {
-                tables.add(variable.table);
+              {filters.cgl && (
+                <Chip
+                  size="small"
+                  label={`CGL: ${filters.cgl}`}
+                  variant="outlined"
+                />
+              )}
+
+              {filters.currencies?.length > 0 && (
+                <Chip
+                  size="small"
+                  label={`Currency: ${
+                    filters.currencies.includes("ALL")
+                      ? "All Currencies"
+                      : filters.currencies.join(", ")
+                  }`}
+                  variant="outlined"
+                />
+              )}
+
+              {filters.fromDate?.isValid?.() &&
+                filters.toDate?.isValid?.() && (
+                  <Chip
+                    size="small"
+                    label={`Date: ${filters.fromDate.format(
+                      "DD-MM-YYYY"
+                    )} - ${filters.toDate.format("DD-MM-YYYY")}`}
+                    variant="outlined"
+                  />
+                )}
+
+              {filters.sourceFlags?.length > 0 && (
+                <Chip
+                  size="small"
+                  label={`Transaction Type: ${
+                    filters.sourceFlags.length === sourceOptions.length
+                      ? "All Types"
+                      : filters.sourceFlags.map((item) => item.flagName).join(", ")
+                  }`}
+                  variant="outlined"
+                />
+              )}
+            </Stack>
+          )}
+        {filtersExpanded && (
+          <Grid container spacing={4}>
+            {/* 1. HIERARCHY ZONE */}
+            {(isCircleVisible || isBranchVisible) && (
+              <Grid size={{ xs: 12, md: 6 }}>
+                <Paper
+                  variant="outlined"
+                  sx={{
+                    p: 3,
+                    borderRadius: "20px",
+                    bgcolor: "rgba(0,0,0,0.01)",
+                    borderStyle: "dashed",
+                    position: "relative",
+                    height: "100%",
+                  }}
+                >
+                  <SectionHeader
+                    icon={<AccountBalanceIcon fontSize="small" />}
+                    title="Hierarchy"
+                  />
+                  <Grid container spacing={2}>
+                    {isCircleVisible && (
+                      <Grid
+                        size={{
+                          xs: 12,
+                          sm: isCircleVisible && filters.circle ? 6 : 12,
+                        }}
+                      >
+                        <Autocomplete
+                          size="small"
+                          autoHighlight
+                          options={[
+                            { value: CIRCLE_GROUPS.ALL, label: "All Circles" },
+                            {
+                              value: CIRCLE_GROUPS.DOMESTIC,
+                              label: "Domestic Circles",
+                            },
+                            {
+                              value: CIRCLE_GROUPS.FOREIGN,
+                              label: "Foreign Circles",
+                            },
+                            ...circles.map((c) => ({
+                              value: c.circleCode,
+                              label:
+                                c.circleCode === FOREIGN_CIRCLE_CODE
+                                  ? `${c.circleCode} - Foreign`
+                                  : `${c.circleCode} - ${c.circleName}`,
+                            })),
+                          ]}
+                          value={(() => {
+                            if (filters.circle === CIRCLE_GROUPS.ALL)
+                              return {
+                                value: CIRCLE_GROUPS.ALL,
+                                label: "All Circles",
+                              };
+                            if (filters.circle === CIRCLE_GROUPS.DOMESTIC)
+                              return {
+                                value: CIRCLE_GROUPS.DOMESTIC,
+                                label: "Domestic Circles",
+                              };
+                            if (filters.circle === CIRCLE_GROUPS.FOREIGN)
+                              return {
+                                value: CIRCLE_GROUPS.FOREIGN,
+                                label: "Foreign Circles",
+                              };
+
+                            const matched = circles.find(
+                              (c) => c.circleCode === filters.circle,
+                            );
+                            return matched
+                              ? {
+                                  value: matched.circleCode,
+                                  label:
+                                    matched.circleCode === FOREIGN_CIRCLE_CODE
+                                      ? `${matched.circleCode} - Foreign`
+                                      : `${matched.circleCode} - ${matched.circleName}`,
+                                }
+                              : null;
+                          })()}
+                          isOptionEqualToValue={(option, value) =>
+                            option?.value === value?.value
+                          }
+                          onChange={(_, value) => handleCircleChange(value)}
+                          renderInput={(params) => (
+                            <TextField
+                              {...params}
+                              sx={{ mt: 1 ,gap:0.5,
+                                "& .MuiAutocomplete-clearIndicator":{
+                                        marginRight:0.5,
+                                        mb:1,
+                                      },
+                                      
+                                "& .MuiAutocomplete-popupIndicator":{
+                                        mb:1,
+                                      }
+                              }}
+                              label="Select Circle"
+                              required
+                              variant="standard"
+                              inputProps={{
+                                ...params.inputProps,
+                                maxLength: 30,
+                              }}
+                            />
+                          )}
+                        />
+                      </Grid>
+                    )}
+                    {filters.circle && (
+                      <Grid
+                        size={{
+                          xs: 12,
+                          sm: isCircleVisible && filters.circle ? 6 : 12,
+                        }}
+                      >
+                        <Autocomplete
+                          multiple
+                          size="small"
+                          disableCloseOnSelect
+                          options={["ALL", ...branches]}
+                          loading={loading.branch}
+                          value={filters.branches}
+                          inputValue={branchSearch}
+                          onClose={(e, reason) => {
+                            if (reason === "blur") {
+                              setBranches([]);
+                              setBranchSearch("");
+                            }
+                          }}
+                          onInputChange={(event, newInputValue, reason) => {
+                            if (newInputValue.length > 30) return;
+                            setBranchSearch(newInputValue);
+
+                            if (
+                              reason === "input" &&
+                              newInputValue.length >= 3
+                            ) {
+                              fetchSearchData("branch", newInputValue);
+                            } else if (reason === "blur") {
+                              setBranches([]);
+                            }
+                          }}
+                          onChange={(_, val) => {
+                            handleBranchChange(val);
+                            setBranchSearch("");
+                          }}
+                          renderTags={() => null}
+                          renderOption={(props, option, { selected }) => (
+                            <li {...props} key={option}>
+                              <Checkbox
+                                size="small"
+                                style={{ marginRight: 8 }}
+                                checked={selected}
+                              />
+                              <Typography variant="body2">{option}</Typography>
+                            </li>
+                          )}
+                          renderInput={(p) => (
+                            <TextField
+                              {...p}
+                              label="Select Branches"
+                              variant="standard"
+                              required
+                              placeholder={"Enter atleast 3 digits..."}
+                              InputProps={{
+                                ...p.InputProps,
+                                maxLength: 30,
+                                endAdornment: (
+                                  <InputAdornment
+                                    position="end"
+                                    sx={{ 
+                                      mb: 0.5,
+                                      gap:0.5,
+                                      mr:0.5,
+
+                                      "& .MuiAutocomplete-clearIndicator":{
+                                        marginRight:0.5,
+                                      },
+                                     }}
+                                  >
+                                    <Stack
+                                      direction="row"
+                                      alignItems="center"
+                                      spacing={1}
+                                    >
+                                      <CustomChip
+                                        label={
+                                          filters.branches?.includes("ALL")
+                                            ? "All Branches"
+                                            : `${filters.branches?.length} Selected`
+                                        }
+                                        color={
+                                          filters.branches?.includes("ALL")
+                                            ? "default"
+                                            : "primary"
+                                        }
+                                        sx={{
+                                          fontWeight: 700,
+                                          fontSize: "0.7rem",
+                                        }}
+                                      />
+                                      {hasSelectedBranches && (
+                                        <IconButton
+                                          size="small"
+                                          onClick={() =>
+                                            setActiveTray((prev) =>
+                                              prev === "BRANCHES"
+                                                ? "NONE"
+                                                : "BRANCHES",
+                                            )
+                                          }
+                                          color={
+                                            activeTray === "BRANCHES"
+                                              ? "primary"
+                                              : "default"
+                                          }
+                                          sx={{
+                                            transition: "0.2s",
+                                            bgcolor:
+                                              activeTray === "BRANCHES"
+                                                ? "rgba(25, 118, 210, 0.08)"
+                                                : "transparent",
+                                          }}
+                                        >
+                                          {activeTray === "BRANCHES" ? (
+                                            <VisibilityOffIcon fontSize="small" />
+                                          ) : (
+                                            <VisibilityIcon fontSize="small" />
+                                          )}
+                                        </IconButton>
+                                      )}
+                                    </Stack>
+                                    {p.InputProps.endAdornment}
+                                  </InputAdornment>
+                                ),
+                              }}
+                            />
+                          )}
+                        />
+                      </Grid>
+                    )}
+                  </Grid>
+                </Paper>
+              </Grid>
+            )}
+
+            {/* 2. ACCOUNT ZONE */}
+            <Grid
+              size={{ xs: 12, md: isCircleVisible || isBranchVisible ? 6 : 12 }}
+            >
+              <Paper
+                variant="outlined"
+                sx={{
+                  p: 3,
+                  borderRadius: "20px",
+                  bgcolor: "rgba(0,0,0,0.01)",
+                  borderStyle: "dashed",
+                  position: "relative",
+                  height: "100%",
+                }}
+              >
+                <SectionHeader
+                  icon={<SearchIcon fontSize="small" />}
+                  title="Account Details"
+                />
+                <Grid container spacing={2}>
+                  <Grid size={{ xs: 12, sm: 6 }}>
+                    <Autocomplete
+                      forcePopupIcon={false}
+                      autoHighlight
+                      value={filters.cglValue || null}
+                      options={cgls}
+                      clearIcon={filters.cgl ? undefined : null}
+                      noOptionsText={
+                        filters.cgl && filters.cgl.length < 3
+                          ? "Please enter at least 3 characters"
+                          : "No Options"
+                      }
+                      inputValue={filters.cgl || ""}
+                      loading={!req.cgl && loading.cgl}
+                      onClose={(e, reason) => {
+                        if (reason === "blur") {
+                          setCgls([]);
+                        }
+                      }}
+                      onInputChange={(e, value, reason) => {
+                        handleInputChange(e, value, reason);
+                      }}
+                      onChange={(_, v) => onFilterChange("cglValue", v)}
+                      renderInput={(params) => (
+                        <TextField
+                          {...params}
+                          sx={{ mt: 0.7 , 
+                                "& .MuiAutocomplete-clearIndicator":{
+                                    mb:0.5,
+                                },}}
+                          label="CGL"
+                          required
+                          InputLabelProps={{ shrink: true }}
+                          placeholder={
+                            "Enter atleast 3 characters (eg. 9999999999)"
+                          }
+                          variant="standard"
+                          inputProps={{ ...params.inputProps, maxLength: 30 }}
+                        />
+                      )}
+                      loadingText="Searching Cgls..."
+                    />
+                  </Grid>
+
+                  {/* CURRENCY FIELD */}
+                  <Grid size={{ xs: 12, sm: 6 }}>
+                    <Autocomplete
+                      multiple
+                      size="small"
+                      disableCloseOnSelect
+                      options={currencies}
+                      value={
+                        filters.currencies?.includes("ALL")
+                          ? currencies
+                          : filters.currencies || []
+                      }
+                      onChange={(_, selectedOptions) => {
+                        const isSelectAllClicked =
+                          selectedOptions.includes("select-all");
+
+                        if (isSelectAllClicked) {
+                          const isAllCurrentlySelected =
+                            filters.currencies?.includes("ALL") ||
+                            (currencies.length > 0 &&
+                              filters.currencies?.length === currencies.length);
+
+                          if (isAllCurrentlySelected) {
+                            onFilterChange("currencies", []);
+                            if (activeTray === "CURRENCIES")
+                              setActiveTray("NONE");
+                          } else {
+                            onFilterChange("currencies", ["ALL"]);
+                            if (activeTray === "CURRENCIES")
+                              setActiveTray("NONE");
+                          }
+                        } else {
+                          if (selectedOptions.length === currencies.length) {
+                            onFilterChange("currencies", ["ALL"]);
+                            if (activeTray === "CURRENCIES")
+                              setActiveTray("NONE");
+                          } else {
+                            const valWithoutAll = selectedOptions.filter(
+                              (c) => c !== "ALL" && c !== "select-all",
+                            );
+                            onFilterChange("currencies", valWithoutAll);
+                            if (
+                              valWithoutAll.length === 0 &&
+                              activeTray === "CURRENCIES"
+                            )
+                              setActiveTray("NONE");
+                          }
+                        }
+                      }}
+                      filterOptions={(options) => ["select-all", ...options]}
+                      renderTags={() => null}
+                      renderOption={(props, option, { selected }) => {
+                        const isAllSelected =
+                          filters.currencies?.includes("ALL") ||
+                          (currencies.length > 0 &&
+                            filters.currencies?.length === currencies.length);
+
+                        const isChecked =
+                          option === "select-all"
+                            ? isAllSelected
+                            : filters.currencies?.includes("ALL")
+                              ? true
+                              : selected;
+
+                        return (
+                          <li {...props} key={option}>
+                            <Checkbox
+                              size="small"
+                              style={{ marginRight: 8 }}
+                              checked={isChecked}
+                            />
+                            <Typography
+                              variant="body2"
+                              sx={{
+                                fontWeight: option === "select-all" ? 700 : 400,
+                              }}
+                            >
+                              {option === "select-all"
+                                ? "All Currencies"
+                                : option}
+                            </Typography>
+                          </li>
+                        );
+                      }}
+                      renderInput={(p) => {
+                        const isAll =
+                          filters.currencies?.includes("ALL") ||
+                          (currencies.length > 0 &&
+                            filters.currencies?.length === currencies.length);
+                        return (
+                          <TextField
+                            {...p}
+                            label="Currency"
+                            required
+                            variant="standard"
+                            InputProps={{
+                              ...p.InputProps,
+                              maxLength: 30,
+                              endAdornment: (
+                                <InputAdornment position="end" sx={{ mb: 0.5,
+                                      gap:0.5,
+                                      mr:0.5,
+
+                                      "& .MuiAutocomplete-clearIndicator":{
+                                        marginRight:0.5,
+                                      }, }}>
+                                  <Stack
+                                    direction="row"
+                                    alignItems="center"
+                                    spacing={1}
+                                  >
+                                    <CustomChip
+                                      label={
+                                        isAll
+                                          ? "All Currencies"
+                                          : `${filters.currencies?.length} Selected`
+                                      }
+                                      color={isAll ? "default" : "primary"}
+                                      sx={{
+                                        fontWeight: 700,
+                                        fontSize: "0.7rem",
+                                      }}
+                                    />
+                                    {!isAll &&
+                                      filters.currencies?.length > 0 && (
+                                        <IconButton
+                                          size="small"
+                                          onClick={() =>
+                                            setActiveTray((prev) =>
+                                              prev === "CURRENCIES"
+                                                ? "NONE"
+                                                : "CURRENCIES",
+                                            )
+                                          }
+                                          color={
+                                            activeTray === "CURRENCIES"
+                                              ? "primary"
+                                              : "default"
+                                          }
+                                          sx={{
+                                            transition: "0.2s",
+                                            bgcolor:
+                                              activeTray === "CURRENCIES"
+                                                ? "rgba(25, 118, 210, 0.08)"
+                                                : "transparent",
+                                          }}
+                                        >
+                                          {activeTray === "CURRENCIES" ? (
+                                            <VisibilityOffIcon fontSize="small" />
+                                          ) : (
+                                            <VisibilityIcon fontSize="small" />
+                                          )}
+                                        </IconButton>
+                                      )}
+                                  </Stack>
+                                  {p.InputProps.endAdornment}
+                                </InputAdornment>
+                              ),
+                            }}
+                          />
+                        );
+                      }}
+                    />
+                  </Grid>
+                </Grid>
+              </Paper>
+            </Grid>
+
+            {/* SHARED DYNAMIC TRAY */}
+            {activeTray !== "NONE" && (
+              <Grid size={{ xs: 12 }}>
+                <Collapse in={activeTray !== "NONE"}>
+                  <Paper
+                    variant="outlined"
+                    sx={{
+                      borderRadius: "12px",
+                      bgcolor: "#fff",
+                      border: "1px solid #e0e6ed",
+                      overflow: "hidden",
+                      boxShadow: "0 4px 20px rgba(0,0,0,0.05)",
+                    }}
+                  >
+                    <Stack
+                      direction="row"
+                      justifyContent="space-between"
+                      alignItems="center"
+                      sx={{
+                        p: 1.5,
+                        borderBottom: "1px solid #f0f0f0",
+                        bgcolor: "rgba(25, 118, 210, 0.02)",
+                      }}
+                    >
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <Typography
+                          variant="caption"
+                          sx={{
+                            fontWeight: 800,
+                            color: "primary.main",
+                            letterSpacing: 1,
+                          }}
+                        >
+                          {trayTitle}
+                        </Typography>
+                        <CustomChip
+                          label={trayItems?.length || 0}
+                          color="primary"
+                          sx={{ height: 20 }}
+                        />
+                      </Stack>
+                      <Stack direction="row" spacing={1}>
+                        <Button
+                          size="small"
+                          color="error"
+                          variant="text"
+                          startIcon={<DeleteSweepIcon />}
+                          onClick={trayClearAllHandler}
+                          sx={{
+                            p: 0.5,
+                            fontWeight: 700,
+                            "&:hover": {
+                              color: "white",
+                              background: "#9f0400",
+                            },
+                          }}
+                        >
+                          Clear All
+                        </Button>
+                        <IconButton
+                          size="small"
+                          onClick={() => setActiveTray("NONE")}
+                          sx={{ color: "text.secondary" }}
+                        >
+                          <VisibilityOffIcon fontSize="small" />
+                        </IconButton>
+                      </Stack>
+                    </Stack>
+                    <Box
+                      sx={{
+                        p: 1.5,
+                        maxHeight: "180px",
+                        overflowY: "auto",
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 1,
+                        "&::-webkit-scrollbar": { width: "6px" },
+                        "&::-webkit-scrollbar-track": { background: "#f1f1f1" },
+                        "&::-webkit-scrollbar-thumb": {
+                          background: "#ccc",
+                          borderRadius: "10px",
+                        },
+                      }}
+                    >
+                      {trayItems?.map((item) => (
+                        <Chip
+                          key={item}
+                          label={item}
+                          color="primary"
+                          variant="outlined"
+                          onDelete={() => trayRemoveHandler(item)}
+                          sx={{
+                            borderRadius: "8px",
+                            bgcolor: "white",
+                            fontWeight: 500,
+                            "& .MuiChip-deleteIcon": {
+                              transition: "0.2s",
+                              "&:hover": {
+                                transform: "scale(1.2)",
+                              },
+                            },
+                            "&:hover": {
+                              bgcolor: "#f5f9ff",
+                              borderColor: "primary.main",
+                            },
+                          }}
+                        />
+                      ))}
+                    </Box>
+                  </Paper>
+                </Collapse>
+              </Grid>
+            )}
+
+            {/* 3. TIMELINE & FLAGS ZONE */}
+            <Grid size={{ xs: 12 }}>
+              <Paper
+                sx={{
+                  p: 2.5,
+                  borderRadius: "20px",
+                  background: "#58469f",
+                  color: "white",
+                }}
+              >
+                <Grid container spacing={3} alignItems="flex-end">
+                  {/* Quick Filters */}
+                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+                    <Stack spacing={1}>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <CalendarMonthIcon fontSize="small" />
+                        <Typography sx={{ fontWeight: 700 }}>
+                          Date Range
+                        </Typography>
+                      </Stack>
+                      <TextField
+                        select
+                        size="small"
+                        value={quickFilter}
+                        onChange={handleQuickFilter}
+                        fullWidth
+                        sx={{ bgcolor: "white", borderRadius: 1 }}
+                      >
+                        {availableFilters.map((opt) => (
+                          <MenuItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </MenuItem>
+                        ))}
+                      </TextField>
+                    </Stack>
+                  </Grid>
+
+                  {/* From Date */}
+                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+                    <Stack spacing={1}>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <DateRangeIcon fontSize="small" />
+                        <Typography sx={{ fontWeight: 700 }}>
+                          From Date *
+                        </Typography>
+                      </Stack>
+                      <DatePicker
+                        value={filters.fromDate}
+                        format="DD-MM-YYYY"
+                        minDate={minLimit}
+                        maxDate={maxLimit}
+                        views={["year", "month", "day"]}
+                        disableHighlightToday
+                        onChange={(value) => {
+                          onFilterChange("fromDate", value);
+                          setQuickFilter("custom");
+                        }}
+                        slotProps={{
+                          textField: {
+                            size: "small",
+                            fullWidth: true,
+                            placeholder: "DD-MM-YYYY",
+                            error: !!fromDateError,
+                            sx: {
+                              bgcolor: "white",
+                              borderRadius: 1,
+                              "& .MuiPickersInputBase-sectionsContainer": {
+                                opacity: "1",
+                              },
+                            },
+                          },
+                        }}
+                      />
+                    </Stack>
+                  </Grid>
+
+                  {/* To Date */}
+                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+                    <Stack spacing={1}>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <DateRangeIcon fontSize="small" />
+                        <Typography sx={{ fontWeight: 700 }}>
+                          To Date *
+                        </Typography>
+                      </Stack>
+                      <DatePicker
+                        value={filters.toDate}
+                        format="DD-MM-YYYY"
+                        minDate={filters?.fromDate || minLimit}
+                        maxDate={maxLimit}
+                        disableHighlightToday
+                        views={["year", "month", "day"]}
+                        disabled={!filters.fromDate}
+                        onChange={(value) => {
+                          onFilterChange("toDate", value);
+                          setQuickFilter("custom");
+                        }}
+                        slotProps={{
+                          textField: {
+                            size: "small",
+                            fullWidth: true,
+                            placeholder: "DD-MM-YYYY",
+                            error: !!toDateError,
+                            sx: {
+                              bgcolor: "white",
+                              borderRadius: 1,
+                              "& .MuiPickersInputBase-sectionsContainer": {
+                                opacity: "1",
+                              },
+                            },
+                          },
+                        }}
+                      />
+                    </Stack>
+                  </Grid>
+
+                  {/* Transaction Type */}
+                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+                    <Stack spacing={1}>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <ReceiptLongIcon fontSize="small" />
+                        <Typography sx={{ fontWeight: 700 }}>
+                          Transaction Type *
+                        </Typography>
+                      </Stack>
+                      <Autocomplete
+                        multiple
+                        size="small"
+                        autoHighlight
+                        disableCloseOnSelect
+                        options={sourceOptions}
+                        value={filters.sourceFlags}
+                        getOptionLabel={(o) => o.flagName || ""}
+                        isOptionEqualToValue={(option, value) =>
+                          option.flagId === value.flagId
+                        }
+                        onChange={(_, selectedOptions) => {
+                          const isSelectAllClicked = selectedOptions.some(
+                            (option) => option.flagId === "select-all",
+                          );
+                          if (isSelectAllClicked) {
+                            if (
+                              filters.sourceFlags.length ===
+                              sourceOptions.length
+                            ) {
+                              onFilterChange("sourceFlags", []);
+                            } else {
+                              onFilterChange("sourceFlags", sourceOptions);
+                            }
+                          } else {
+                            onFilterChange("sourceFlags", selectedOptions);
+                          }
+                        }}
+                        filterOptions={(options, params) => {
+                          const filtered = filter(options, params);
+
+                          if (params.inputValue) {
+                            return filtered;
+                          }
+
+                          return [
+                            { flagId: "select-all", flagName: "Select All" },
+                            ...filtered,
+                          ];
+                        }}
+                        renderTags={(v) => (
+                          <CustomChip
+                            label={
+                              v.length === sourceOptions.length
+                                ? "All Types"
+                                : `${v.length} Types`
+                            }
+                            color="default"
+                            sx={{ bgcolor: "white" }}
+                          />
+                        )}
+                        renderOption={(props, option, { selected }) => {
+                          const isAllSelected =
+                            filters.sourceFlags.length === sourceOptions.length;
+                          const isChecked =
+                            option.flagId === "select-all"
+                              ? isAllSelected
+                              : selected;
+                          return (
+                            <li {...props} key={option.flagId}>
+                              <Checkbox
+                                size="small"
+                                style={{ marginRight: 8 }}
+                                checked={isChecked}
+                              />
+                              <Typography
+                                variant="body2"
+                                sx={{
+                                  fontWeight:
+                                    option.flagId === "select-all" ? 700 : 400,
+                                }}
+                              >
+                                {option.flagName}
+                              </Typography>
+                            </li>
+                          );
+                        }}
+                        renderInput={(p) => (
+                          <TextField
+                            {...p}
+                            placeholder="Transaction Types"
+                            sx={{
+                              bgcolor: "white",
+                              borderRadius: 1,
+                              "& .MuiOutlinedInput-root": { borderRadius: 1 },
+                                      gap:0.5,
+                                      mr:0.5,
+
+                                      "& .MuiAutocomplete-clearIndicator":{
+                                        marginRight:0.5,
+                                      },
+                            }}
+                            inputProps={{ ...p.inputProps, maxLength: 30 }}
+                          />
+                        )}
+                      />
+                    </Stack>
+                  </Grid>
+                </Grid>
+              </Paper>
+            </Grid>
+          </Grid>
+        )}
+
+          {/* Validation Messages Bottom Block */}
+          <Grid size={{ xs: 12 }}>
+            {validationMessages.length > 0 && (
+              <Paper
+                sx={{
+                  mt: 2,
+                  p: 1.5,
+                  borderRadius: 2,
+                  border: "1px solid",
+                  borderColor: "#ff4d4f",
+                  bgcolor: "#fff1f0",
+                }}
+              >
+                <Stack spacing={0.5}>
+                  {validationMessages.map((msg, index) => (
+                    <Typography
+                      key={index}
+                      variant="body2"
+                      sx={{ color: "#d32f2f", fontWeight: 600 }}
+                    >
+                      • {msg}
+                    </Typography>
+                  ))}
+                </Stack>
+              </Paper>
+            )} 
+          </Grid>
+
+          {/* Action Buttons */}
+          {filtersExpanded && (
+          <Box
+            sx={{
+              mt: 2,
+              position: "sticky",
+              bottom: 12,
+              zIndex: 20,
+              display: "flex",
+              justifyContent: "flex-end",
+              gap: 2,
+            }}
+          >
+            <Button
+              variant="outlined"
+              startIcon={<RestartAltIcon />}
+              onClick={handleLocalReset}
+              sx={{ borderRadius: 2, textTransform: "none", fontWeight: 700, 
+              "&:hover":
+                {
+                  color:"#fff",
+                }, }}
+            >
+              Reset
+            </Button>
+            <Button
+              variant="contained"
+              startIcon={<SearchIcon />}
+              onClick={onFetch}
+              disabled={
+                !filters.circle ||
+                !filters.cgl ||
+                !filters.fromDate ||
+                !filters.toDate ||
+                fromDateError !== null ||
+                toDateError !== null ||
+                !filters.currencies?.length
               }
-            });
-          }
-        });
+              loading={fetchLoading}
+              sx={{
+                borderRadius: 2,
+                px: 4,
+                textTransform: "none",
+                fontWeight: 800,
+              }}
+            >
+              Search
+            </Button>
+          </Box>
+          )}
+        </CardContent>
+      </Card>
+    </Box>
+  );
+};
+
+export default LedgerForm;
+import React, { useState, useCallback, useEffect, useMemo } from "react";
+import { useSelector } from "react-redux";
+import { Box } from "@mui/material";
+import { LocalizationProvider } from "@mui/x-date-pickers";
+import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
+import dayjs from "dayjs";
+import debounce from "lodash/debounce";
+import LedgerForm from "./components/LedgerForm";
+import LedgerDataGrid from "./components/LedgerDataGrid";
+import useApi from "../../hooks/useApi";
+import useCustomSnackbar from "../../utils/useCustomSnackbar";
+import downloadFile from "../../utils/DownloadUtils";
+
+const DEFAULT_PAGE_SIZE = 20;
+const FOREIGN_CIRCLE_CODE = "021";
+
+const CIRCLE_GROUPS = {
+  ALL: "ALL",
+  DOMESTIC: "DOMESTIC",
+  FOREIGN: "FOREIGN",
+};
+
+const LedgerWiseEnquiry = () => {
+  const { callApi } = useApi();
+  const showSnackBar = useCustomSnackbar();
+  const user = useSelector((state) => state.auth.user);
+  const menu = useSelector((state) => state.menus.selectedMenuItem);
+
+  const MIN_ALLOWED_DATE = dayjs("2026-03-31");
+  const DATE_FORMAT = "DD/MM/YYYY";
+
+  const hasWholeBank = user?.roleAccess === "W";
+  const hasCircle = user?.roleAccess === "C";
+  const isCircleUser = user?.roleAccess === "C";
+
+  const [circles, setCircles] = useState([]);
+  const [initialState, setInitialState] = useState({
+    level: "BRANCH",
+    circle: "ALL",
+    branches: ["ALL"],
+    currencies: ["ALL"], // FIXED: Initialized as Array
+    sourceFlags: [],
+    cgl: "",
+    fromDate: null,
+    toDate: null,
+  });
+  const [currencies, setCurrencies] = useState([]);
+  const [sourceOptions, setSourceOptions] = useState([]);
+  const [etlDate, setEtlDate] = useState(null);
+
+  const [rows, setRows] = useState(null);
+  const [rowCount, setRowCount] = useState(0);
+
+  const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  const [filtersExpanded, setFiltersExpanded] = useState(true);
+
+  const [paginationModel, setPaginationModel] = useState({
+    page: 0,
+    pageSize: DEFAULT_PAGE_SIZE,
+  });
+
+  const [sortModel, setSortModel] = useState([
+    {
+      field: "transactionDate",
+      sort: "desc",
+    },
+  ]);
+
+  const [filterModel, setFilterModel] = useState({
+    items: [],
+  });
+
+  /* INITIAL FILTERS */
+  const initialDetails = useMemo(() => {
+    return {
+      level: hasWholeBank ? "BANK" : isCircleUser ? "CIRCLE" : "BRANCH",
+      circle: hasWholeBank ? "ALL" : user?.circleCode,
+      branches:
+        user?.roleAccess === "B"
+          ? [`${user?.branch}-${user?.branchName}`]
+          : ["ALL"],
+
+      currencies: ["ALL"], // FIXED: Initialized as Array
+      sourceFlags: sourceOptions || [],
+      cgl: "",
+      fromDate: null,
+      toDate: null,
+    };
+  }, [
+    hasWholeBank,
+    isCircleUser,
+    user?.circleCode,
+    user?.roleAccess,
+    user?.branch,
+    user?.branchName,
+    sourceOptions,
+  ]);
+
+  useEffect(() => {
+    setInitialState(initialDetails);
+    setFilters(initialDetails);
+  }, [initialDetails]);
+
+  const [filters, setFilters] = useState(initialState);
+  const [searchQuery, setSearchQuery] = useState(null);
+
+  /* FETCH MASTERS */
+  const fetchMasters = useCallback(async () => {
+    try {
+      const [dateRes, currRes, flagRes] = await Promise.all([
+        callApi("/PS/file/fincore-date", {}, "GET"),
+        callApi("/CM/common-master/currency-code-name-only", null, "GET"),
+        callApi("/CM/common-master/source-flag", null, "GET"),
+      ]);
+
+      /* ETL DATE */
+      if (dateRes?.data?.userDate) {
+        setEtlDate(dayjs(dateRes.data.userDate, "YYYY-MM-DD"));
       }
-    });
 
-    return Array.from(tables);
-  },
-);
+      /* CURRENCIES */
+      const formattedCurrencies =
+        currRes?.data?.map((c) => `${c.currencyCode} - ${c.currencyName}`) ||
+        [];
 
-export const selectDynamicRowIds = createSelector(
-  [selectRowsEntities],
-  (rows) =>
-    Object.values(rows)
-      .filter((row) => row.rowType === "DYNAMIC")
-      .map((row) => row.id),
-);
+      const sortedCurrencies = formattedCurrencies.sort((a, b) => {
+        const aCode = a.split(" ")[0];
+        const bCode = b.split(" ")[0];
 
-export const selectExistingRowIds = createSelector(
-  [selectRowOrder],
-  (rowOrder) => rowOrder,
-);
+        // INR always on top
+        if (aCode === "INR") return -1;
+        if (bCode === "INR") return 1;
 
-export const selectTemplateForExport = createSelector(
-  [
-    selectTemplateMeta,
-    selectReportMeta,
-    selectColumns,
-    selectRows,
-    selectVariants,
-    selectGlobals,
-  ],
-  (templateMeta, reportMeta, columns, rows, variants, globalParams) => {
-    const formattedColumns = columns.map((col) => ({
-      id: col.id,
-      name: col.name,
-      format: col.format ? { ...col.format } : { width: 150, align: "left" },
-      templateColumnFilters: col.templateColumnFilters,
+        // Remaining alphabetical
+        return a.localeCompare(b);
+      });
+
+      setCurrencies(sortedCurrencies);
+
+      /* SOURCE FLAGS */
+      if (flagRes?.data) {
+        setSourceOptions(flagRes.data);
+        setFilters((prev) => ({
+          ...prev,
+          sourceFlags: flagRes.data,
+        }));
+      }
+
+      /* CIRCLES */
+      if (hasWholeBank) {
+        const circleRes = await callApi(
+          "/CM/common-master/circle-codes",
+          null,
+          "GET",
+        );
+        setCircles(circleRes?.data || []);
+      }
+    } catch (error) {
+      console.error(error);
+      showSnackBar(
+        "Failed to load master configuration, Something went wrong Kindly try again after sometime",
+        "error",
+      );
+    }
+  }, [callApi, hasWholeBank, showSnackBar]);
+
+  useEffect(() => {
+    fetchMasters();
+  }, [fetchMasters]);
+
+  /* FILTERED SOURCE OPTIONS */
+  const selectedSourceOptions = useMemo(() => {
+    if (!filters?.sourceFlags?.length) {
+      return sourceOptions;
+    }
+    const selectedIds = new Set(filters.sourceFlags.map((f) => f.flagId));
+    return sourceOptions.filter((option) => selectedIds.has(option.flagId));
+  }, [filters.sourceFlags, sourceOptions]);
+
+  /* BRANCH OPTIONS */
+  const selectedBranchOptions = useMemo(() => {
+    if (!filters.branches?.length || filters.branches.includes("ALL")) {
+      return [];
+    }
+    return filters.branches.map((branch) => ({
+      value: branch.split("-")[0],
+      label: branch,
+    }));
+  }, [filters.branches]);
+
+  /* CIRCLE OPTIONS */
+  const selectedCircleOptions = useMemo(() => {
+    const formattedCircles = circles.map((circle) => ({
+      value: circle.circleCode,
+      label:
+        circle.circleCode === FOREIGN_CIRCLE_CODE
+          ? `${circle.circleCode} - Foreign`
+          : `${circle.circleCode} - ${circle.circleName}`,
     }));
 
-    // Format rows with cells array (remove cells property, use inline structure)
-    const formattedRows = rows.map((row) => {
-      if (row.rowType === "DYNAMIC") {
-        return {
-          rowType: row.rowType,
-          id: row.id,
-          dynamicConfig: row.dynamicConfig,
-        };
-      }
+    if (
+      filters.circle === CIRCLE_GROUPS.ALL ||
+      filters.circle === CIRCLE_GROUPS.DOMESTIC ||
+      filters.circle === CIRCLE_GROUPS.FOREIGN
+    ) {
+      return formattedCircles;
+    }
 
-      return {
-        rowType: row.rowType,
-        id: row.id,
-        cells: row.cells.map((cell) => {
-          const formattedCell = {
-            type: cell.type,
-          };
+    return formattedCircles.filter((circle) => circle.value === filters.circle);
+  }, [filters.circle, circles]);
 
-          if (cell.value !== undefined) {
-            formattedCell.value = cell.value;
-          }
+  /* CURRENCY OPTIONS */
+  const selectedCurrencyOptions = useMemo(() => {
+    // FIXED: safely handle arrays
+    if (!filters.currencies?.length || filters.currencies.includes("ALL")) {
+      return currencies.map((currency) => ({
+        value: currency.split(" (")[0],
+        label: currency,
+      }));
+    }
+    return filters.currencies.map((currency) => ({
+      value: currency.split(" (")[0],
+      label: currency,
+    }));
+  }, [filters.currencies, currencies]);
 
-          if (cell.source) {
-            formattedCell.source = cell.source;
-          }
+  /* PAYLOAD */
+  const buildPayload = useCallback(() => {
+    if (!searchQuery) return null;
 
-          if (cell.expression) {
-            formattedCell.expression = cell.expression;
-          }
-
-          if (cell.variables) {
-            formattedCell.variables = cell.variables;
-          }
-
-          if (cell.render) {
-            formattedCell.render = cell.render;
-          }
-
-          if (cell.format) {
-            formattedCell.format = cell.format;
-          }
-
-          return formattedCell;
-        }),
-      };
-    });
+    const gridFilters =
+      filterModel.items
+        ?.filter(
+          (item) =>
+            item.field &&
+            item.operator &&
+            item.value !== undefined &&
+            item.value !== null &&
+            item.value !== "",
+        )
+        .map((item) => ({
+          field: item.field,
+          operator: item.operator,
+          value: item.value,
+        })) || [];
 
     return {
-      templateMeta,
-      reportMeta,
-      reportData: {
-        columns: formattedColumns,
-        rows: formattedRows,
-      },
-      variants,
-      globalParams,
+      // Main Filters
+      circle: searchQuery.circle,
+      cgl: searchQuery.cgl.split(" - ")[0],
+      cglName: searchQuery.cgl.split(" - ")[1],
+
+      // FIXED: Safely map array to code-only array
+      currencies: searchQuery.currencies?.includes("ALL")
+        ? ["ALL"]
+        : searchQuery.currencies.map((c) => c.split(" (")[0]),
+
+      branches: searchQuery.branches.includes("ALL")
+        ? ["ALL"]
+        : searchQuery.branches.map((b) => b.split("-")[0]),
+
+      sourceFlags: searchQuery.sourceFlags?.map((f) => f.flagId) || [],
+      fromDate: dayjs(searchQuery.fromDate).format("DD/MM/YYYY"),
+      toDate: dayjs(searchQuery.toDate).format("DD/MM/YYYY"),
+
+      // Pagination
+      page: paginationModel.page,
+      size: paginationModel.pageSize,
+
+      // Sorting
+      sortField: sortModel?.[0]?.field || "transactionDate",
+      sortOrder: sortModel?.[0]?.sort || "desc",
+
+      // Grid Filters
+      gridFilters,
     };
-  },
-);
-
-export const selectTemplateColumns = createSelector(
-  [selectColumns],
-  (columns) => columns.map((col) => ({ id: col.id, name: col.name })),
-);
-
-export const selectRowHeights = createSelector(
-  [selectTemplate],
-  (template) => template.rowHeights,
-);
-
-export const selectRowHeight = createSelector(
-  [selectRowsEntities, (_, rowId) => rowId],
-  (rows, rowId) => rows[rowId]?.height || 60,
-);
-import { createSlice, nanoid } from "@reduxjs/toolkit";
-
-export const PDF_WIDTH_MULTIPLIER = 0.75;
-export const DEFAULT_RELATIVE_WIDTH = 1;
-
-const getInitialState = () => ({
-  templateMeta: {
-    templateId: "",
-    version: 1,
-    pageSize: "A4",
-    pageOrientation: "portrait",
-  },
-  reportMeta: {
-    reportName: "",
-    reportId: "",
-    extras: [
-      // { name: "Report Date", value: "4545" },
-    ],
-  },
-  columns: [],
-  rowOrder: [],
-  rows: {},
-  cells: {},
-  variants: [],
-  globalParams: [],
-  selectedCell: null,
-  formulaMode: false,
-  templateSaved: false,
-  saving: false,
-  rowHeights: {},
-});
-
-const initialState = getInitialState();
-
-const templateSlice = createSlice({
-  name: "template",
-  initialState,
-  reducers: {
-    setTemplate: (state, action) => {
-      const { templateMeta, reportMeta, reportData, variants, globalParams } =
-        action.payload;
-
-      state.templateMeta = templateMeta;
-      state.reportMeta = reportMeta;
-      state.columns = reportData.columns;
-      state.variants = variants;
-      state.globalParams = globalParams;
-
-      const newCells = {};
-      const newRows = {};
-      const newRowOrder = [];
-
-      reportData.rows.forEach((row) => {
-        const rowId = row.id;
-        newRowOrder.push(rowId);
-
-        const cellIds = [];
-        if (row.rowType !== "DYNAMIC" && row.cells) {
-          row.cells.forEach((cell) => {
-            const cellId = cell.id || nanoid();
-            cellIds.push(cellId);
-            newCells[cellId] = { ...cell, id: cellId };
-          });
-        }
-
-        newRows[rowId] = {
-          id: rowId,
-          rowType: row.rowType,
-          cellIds,
-          dynamicConfig: row.dynamicConfig,
-          height: row.height || 60,
-        };
-      });
-
-      state.cells = newCells;
-      state.rows = newRows;
-      state.rowOrder = newRowOrder;
-    },
-
-    setTemplateMeta: (state, action) => {
-      state.templateMeta = { ...state.templateMeta, ...action.payload };
-    },
-
-    setReportMeta: (state, action) => {
-      state.reportMeta = { ...state.reportMeta, ...action.payload };
-    },
-
-    addColumn: (state) => {
-      const newColumn = {
-        id: `C__${state.columns.length + 1}`,
-        name: `Column ${state.columns.length + 1}`,
-        format: {},
-      };
-      state.columns.push(newColumn);
-
-      state.rowOrder.forEach((rowId) => {
-        const row = state.rows[rowId];
-        if (row.rowType !== "DYNAMIC") {
-          const newCellId = nanoid();
-          row.cellIds.push(newCellId);
-          state.cells[newCellId] = {
-            id: newCellId,
-            type: "TEXT",
-            value: "",
-          };
-        }
-      });
-    },
-
-    updateColumn: (state, action) => {
-      const { index, column } = action.payload;
-      if (state.columns[index]) {
-        state.columns[index] = { ...state.columns[index], ...column };
-      }
-    },
-
-    updateColumnFormat: (state, action) => {
-      const { index, format } = action.payload;
-      if (state.columns[index]) {
-        state.columns[index] = {
-          ...state.columns[index],
-          format: { ...state.columns[index].format, ...format },
-        };
-      }
-    },
-
-    removeColumn: (state, action) => {
-      const { colId, index } = action.payload;
-      state.columns = state.columns.filter((c) => c.id !== colId);
-
-      state.rowOrder.forEach((rowId) => {
-        const row = state.rows[rowId];
-        if (row.rowType !== "DYNAMIC" && row.cellIds.length > index) {
-          const removedCellId = row.cellIds[index];
-          delete state.cells[removedCellId];
-          row.cellIds.splice(index, 1);
-        }
-      });
-    },
-
-
-    addRow: (state, action) => {
-      const { row, insertAt } = action.payload;
-      const rowId = row.id;
-
-      const cellIds = [];
-      if (row.rowType !== "DYNAMIC") {
-        state.columns.forEach((_, colIndex) => {
-          const cellId = nanoid();
-          cellIds.push(cellId);
-
-          // If copying from another row, reuse that column's cell content
-          // (minus its old id/rowId, which must stay unique per cell).
-          const sourceCell = row.cells?.[colIndex];
-          state.cells[cellId] = sourceCell
-            ? { ...sourceCell, id: cellId }
-            : { id: cellId, type: "TEXT", value: "" };
-        });
-      }
-
-      state.rows[rowId] = {
-        id: rowId,
-        rowType: row.rowType,
-        cellIds,
-        dynamicConfig: row.dynamicConfig,
-        height: 60,
-      };
-
-      if (insertAt !== undefined) {
-        state.rowOrder.splice(insertAt, 0, rowId);
-      } else {
-        state.rowOrder.push(rowId);
-      }
-    },
-
-    
-
-    updateRow: (state, action) => {
-      const { rowId, row } = action.payload;
-      if (state.rows[rowId]) {
-        state.rows[rowId] = { ...state.rows[rowId], ...row };
-      }
-    },
-
-    removeRow: (state, action) => {
-      const { rowId } = action.payload;
-      const row = state.rows[rowId];
-
-      if (row) {
-        row.cellIds.forEach((cellId) => {
-          delete state.cells[cellId];
-        });
-        delete state.rows[rowId];
-        delete state.rowHeights[rowId];
-        state.rowOrder = state.rowOrder.filter((id) => id !== rowId);
-      }
-    },
-
-    reorderRows: (state, action) => {
-      const { fromIndex, toIndex } = action.payload;
-      const [removed] = state.rowOrder.splice(fromIndex, 1);
-      state.rowOrder.splice(toIndex, 0, removed);
-    },
-
-    updateCell: (state, action) => {
-      const { cellId, cell } = action.payload;
-      if (state.cells[cellId]) {
-        state.cells[cellId] = { ...state.cells[cellId], ...cell };
-      }
-    },
-
-    updateCellRender: (state, action) => {
-      const { cellId, render } = action.payload;
-      if (state.cells[cellId]) {
-        state.cells[cellId].render = {
-          ...state.cells[cellId].render,
-          ...render,
-        };
-      }
-    },
-
-    updateCellFormat: (state, action) => {
-      const { cellId, format } = action.payload;
-      if (state.cells[cellId]) {
-        state.cells[cellId].format = {
-          ...state.cells[cellId].format,
-          ...format,
-        };
-      }
-    },
-
-    updateCellSource: (state, action) => {
-      const { cellId, source } = action.payload;
-      if (state.cells[cellId]) {
-        state.cells[cellId].source = {
-          ...state.cells[cellId].source,
-          ...source,
-        };
-      }
-    },
-
-    updateDynamicConfig: (state, action) => {
-      const { rowId, config } = action.payload;
-      if (state.rows[rowId]) {
-        state.rows[rowId].dynamicConfig = {
-          ...state.rows[rowId].dynamicConfig,
-          ...config,
-        };
-      }
-    },
-
-    setSelectedCell: (state, action) => {
-      state.selectedCell = action.payload;
-    },
-
-    setFormulaMode: (state, action) => {
-      state.formulaMode = action.payload;
-    },
-
-    setVariants: (state, action) => {
-      state.variants = action.payload;
-    },
-
-    addVariant: (state, action) => {
-      state.variants.push(action.payload);
-    },
-
-    updateVariant: (state, action) => {
-      const { index, variant } = action.payload;
-      if (state.variants[index]) {
-        state.variants[index] = variant;
-      }
-    },
-
-    removeVariant: (state, action) => {
-      state.variants.splice(action.payload, 1);
-    },
-
-    setGlobalParams: (state, action) => {
-      state.globalParams = action.payload;
-    },
-
-    addGlobalVariable: (state, action) => {
-      state.globalParams.push(action.payload);
-    },
-
-    updateGlobalVariable: (state, action) => {
-      const { index, global } = action.payload;
-      if (state.globalParams[index]) {
-        state.globalParams[index] = global;
-      }
-    },
-
-    removeGlobalVariable: (state, action) => {
-      state.globalParams.splice(action.payload, 1);
-    },
-
-    setSaving: (state, action) => {
-      state.saving = action.payload;
-    },
-
-    setTemplateSaved: (state, action) => {
-      state.templateSaved = action.payload;
-    },
-
-    setRowHeight: (state, action) => {
-      const { rowId, height } = action.payload;
-      state.rowHeights[rowId] = height;
-      if (state.rows[rowId]) {
-        state.rows[rowId].height = height;
-      }
-    },
-
-    resetTemplate: () => getInitialState(),
-  },
-});
-
-export const {
-  setTemplate,
-  setTemplateMeta,
-  setReportMeta,
-  addColumn,
-  updateColumn,
-  updateColumnFormat,
-  removeColumn,
-  addRow,
-  updateRow,
-  removeRow,
-  reorderRows,
-  updateCell,
-  updateCellRender,
-  updateCellFormat,
-  updateCellSource,
-  updateDynamicConfig,
-  setSelectedCell,
-  setFormulaMode,
-  setVariants,
-  addVariant,
-  updateVariant,
-  removeVariant,
-  setGlobalParams,
-  addGlobalVariable,
-  updateGlobalVariable,
-  removeGlobalVariable,
-  setSaving,
-  setTemplateSaved,
-  setRowHeight,
-  resetTemplate,
-} = templateSlice.actions;
-
-export default templateSlice.reducer;
-
-utils:
-export const PDF_USER_UNITS_PER_INCH = 72
-
-export const DEFAULT_PAGE_WIDTHS = {
-  A4_PORTRAIT: 595 - 72,
-  A4_LANDSCAPE: 842 - 72,
-  LETTER_PORTRAIT: 612 - 72,
-  LETTER_LANDSCAPE: 792 - 72
-}
-
-export function calculatePDFColumnWidths(
-  columns,
-  pageSize = "A4",
-  orientation = "portrait"
-) {
-  const totalRelativeWidth = columns.reduce(
-    (sum, col) => sum + (col.format?.relativeWidth || 1),
-    0
-  )
-
-  const pageKey = `${pageSize.toUpperCase()}_${orientation.toUpperCase()}`
-  const availableWidth =
-    DEFAULT_PAGE_WIDTHS[pageKey] || DEFAULT_PAGE_WIDTHS.A4_PORTRAIT
-
-  return columns.map(col => {
-    const relativeWidth = col.format?.relativeWidth || 1
-    const calculatedWidth = Math.floor(
-      (relativeWidth / totalRelativeWidth) * availableWidth
-    )
-    return calculatedWidth
-  })
-}
-
-export function getITextPDFRelativeWidths(columns) {
-  return columns.map(col => col.format?.relativeWidth || 1)
-}
-export function generateTestRows(count, columnCount) {
-  const rows = []
-
-  for (let i = 0; i < count; i++) {
-    const rowType = i === 0 ? "HEADER" : i === count - 1 ? "FOOTER" : "DATA"
-
-    rows.push({
-      id: `R__${i + 1}`,
-      rowType: rowType,
-      cells: Array.from({ length: columnCount }, (_, colIndex) => ({
-        type: "TEXT",
-        value:
-          rowType === "HEADER"
-            ? `Header ${colIndex + 1}`
-            : rowType === "FOOTER"
-            ? `Footer ${colIndex + 1}`
-            : `Row ${i + 1} Col ${colIndex + 1}`
-      }))
-    })
-  }
-
-  return rows
-}
-
-export function generateBulkTestData(rowCount = 10000) {
-  return {
-    templateMeta: {
-      templateId: "test-template",
-      version: 1,
-      pageSize: "A4",
-      pageOrientation: "portrait",
-      description: `Performance test template with ${rowCount} rows`
-    },
-    reportMeta: {
-      reportName: `Performance Test Report (${rowCount} rows)`,
-      reportId: "perf-test-001",
-      extras: [
-        { name: "Test Date", value: new Date().toISOString().split("T")[0] },
-        { name: "Row Count", value: rowCount.toString() }
-      ]
-    },
-    reportData: {
-      columns: [
-        { id: "C__1", name: "ID", format: { width: 100, align: "center" } },
-        { id: "C__2", name: "Name", format: { width: 200 } },
-        {
-          id: "C__3",
-          name: "Value",
-          format: { width: 150, align: "right", type: "number" }
-        },
-        { id: "C__4", name: "Status", format: { width: 120 } },
-        { id: "C__5", name: "Date", format: { width: 150, type: "date" } }
-      ],
-      rows: generateTestRows(rowCount, 5)
-    },
-    variants: []
-  }
-}
-files in reporttemplate bulder flder:
-import { useCallback, useEffect, useState } from "react";
-import { useDispatch } from "react-redux";
-
-import Box from "@mui/material/Box";
-import CircularProgress from "@mui/material/CircularProgress"; // Added
-import Backdrop from "@mui/material/Backdrop"; // Added
-
-import { ReportCanvas } from "./components/editor/ReportCanvas";
-import { TopToolbar } from "./components/editor/TopToolbar";
-import { LeftPanel } from "./components/leftpanel/LeftPanel";
-import { RightPanel } from "./components/rightpanel/RightPanel";
-import { ImportTemplateDialog } from "./components/editor/ImportTemplateDialog";
-import ExportTemplateDialog from "./components/editor/ExportTemplateDialog";
-import SaveTemplateDialog from "./components/dialogs/SaveTemplateDialog";
-import {
-  fetchTableConfigs,
-  fetchTemplate,
-  fetchRequestTemplate,
-  saveTemplate,
-  saveVariants,
-  modifyTemplate
-} from "./services/api";
-import { useAppDispatch, useAppSelector } from "./store";
-import { generateBulkTestData } from "./utils/testDataGenerator";
-import {
-  setTemplate,
-  setTemplateMeta,
-  setSelectedCell,
-  setSaving,
-  setTemplateSaved,
-  resetTemplate,
-} from "./store/templateSlice";
-import {
-  enterComponentFullscreen,
-  exitComponentFullscreen,
-} from "../../store/slices/uiSlice";
-import { setLoading, setTableConfigs, setError } from "./store/configSlice";
-import {
-  selectTemplateMeta,
-  selectReportMeta,
-  selectVariants,
-  selectSaving,
-  selectTemplateSaved,
-  selectTemplateForExport,
-} from "./store/selectors";
-import { ActionCreators } from "redux-undo";
-import useApi from "../../hooks/useApi";
-import { useRef } from "react";
-import { useSelector } from "react-redux";
-import useCustomSnackbar from "../../utils/useCustomSnackbar";
-import CompareTemplateDialog from "../templateRequest/components/dialogs/CompareTemplate/CompareTemplateDialog";
-
-const UndoRedoHandler = () => {
-  const dispatch = useAppDispatch();
-
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "z" && !e.shiftKey) {
-        e.preventDefault();
-        dispatch(ActionCreators.undo());
-      } else if (
-        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "z") ||
-        ((e.ctrlKey || e.metaKey) && e.key === "y")
-      ) {
-        e.preventDefault();
-        dispatch(ActionCreators.redo());
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [dispatch]);
-
-  return null;
-};
-
-
-const ReportBuilderComponent = ({
-  setShowComponentTitle,
-  id, // Passed from URL params
-  onBack, // Function to return to table
-  forModify = false
-}) => {
-  //   const outletContext = useOutletContext();
-  const dispatch = useAppDispatch();
-  const normalDispatch = useDispatch();
-  // const navigate = useNavigate();
-  const showSnackBar = useCustomSnackbar();
-
-  const templateMeta = useAppSelector(selectTemplateMeta);
-  const reportMeta = useAppSelector(selectReportMeta);
-  const variants = useAppSelector(selectVariants);
-  const saving = useAppSelector(selectSaving);
-  const templateSaved = useAppSelector(selectTemplateSaved);
-  const templateForExport = useAppSelector(selectTemplateForExport);
-  const isFullscreen = useSelector((state) => state.ui.isComponentFullscreen);
-
-  const [importDialogOpen, setImportDialogOpen] = useState(false);
-  const [editorLoading, setEditorLoading] = useState(false);
-  const [exportDialogOpen, setExportDialogOpen] = useState(false);
-  const [commentDialogOpen, setCommentDialogOpen] = useState(false);
-  const [isComparing, setIsComparing] = useState(false)
-  // console.log("reportMeta :: ", reportMeta);
-  const componentRef = useRef(null);
-  const { callApi } = useApi();
-
-  useEffect(() => {
-    if (setShowComponentTitle) {
-      setShowComponentTitle(true);
+  }, [searchQuery, paginationModel, sortModel, filterModel]);
+
+  /* FETCH ROWS */
+  const fetchRows = useCallback(async () => {
+    const payload = buildPayload();
+    if (!payload) return;
+    try {
+      setLoading(true);
+      console.log(payload);
+      const res = await callApi("/ES/ledger-enquiries/search", payload, "POST");
+      setRows(res?.data?.content || []);
+      setRowCount(res?.data?.page?.totalElements || 0);
+    } catch (error) {
+      console.error(error);
+      showSnackBar(error?.message || "Enquiry failed", "error");
+    } finally {
+      setLoading(false);
     }
-    return () => {
-      // Show title when unmounting/going back
-      if (setShowComponentTitle) {
-        setShowComponentTitle(true);
-      }
-    };
-  }, [normalDispatch, setShowComponentTitle]);
+  }, [callApi, buildPayload, showSnackBar]);
 
-  // Initialization Logic
-  useEffect(() => {
-    const initializeEditor = async () => {
-      if (!callApi) return;
-
-      setEditorLoading(true);
-      dispatch(setLoading(true));
-
-      // Fetch Configs
-      try {
-        const configs = await fetchTableConfigs(callApi);
-        if (configs) dispatch(setTableConfigs(configs));
-      } catch (err) {
-        showSnackBar("Failed to load system configurations.", "error");
-      }
-
-      // Fetch Template if ID exists (Edit Mode)
-      if (id) {
-        try {
-          // Clear any previous history/state first
-          dispatch(resetTemplate());
-          dispatch(ActionCreators.clearHistory());
-
-          let result;
-          if (!forModify) {
-            result = await fetchTemplate(callApi, id);
-          } else {
-            result = await fetchRequestTemplate(callApi, id);
-          }
-          if (result?.template) {
-            dispatch(
-              setTemplate({
-                ...result.template,
-                variants: result.variants || [],
-              }),
-            );
-            dispatch(setTemplateMeta(result?.template?.templateMeta));
-            dispatch(setTemplateSaved(true));
-
-            // Clear history AGAIN after setting initial data
-            // so the user can't "Undo" back to the blank state
-            dispatch(ActionCreators.clearHistory());
-          } else {
-            showSnackBar("Template data not found.", "error");
-            if (onBack) onBack();
-          }
-        } catch (err) {
-          console.error("Template Fetch Error:", err);
-          showSnackBar("Failed to load the template.", "error");
-        }
-      } else {
-        // Create Mode: Reset Redux to clean state
-        console.log("Creating new template - Resetting State");
-
-        //  Reset the state to empty
-        dispatch(resetTemplate());
-
-        //  Clear the undo history so the old report is gone
-        dispatch(ActionCreators.clearHistory());
-      }
-
-      setEditorLoading(false);
-      dispatch(setLoading(false));
-    };
-
-    initializeEditor();
-
-    // Cleanup on Unmount
-    return () => {
-      dispatch(resetTemplate());
-      dispatch(ActionCreators.clearHistory());
-    };
-  }, [dispatch, callApi, id, showSnackBar, onBack]);
-
-  const toggleFullscreen = useCallback(() => {
-    // handleExportJSON();
-    if (isFullscreen) {
-      normalDispatch(exitComponentFullscreen());
-    } else {
-      normalDispatch(enterComponentFullscreen());
-    }
-  }, [isFullscreen, normalDispatch]);
-
-  const handleExportJSON = useCallback(() => {
-    const exportData = { template: templateForExport, variants };
-    const blob = new Blob([JSON.stringify(exportData, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${reportMeta.reportName || "report"}-template.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-
-  }, [templateForExport, variants, reportMeta?.reportName]);
-
-  // Function 1: Only opens the dialog when user clicks "Save Template"
-  const handleSaveClick = useCallback(() => {
-    setCommentDialogOpen(true);
-  }, []);
-
-  // Function 2: Actually calls the API once the user types a comment and clicks "Confirm"
-  const confirmSaveTemplate = useCallback(
-    async (remarks) => {
-      setCommentDialogOpen(false); // Close the dialog
-      dispatch(setSaving(true));
-
-      // Add 'remarks' to the payload
-      const result = await saveTemplate(callApi, {
-        template: templateForExport,
-        variants,
-        remarks: remarks,
-      });
-
-      dispatch(setSaving(false));
-
-      if (result.success) {
-        dispatch(setTemplateSaved(true));
-        if (result.templateId) {
-          dispatch(setTemplateMeta({ templateId: result.templateId }));
-        }
-        showSnackBar("Save request created successfully", "success");
-      } else {
-        showSnackBar(result.error || "Failed to save template", "error");
-      }
-    },
-    [callApi, dispatch, showSnackBar, templateForExport, variants],
+  /* DEBOUNCED FETCH */
+  const debouncedFetch = useMemo(
+    () =>
+      debounce(() => {
+        fetchRows();
+      }, 300),
+    [fetchRows],
   );
 
+  useEffect(() => {
+    if (!searchQuery) return;
+    debouncedFetch();
+    return () => {
+      debouncedFetch.cancel();
+    };
+  }, [paginationModel, sortModel, filterModel, searchQuery, debouncedFetch]);
 
-  const handleModify = useCallback(
-    async (remarks) => {
-      setCommentDialogOpen(false); // Close the dialog
-      dispatch(setSaving(true));
+  const handleSearch = useCallback(() => {
+    const { cgl, fromDate, toDate } = filters;
 
-      // Add 'remarks' to the payload
-      const result = await modifyTemplate(callApi, {
-        requestId: id,
-        payload: {
-          template: templateForExport,
-          variants,
-          remarks
-        },
-      });
-
-      dispatch(setSaving(false));
-
-      if (result.success) {
-        showSnackBar("Request modified successfully!", "success");
-      } else {
-        showSnackBar(result.error || "Failed to modify the request ", "error");
-      }
-      onBack();
-    },
-    [callApi, dispatch, id, showSnackBar, templateForExport, variants, onBack],
-  );
-
-  const handleSaveVariants = useCallback(async () => {
-    if (!templateSaved && !templateMeta.templateId) {
+    if (!cgl || !fromDate || !toDate) {
+      showSnackBar("Please fill all required fields", "warning");
       return;
     }
 
-    dispatch(setSaving(true));
+    if (!fromDate?.isValid?.() || !toDate?.isValid?.()) {
+      showSnackBar("Invalid date selected", "warning");
+      return;
+    }
 
-    const result = await saveVariants(
-      callApi,
-      templateMeta.templateId,
-      variants,
-    );
-    dispatch(setSaving(false));
-  }, [templateSaved, templateMeta.templateId, dispatch, callApi, variants]);
-
-  const fetchTemplateByTemplateId = useCallback(
-    async (templateId) => {
-      try {
-        const result = await fetchTemplate(callApi, templateId);
-        return {
-          template: result?.data?.template,
-          variants: result?.data?.variants,
-        };
-      } catch (e) {
-        showSnackBar("Failed to fetch template.", "error");
-        console.error("Error in fetching template :: ", e);
-        return {};
-      }
-    },
-    [callApi, showSnackBar],
-  );
-
-  const handleImport = useCallback(
-    (data) => {
-      dispatch(
-        setTemplate({ ...data.template, variants: data.variants || [] }),
+    if (fromDate.isBefore(MIN_ALLOWED_DATE, "day")) {
+      showSnackBar(
+        `From date cannot be earlier than ${MIN_ALLOWED_DATE.format(
+          DATE_FORMAT,
+        )}`,
+        "warning",
       );
-      dispatch(setSelectedCell(null));
-      dispatch(setTemplateSaved(false));
-    },
-    [dispatch],
-  );
+      return;
+    }
 
-  const handleGenerateTestData = useCallback(
-    (rowCount) => {
-      const testData = generateBulkTestData(rowCount);
-      dispatch(setTemplate(testData));
-      dispatch(setSelectedCell(null));
-      dispatch(setTemplateSaved(false));
-    },
-    [dispatch],
-  );
+    if (toDate.isBefore(MIN_ALLOWED_DATE, "day")) {
+      showSnackBar(
+        `To date cannot be earlier than ${MIN_ALLOWED_DATE.format(
+          DATE_FORMAT,
+        )}`,
+        "warning",
+      );
+      return;
+    }
+
+    if (fromDate.isAfter(toDate, "day")) {
+      showSnackBar("From date cannot be greater than To date", "warning");
+      return;
+    }
+
+    if (toDate.isAfter(fromDate.add(1, "year"), "day")) {
+      showSnackBar("Date range cannot exceed 12 months", "warning");
+      return;
+    }
+
+    if (etlDate?.isValid?.() && toDate.isAfter(etlDate, "day")) {
+      showSnackBar(
+        `To date cannot exceed ETL date ${etlDate.format(DATE_FORMAT)}`,
+        "warning",
+      );
+      return;
+    }
+
+    setPaginationModel({
+      page: 0,
+      pageSize: paginationModel.pageSize,
+    });
+
+    setSortModel([
+      {
+        field: "transactionDate",
+        sort: "desc",
+      },
+    ]);
+
+    setFilterModel({
+      items: [],
+    });
+
+    setSearchQuery({
+      ...filters,
+    });
+    setFiltersExpanded(false);
+  }, [
+    filters,
+    etlDate,
+    MIN_ALLOWED_DATE,
+    DATE_FORMAT,
+    paginationModel.pageSize,
+    showSnackBar,
+  ]);
+
+  /* RESET */
+  const handleReset = useCallback(() => {
+    setFilters(initialState);
+    setSearchQuery(null);
+    setRows(null);
+    setRowCount(0);
+    setFiltersExpanded(true);
+    setPaginationModel({
+      page: 0,
+      pageSize: DEFAULT_PAGE_SIZE,
+    });
+    setSortModel([
+      {
+        field: "transactionDate",
+        sort: "desc",
+      },
+    ]);
+    setFilterModel({
+      items: [],
+    });
+  }, [initialState]);
+
+  /* EXPORT */
+  const handleExcelExport = useCallback(async () => {
+    const payload = { ...buildPayload(), menuId: menu.id };
+    if (!payload) return;
+    try {
+      setExporting(true);
+      console.log(payload);
+      const response = await callApi(
+        "/ES/ledger-enquiries/export-excel",
+        payload,
+        "POST",
+        "arraybuffer",
+      );
+      const fileName = `GL_Account_${searchQuery.cgl.split(" - ")[0]}`;
+      if (response?.byteLength) {
+        downloadFile(response, "excel", fileName);
+      } else {
+        showSnackBar(
+          "Failed to download, Something went wrong Kindly try again",
+          "error",
+        );
+      }
+    } catch (error) {
+      showSnackBar(
+        error?.message ||
+          "Failed to export, Something went wrong Kindly try again",
+        "error",
+      );
+    } finally {
+      setExporting(false);
+    }
+  }, [buildPayload, callApi, searchQuery, showSnackBar, menu.id]);
 
   return (
-    <Box ref={componentRef} sx={{ position: "relative" }}>
-      <UndoRedoHandler />
-      {/* Loading Overlay */}
-      <Backdrop
-        sx={{ color: "#fff", zIndex: (theme) => theme.zIndex.drawer + 1 }}
-        open={editorLoading}
-      >
-        <Box sx={{ textAlign: "center" }}>
-          <CircularProgress color="inherit" />
-          <Box mt={2}>Loading Editor...</Box>
-        </Box>
-      </Backdrop>
+    <LocalizationProvider dateAdapter={AdapterDayjs}>
       <Box
         sx={{
-          display: "flex",
-          flexDirection: "column",
-          height: "100vh",
-          overflow: "hidden",
+          p: 2.5,
         }}
       >
-        <TopToolbar
-          onBack={onBack}
-          onDiff={forModify ? () => setIsComparing(true) : null}
-          // onExport={handleExportJSON}
-          onExport={() => setExportDialogOpen(true)}
-          // onSave={handleSaveTemplate}
-          onSave={handleSaveClick}
-          onSaveVariants={handleSaveVariants}
-          onImport={() => setImportDialogOpen(true)}
-          onGenerateTestData={handleGenerateTestData}
-          reportName={reportMeta?.reportName}
-          saving={saving}
-          templateSaved={templateSaved}
-          variantsCount={variants.length}
-          isFullscreen={isFullscreen}
-          toggleFullscreen={toggleFullscreen}
+        <LedgerForm
+          filters={filters}
+          filtersExpanded={filtersExpanded}
+          searchPerformed={!!searchQuery}
+          onToggleFilters={() => setFiltersExpanded((prev) => !prev)}
+          onFilterChange={(field, value) =>
+            setFilters((prev) => ({
+              ...prev,
+              [field]: value,
+            }))
+          }
+          onReset={handleReset}
+          onFetch={handleSearch}
+          permissions={{
+            hasWholeBank,
+            hasCircle,
+          }}
+          user={user}
+          circles={circles}
+          currencies={currencies}
+          sourceOptions={sourceOptions}
+          FOREIGN_CIRCLE_CODE={FOREIGN_CIRCLE_CODE}
+          CIRCLE_GROUPS={CIRCLE_GROUPS}
+          minLimit={MIN_ALLOWED_DATE}
+          maxLimit={etlDate || dayjs()}
+          fetchLoading={loading}
         />
 
-        <Box sx={{ display: "flex", flex: 1, overflow: "hidden" }}>
-          <LeftPanel />
-          <ReportCanvas />
-          <RightPanel />
-        </Box>
+        {rows && (
+          <LedgerDataGrid
+            rows={rows}
+            loading={loading}
+            rowCount={rowCount}
+            paginationModel={paginationModel}
+            setPaginationModel={setPaginationModel}
+            sortModel={sortModel}
+            setSortModel={setSortModel}
+            filterModel={filterModel}
+            setFilterModel={setFilterModel}
+            onExcelExport={handleExcelExport}
+            exporting={exporting}
+            selectedCurrency={searchQuery?.currencies || ["ALL"]}
+            selectedCircle={searchQuery?.circle || "ALL"}
+            sourceOptions={selectedSourceOptions}
+            branchOptions={selectedBranchOptions}
+            circleOptions={selectedCircleOptions}
+            currencyOptions={selectedCurrencyOptions}
+            searchPerformed={!!searchQuery}
+            selectedCgl={searchQuery?.cgl || ""}
+          />
+        )}
       </Box>
-
-      <ImportTemplateDialog
-        open={importDialogOpen}
-        onClose={() => setImportDialogOpen(false)}
-        onImport={handleImport}
-        fetchTemplateByTemplateId={fetchTemplateByTemplateId}
-      />
-      <ExportTemplateDialog
-        open={exportDialogOpen}
-        onClose={() => setExportDialogOpen(false)}
-        templateId={templateMeta?.templateId}
-        templateForExport={templateForExport}
-        variants={variants}
-        reportName={reportMeta?.reportName}
-        callApi={callApi}
-      />
-
-      <SaveTemplateDialog
-        open={commentDialogOpen}
-        onClose={() => setCommentDialogOpen(false)}
-        onConfirm={forModify ? handleModify : confirmSaveTemplate}
-        saving={saving}
-      />
-      <CompareTemplateDialog
-        open={isComparing}
-        onClose={() => setIsComparing(false)}
-        requestId={id}
-      />
-    </Box>
-  );
-};;
-
-export default ReportBuilderComponent;
-import { memo } from "react";
-import { useOutletContext } from "react-router-dom";
-import ReportBuilderComponent from "./ReportBuilder.component";
-const MemoizedReportBuilder = memo(ReportBuilderComponent);
-
-const ReportBuilderPage = () => {
-  //Passed in outlet from CommonLayout
-  const outletContext = useOutletContext();
-  const { setShowComponentTitle } = outletContext || {};
-
-  return (
-    <>
-      <MemoizedReportBuilder setShowComponentTitle={setShowComponentTitle} />
-    </>
+    </LocalizationProvider>
   );
 };
 
-export default ReportBuilderPage;
-
-
+export default React.memo(LedgerWiseEnquiry);
