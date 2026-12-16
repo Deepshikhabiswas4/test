@@ -1,42 +1,445 @@
 package com.tcs.fincore.AsciiGenerationService.job;
 
-import org.springframework.stereotype.Service;
-
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Optional;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.LongAdder;
 
-/** Application service behind the status and cancel endpoints. */
-@Service
-public class TbJobService {
+/**
+ * One TB ASCII generation request: its identity, state, per-report progress and cancellation token.
+ * <p>
+ * It is the aggregate of the job domain. State changes go through a small set of methods that enforce
+ * {@link JobState#canTransitionTo}; the progress counters are lock-free so hundreds of virtual threads
+ * can report into it while the status API reads it.
+ */
+public final class TbJob implements JobProgressSink {
 
-    public record CancelResult(TbJob.CancelOutcome outcome, TbJobStatusResponse status) {
+    /** Immutable facts about the request. */
+    public record Spec(String jobId, String processRunId, String stageId, String runId, String reportType,
+                       String creationMethod, List<String> reportIds, int branchCount, List<String> artifacts,
+                       String balanceDate, int batchSize) {
     }
 
-    private final JobRepository jobs;
-    private final TbJobStatusAssembler assembler;
-
-    public TbJobService(JobRepository jobs, TbJobStatusAssembler assembler) {
-        this.jobs = jobs;
-        this.assembler = assembler;
+    public enum CancelOutcome {
+        /** Running job: it will stop at its next checkpoint. */
+        ACCEPTED,
+        /** The job had not started; it was removed from the queue. */
+        CANCELLED_WHILE_QUEUED,
+        /** Cancel was already requested. */
+        ALREADY_REQUESTED,
+        /** The job had already finished. */
+        ALREADY_FINISHED
     }
 
-    public Optional<TbJobStatusResponse> getStatus(String jobId) {
-        return jobs.findById(jobId).map(assembler::toResponse);
+    private static final Duration RATE_WINDOW = Duration.ofSeconds(60);
+
+    private final Spec spec;
+    private final Clock clock;
+    private final CancellationToken token = new CancellationToken();
+    private final RateEstimator rate = new RateEstimator(RATE_WINDOW);
+    private final Map<String, ReportProgress> reports;
+    private final List<JobLifecycleListener> listeners = new CopyOnWriteArrayList<>();
+    private final Object lock = new Object();
+
+    private final LongAdder batchesCompleted = new LongAdder();
+    private final LongAdder batchMillis = new LongAdder();
+    private final LongAdder batchBranches = new LongAdder();
+
+    private final Instant queuedAt;
+    private volatile JobState state = JobState.QUEUED;
+    private volatile Instant startedAt;
+    private volatile Instant finishedAt;
+    private volatile Instant firstBatchAt;
+    private volatile Instant cancelRequestedAt;
+    private volatile String cancelReason;
+    private volatile String message;
+    private volatile Runnable queueWithdrawal = () -> {
+    };
+
+    private TbJob(Spec spec, Clock clock) {
+        this.spec = spec;
+        this.clock = clock;
+        this.queuedAt = clock.instant();
+        Map<String, ReportProgress> byReport = new LinkedHashMap<>();
+        for (String reportId : spec.reportIds()) {
+            byReport.put(reportId, new ReportProgress(reportId, spec.branchCount()));
+        }
+        this.reports = java.util.Collections.unmodifiableMap(byReport);
     }
 
-    /** Newest first. */
-    public List<TbJobSummary> list(boolean activeOnly, int limit) {
-        return jobs.findAll().stream()
-                .filter(job -> !activeOnly || job.state().isActive())
-                .limit(Math.max(1, limit))
-                .map(assembler::toSummary)
-                .toList();
+    public static TbJob create(Spec spec, Clock clock) {
+        return new TbJob(spec, clock);
     }
 
-    public Optional<CancelResult> cancel(String jobId, String reason) {
-        return jobs.findById(jobId).map(job -> {
-            TbJob.CancelOutcome outcome = job.requestCancel(reason);
-            return new CancelResult(outcome, assembler.toResponse(job));
-        });
+    // ---------------------------------------------------------------- read side
+
+    public Spec spec() {
+        return spec;
+    }
+
+    public String jobId() {
+        return spec.jobId();
+    }
+
+    public JobState state() {
+        return state;
+    }
+
+    public CancellationToken token() {
+        return token;
+    }
+
+    public RateEstimator rate() {
+        return rate;
+    }
+
+    public ReportProgress report(String reportId) {
+        ReportProgress progress = reports.get(reportId);
+        if (progress == null) {
+            throw new IllegalArgumentException("Unknown report id for job " + spec.jobId() + ": " + reportId);
+        }
+        return progress;
+    }
+
+    public Collection<ReportProgress> reports() {
+        return reports.values();
+    }
+
+    public Instant queuedAt() {
+        return queuedAt;
+    }
+
+    public Instant startedAt() {
+        return startedAt;
+    }
+
+    public Instant finishedAt() {
+        return finishedAt;
+    }
+
+    /** When the first batch started, i.e. when output generation (not aggregation) began. */
+    public Instant firstBatchAt() {
+        return firstBatchAt;
+    }
+
+    public Instant cancelRequestedAt() {
+        return cancelRequestedAt;
+    }
+
+    public String cancelReason() {
+        return cancelReason;
+    }
+
+    public String message() {
+        return message;
+    }
+
+    public long batchesCompleted() {
+        return batchesCompleted.sum();
+    }
+
+    /** Sum of the wall-clock time of every finished batch (workers run in parallel, so it exceeds elapsed time). */
+    public long batchMillis() {
+        return batchMillis.sum();
+    }
+
+    /** Branches covered by finished batches, failed ones included. */
+    public long batchBranches() {
+        return batchBranches.sum();
+    }
+
+    public long totalBatches() {
+        long perReport = (spec.branchCount() + (long) spec.batchSize() - 1) / Math.max(1, spec.batchSize());
+        return perReport * spec.reportIds().size();
+    }
+
+    public long totalBranchReports() {
+        return (long) spec.branchCount() * spec.reportIds().size();
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    public void addListener(JobLifecycleListener listener) {
+        listeners.add(listener);
+    }
+
+    /** Lets the owner of the queue register how to take this job out of it (used when cancelled while queued). */
+    public void onWithdrawFromQueue(Runnable withdrawal) {
+        this.queueWithdrawal = withdrawal;
+    }
+
+    /** @return false when the job is no longer queued (for example it was cancelled while waiting). */
+    public boolean markStarted() {
+        synchronized (lock) {
+            if (!moveTo(JobState.RUNNING)) {
+                return false;
+            }
+            startedAt = clock.instant();
+            message = "Generation started";
+        }
+        listeners.forEach(listener -> listener.onStarted(this));
+        return true;
+    }
+
+    public void setMessage(String message) {
+        this.message = message;
+    }
+
+    public void reject(String reason) {
+        finish(JobState.REJECTED, reason);
+    }
+
+    /** Ends the job as FAILED, e.g. for an invalid request or an unexpected error. */
+    public void fail(String reason) {
+        for (ReportProgress progress : reports.values()) {
+            progress.abortRemaining("Job failed: " + reason);
+        }
+        finish(JobState.FAILED, reason);
+    }
+
+    /**
+     * Ends a job that has run to the end of its work: unprocessed branches are accounted for (aborted, or
+     * skipped when cancelled) and the final state follows from the counters.
+     */
+    public JobState complete() {
+        boolean cancelled = token.isCancelled();
+        for (ReportProgress progress : reports.values()) {
+            if (cancelled) {
+                progress.skipRemaining();
+            } else {
+                progress.abortRemaining("Report generation aborted before all branch codes were processed.");
+            }
+        }
+        long total = totalBranchReports();
+        long failed = reports.values().stream().mapToLong(ReportProgress::failed).sum();
+        long skipped = reports.values().stream().mapToLong(ReportProgress::skipped).sum();
+        long done = reports.values().stream().mapToLong(ReportProgress::completed).sum();
+
+        JobState outcome;
+        String summary;
+        if (skipped > 0) {
+            outcome = JobState.CANCELLED;
+            summary = String.format("Cancelled%s: %d of %d branch reports completed, %d not started.",
+                    cancelReason == null ? "" : " (" + cancelReason + ")", done, total, skipped);
+        } else if (failed == 0) {
+            outcome = JobState.COMPLETED;
+            summary = String.format("All %d branch reports generated.", total);
+        } else if (failed < total) {
+            outcome = JobState.PARTIALLY_FAILED;
+            summary = String.format("%d of %d branch reports failed. See the errors of each report.", failed, total);
+        } else {
+            outcome = JobState.FAILED;
+            summary = String.format("All %d branch reports failed. See the errors of each report.", total);
+        }
+        finish(outcome, summary);
+        return state;
+    }
+
+    public CancelOutcome requestCancel(String reason) {
+        CancelOutcome outcome;
+        boolean withdraw = false;
+        boolean cancelToken = false;
+        synchronized (lock) {
+            switch (state) {
+                case QUEUED -> {
+                    cancelRequestedAt = clock.instant();
+                    cancelReason = reason;
+                    cancelToken = true;
+                    withdraw = true;
+                    outcome = CancelOutcome.CANCELLED_WHILE_QUEUED;
+                    reports.values().forEach(ReportProgress::skipRemaining);
+                    moveTo(JobState.CANCELLED);
+                    finishedAt = clock.instant();
+                    message = "Cancelled before it started" + (reason == null ? "" : ": " + reason);
+                }
+                case RUNNING -> {
+                    cancelRequestedAt = clock.instant();
+                    cancelReason = reason;
+                    cancelToken = true;
+                    moveTo(JobState.CANCELLING);
+                    message = "Cancellation requested" + (reason == null ? "" : ": " + reason);
+                    outcome = CancelOutcome.ACCEPTED;
+                }
+                case CANCELLING -> outcome = CancelOutcome.ALREADY_REQUESTED;
+                default -> outcome = CancelOutcome.ALREADY_FINISHED;
+            }
+        }
+        if (cancelToken) {
+            token.cancel(reason);     // runs the JDBC cancel hooks, so keep it outside the lock
+        }
+        if (withdraw) {
+            queueWithdrawal.run();
+            listeners.forEach(listener -> listener.onFinished(this));
+        }
+        return outcome;
+    }
+
+    private void finish(JobState outcome, String summary) {
+        synchronized (lock) {
+            if (!moveTo(outcome)) {
+                return;
+            }
+            finishedAt = clock.instant();
+            message = summary;
+        }
+        listeners.forEach(listener -> listener.onFinished(this));
+    }
+
+    /** Caller must hold {@code lock}. */
+    private boolean moveTo(JobState next) {
+        if (!state.canTransitionTo(next)) {
+            return false;
+        }
+        state = next;
+        return true;
+    }
+
+    // ---------------------------------------------------------------- JobProgressSink
+
+    @Override
+    public void batchStarted(String reportId, int branches) {
+        if (firstBatchAt == null) {
+            synchronized (lock) {
+                if (firstBatchAt == null) {
+                    firstBatchAt = clock.instant();
+                }
+            }
+        }
+    }
+
+    @Override
+    public void batchFinished(String reportId, int branches, int failedBranches, long durationMillis, List<String> errors) {
+        report(reportId).recordBatch(branches, failedBranches, errors);
+        batchesCompleted.increment();
+        batchMillis.add(Math.max(0, durationMillis));
+        batchBranches.add(branches);
+        rate.record(clock.millis(), batchBranches.sum());
+    }
+
+    @Override
+    public void fileWritten(String reportId, String artifact) {
+        report(reportId).recordFile(artifact);
+    }
+}
+package com.tcs.fincore.AsciiGenerationService.job;
+
+import org.springframework.stereotype.Component;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Turns a {@link TbJob} into the API's response objects. Keeps the domain free of JSON concerns. */
+@Component
+public class TbJobStatusAssembler {
+
+    private final Clock clock;
+
+    public TbJobStatusAssembler() {
+        this(Clock.systemUTC());
+    }
+
+    TbJobStatusAssembler(Clock clock) {
+        this.clock = clock;
+    }
+
+    public TbJobStatusResponse toResponse(TbJob job) {
+        TbJob.Spec spec = job.spec();
+        ProgressMetrics.Metrics m = ProgressMetrics.of(job, clock);
+
+        List<TbJobStatusResponse.ReportView> reportViews = new ArrayList<>();
+        Map<String, Long> filesTotal = new java.util.TreeMap<>();
+        Map<String, Map<String, Object>> errorMetrics = new HashMap<>();
+        for (ReportProgress report : job.reports()) {
+            Map<String, Long> files = report.filesWritten();
+            files.forEach((artifact, count) -> filesTotal.merge(artifact, count, Long::sum));
+            reportViews.add(new TbJobStatusResponse.ReportView(
+                    report.reportId(), report.phase().name(), report.totalBranches(), report.completed(),
+                    report.failed(), report.skipped(),
+                    report.totalBranches() == 0 ? 0 : round1(report.completed() * 100.0 / report.totalBranches()),
+                    report.prepareMillis() == null ? null : round1(report.prepareMillis() / 1000.0),
+                    files));
+            if (report.failed() > 0 || !report.errors().isEmpty()) {
+                Map<String, Object> entry = new HashMap<>();
+                entry.put("failedCount", report.failed());
+                entry.put("errors", report.errors());
+                if (report.droppedErrors() > 0) {
+                    entry.put("moreErrorsNotShown", report.droppedErrors());
+                }
+                errorMetrics.put(report.reportId(), entry);
+            }
+        }
+
+        TbJobStatusResponse.Timing timing = new TbJobStatusResponse.Timing(
+                iso(job.queuedAt()), iso(job.startedAt()), iso(job.finishedAt()), iso(job.cancelRequestedAt()),
+                seconds(m.elapsedMillis()), seconds(m.estimatedRemainingMillis()),
+                iso(m.estimatedCompletionAt()), m.estimateBasis());
+
+        TbJobStatusResponse.Progress progress = new TbJobStatusResponse.Progress(
+                m.totalBranchReports(), m.completedBranchReports(), m.failedBranchReports(),
+                m.skippedBranchReports(), m.remainingBranchReports(), round1(m.percentComplete()),
+                m.completedBatches(), m.totalBatches(), filesTotal);
+
+        TbJobStatusResponse.Throughput throughput = new TbJobStatusResponse.Throughput(
+                round1(m.branchReportsPerSecond()), round1(m.recentBranchReportsPerSecond()),
+                round1(m.effectiveMillisPerBranchReport()), round1(m.workerMillisPerBranchReport()),
+                round1(m.avgBatchSeconds()));
+
+        return new TbJobStatusResponse(
+                spec.processRunId(), spec.stageId(), spec.runId(), spec.reportType(), spec.creationMethod(),
+                job.state().legacyStatus(), job.message(), iso(job.startedAt()), iso(job.finishedAt()), errorMetrics,
+                spec.jobId(), job.state().name(), currentActivity(job),
+                job.token().isCancelled(), job.cancelReason(),
+                new TbJobStatusResponse.Request(spec.reportIds(), spec.branchCount(), spec.artifacts(),
+                        spec.balanceDate(), spec.batchSize()),
+                timing, progress, throughput, reportViews);
+    }
+
+    public TbJobSummary toSummary(TbJob job) {
+        ProgressMetrics.Metrics m = ProgressMetrics.of(job, clock);
+        return new TbJobSummary(job.jobId(), job.state().name(), job.spec().reportType(), job.spec().creationMethod(),
+                round1(m.percentComplete()), m.completedBranchReports(), m.totalBranchReports(),
+                iso(job.queuedAt()), iso(job.startedAt()), iso(job.finishedAt()),
+                iso(m.estimatedCompletionAt()), job.message());
+    }
+
+    /** First report id that is still working, e.g. "nwsa_report: AGGREGATING". */
+    private static String currentActivity(TbJob job) {
+        if (job.state().isTerminal()) {
+            return null;
+        }
+        if (job.state() == JobState.QUEUED) {
+            return "Waiting in the queue";
+        }
+        for (ReportProgress report : job.reports()) {
+            if (!report.phase().isFinished() && report.phase() != ReportPhase.PENDING) {
+                return report.reportId() + ": " + report.phase();
+            }
+        }
+        return "Between reports";
+    }
+
+    private static String iso(Instant instant) {
+        return instant == null ? null : instant.toString();
+    }
+
+    private static Double seconds(Long millis) {
+        return millis == null ? null : round1(millis / 1000.0);
+    }
+
+    private static Double round1(Double value) {
+        return value == null ? null : Math.round(value * 10.0) / 10.0;
+    }
+
+    private static double round1(double value) {
+        return Math.round(value * 10.0) / 10.0;
     }
 }
