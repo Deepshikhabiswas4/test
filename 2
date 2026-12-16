@@ -1,63 +1,42 @@
 package com.tcs.fincore.AsciiGenerationService.job;
 
-/** Answer to a cancel request: what happened, and the job's status right after. */
-public record TbJobCancelResponse(String outcome, String message, TbJobStatusResponse status) {
-}
-package com.tcs.fincore.AsciiGenerationService.job;
+import org.springframework.stereotype.Service;
 
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 
-/**
- * Full status of a job. The first block keeps the field names of the previous status response
- * (processRunId, stageId, runId, type, creationMethod, status, message, startTime, endTime, metrics) so
- * existing clients keep working; everything else is new.
- */
-public record TbJobStatusResponse(
-        // ---- fields of the previous response
-        String processRunId,
-        String stageId,
-        String runId,
-        String type,
-        String creationMethod,
-        String status,
-        String message,
-        String startTime,
-        String endTime,
-        Map<String, Map<String, Object>> metrics,
-        // ---- new
-        String jobId,
-        String state,
-        String currentActivity,
-        boolean cancelRequested,
-        String cancelReason,
-        Request request,
-        Timing timing,
-        Progress progress,
-        Throughput throughput,
-        List<ReportView> reports) {
+/** Application service behind the status and cancel endpoints. */
+@Service
+public class TbJobService {
 
-    public record Request(List<String> reportIds, int branchCount, List<String> artifacts,
-                          String balanceDate, int batchSize) {
+    public record CancelResult(TbJob.CancelOutcome outcome, TbJobStatusResponse status) {
     }
 
-    public record Timing(String queuedAt, String startedAt, String finishedAt, String cancelRequestedAt,
-                         Double elapsedSeconds, Double estimatedRemainingSeconds,
-                         String estimatedCompletionAt, String estimateBasis) {
+    private final JobRepository jobs;
+    private final TbJobStatusAssembler assembler;
+
+    public TbJobService(JobRepository jobs, TbJobStatusAssembler assembler) {
+        this.jobs = jobs;
+        this.assembler = assembler;
     }
 
-    public record Progress(long totalBranchReports, long completedBranchReports, long failedBranchReports,
-                           long skippedBranchReports, long remainingBranchReports, double percentComplete,
-                           long completedBatches, long totalBatches, Map<String, Long> filesWritten) {
+    public Optional<TbJobStatusResponse> getStatus(String jobId) {
+        return jobs.findById(jobId).map(assembler::toResponse);
     }
 
-    public record Throughput(Double branchReportsPerSecond, Double recentBranchReportsPerSecond,
-                             Double effectiveMillisPerBranchReport, Double workerMillisPerBranchReport,
-                             Double avgBatchSeconds) {
+    /** Newest first. */
+    public List<TbJobSummary> list(boolean activeOnly, int limit) {
+        return jobs.findAll().stream()
+                .filter(job -> !activeOnly || job.state().isActive())
+                .limit(Math.max(1, limit))
+                .map(assembler::toSummary)
+                .toList();
     }
 
-    public record ReportView(String reportId, String phase, int totalBranches, int completedBranches,
-                             int failedBranches, int skippedBranches, double percentComplete,
-                             Double aggregationSeconds, Map<String, Long> filesWritten) {
+    public Optional<CancelResult> cancel(String jobId, String reason) {
+        return jobs.findById(jobId).map(job -> {
+            TbJob.CancelOutcome outcome = job.requestCancel(reason);
+            return new CancelResult(outcome, assembler.toResponse(job));
+        });
     }
 }
