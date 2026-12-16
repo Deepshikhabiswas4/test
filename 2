@@ -1,80 +1,225 @@
-package com.tcs.fincore.AsciiGenerationService.dto;
+package com.tcs.fincore.AsciiGenerationService.controller;
 
-import jakarta.validation.constraints.NotNull;
-import jakarta.validation.constraints.Size;
-import jakarta.validation.constraints.Pattern; // Import this
-import lombok.Getter;
+import com.tcs.fincore.AsciiGenerationService.dto.TbAsciiBatchRequestDto;
+import com.tcs.fincore.AsciiGenerationService.dto.TbAsciiBatchRequestPayload;
+import com.tcs.fincore.AsciiGenerationService.job.TbJob;
+import com.tcs.fincore.AsciiGenerationService.job.TbJobCancelResponse;
+import com.tcs.fincore.AsciiGenerationService.job.TbJobService;
+import com.tcs.fincore.AsciiGenerationService.job.TbJobStatusResponse;
+import com.tcs.fincore.AsciiGenerationService.job.TbJobSummary;
+import com.tcs.fincore.AsciiGenerationService.service.TbAsciiService;
+import com.tcs.fincore.AsciiGenerationService.util.ReportStatus;
+import org.apache.commons.collections4.map.SingletonMap;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import jakarta.validation.Valid;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
-@Getter
-public class TbAsciiBatchRequestPayload {
+@RestController
+@RequestMapping("/api/ascii/tb")
+public class TbAsciiController {
 
-    @NotNull
-    @Size(min = 1, max = 10, message = "Request must have at least one reportId or a maximum of 10!")
-    private List<String> reportIds;
+    private static final int MAX_LIST_SIZE = 200;
 
-    @NotNull
-    @Size(min = 1, max = 50000, message = "Request must have at least one branchCode or a maximum of 50000!")
-    private List<String> branchCodes;
+    private static final String SAFE_ID_PATTERN="[A_Za-z0-9_-]{1,80}";
 
-    @Pattern(
-            regexp = "^\\d{4}-\\d{2}-\\d{2}$",
-            message = "balanceDate must be in yyyy-MM-dd format (e.g., 2025-10-01)"
-    )
-    private String balanceDate;
+    private boolean isValidId(String value){
+        return value!=null && value.matches(SAFE_ID_PATTERN);
+    }
+
+    @Autowired
+    private TbAsciiService tbAsciiService;
+
+    @Autowired
+    private TbJobService tbJobService;
+
+    @PostMapping("/generate")
+    public ResponseEntity<Map<String, Object>> generateBatch(@Valid @RequestBody TbAsciiBatchRequestDto requestNew) {
+        if (requestNew == null || requestNew.getPayload() == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+        }
+
+        if(!isValidId(requestNew.getProcessRunId())
+        || !isValidId(requestNew.getStageId())
+        || !isValidId(requestNew.getRunId())){
+            return ResponseEntity.badRequest().body(Map.of("error","Invalid request identifiers"));
+        }
+
+        TbAsciiBatchRequestPayload request = requestNew.getPayload();
+        if (request.getReportIds() == null || request.getReportIds().isEmpty() ||
+                request.getBranchCodes() == null || request.getBranchCodes().isEmpty() ||
+                request.getBalanceDate() == null || request.getBalanceDate().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Mandatory fields missing (reportIds, branchCodes, balanceDate)"));
+        }
+
+        SingletonMap<ReportStatus, String> submissionState = tbAsciiService.generateFiles(requestNew, "REST");
+        String runId = requestNew.getProcessRunId() + "_" + requestNew.getStageId() + "_" + requestNew.getRunId();
+        Map<String, Object> response = new HashMap<>();
+        response.put("status", submissionState.getKey().name());
+        // response.put("message", submissionState.getValue());
+        response.put("message", getSafeSubmissionMessage(submissionState.getKey()));
+        response.put("run_id", runId);
+        response.put("status_url", "/api/ascii/tb/jobs/" + runId);
+        response.put("cancel_url", "/api/ascii/tb/jobs/" + runId + "/cancel");
+
+        int statusCode = switch (submissionState.getKey()) {
+            case REJECTED -> 429;
+            case QUEUED -> {
+                response.put("tasks_queued", request.getReportIds().size() * request.getBranchCodes().size());
+                yield 202;
+            }
+            case GENERATING, PARTIALLY_FAILED, SUCCESS -> 200;
+            case FAILED -> 400;
+        };
+        return ResponseEntity.status(statusCode).body(response);
+    }
+
+    /** Live status of one job: state, progress, speed, estimated completion, per-report detail and errors. */
+    @GetMapping("/jobs/{runId}")
+    public ResponseEntity<TbJobStatusResponse> getJob(@PathVariable("runId") String runId) {
+        return tbJobService.getStatus(runId)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+
+    /** Recent jobs, newest first. {@code activeOnly=true} lists only queued and running ones. */
+    @GetMapping("/jobs")
+    public List<TbJobSummary> listJobs(@RequestParam(name = "activeOnly", defaultValue = "false") boolean activeOnly,
+                                       @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return tbJobService.list(activeOnly, Math.min(limit, MAX_LIST_SIZE));
+    }
 
     /**
-     * Artifacts to generate. Supported values: TB_ASCII and TB_ASCII_REPORT.
-     * When omitted, both artifacts are generated for backward-compatible full output.
+     * Asks a job to stop. 202: a running job will stop at its next checkpoint (poll the status until it is
+     * CANCELLED). 200: it was still queued and is already cancelled, or cancellation was already requested.
+     * 409: the job had already finished. 404: unknown run id.
      */
-    private List<String> generationOptions;
+    @PostMapping("/jobs/{runId}/cancel")
+    public ResponseEntity<TbJobCancelResponse> cancelJob(@PathVariable("runId") String runId,
+                                                         @RequestParam(name = "reason", required = false) String reason) {
+        String why = reason == null || reason.isBlank() ? "Cancelled via API" : reason.trim();
+        return tbJobService.cancel(runId, why)
+                .map(result -> {
+                    TbJob.CancelOutcome outcome = result.outcome();
+                    int httpStatus = switch (outcome) {
+                        case ACCEPTED -> 202;
+                        case CANCELLED_WHILE_QUEUED, ALREADY_REQUESTED -> 200;
+                        case ALREADY_FINISHED -> 409;
+                    };
+                    String message = switch (outcome) {
+                        case ACCEPTED -> "Cancellation requested. The job stops at its next checkpoint; poll the status until it is CANCELLED.";
+                        case CANCELLED_WHILE_QUEUED -> "The job had not started and has been cancelled.";
+                        case ALREADY_REQUESTED -> "Cancellation was already requested.";
+                        case ALREADY_FINISHED -> "The job has already finished; nothing to cancel.";
+                    };
+                    return ResponseEntity.status(httpStatus).body(new TbJobCancelResponse(outcome.name(), message, result.status()));
+                })
+                .orElseGet(() -> ResponseEntity.notFound().build());
+    }
 
-    private String exportPath;
-}package com.tcs.fincore.AsciiGenerationService.dto;
+    /**
+     * Previous status endpoint, kept so existing callers keep working. It now answers with the same live,
+     * complete status as GET /jobs/{runId} (the old fields are still there).
+     */
+    @Deprecated
+    @PostMapping("/status/{run_id}")
+    public ResponseEntity<TbJobStatusResponse> getStatus(@PathVariable("run_id") String runId) {
+        return getJob(runId);
+    }
 
-import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotNull;
-import jakarta.validation.constraints.Size;
-import lombok.Data;
-
-@Data
-public class TbAsciiBatchRequestDto {
-
-    @NotNull
-    @Size(max=40,message = "Max 10 characters allow!")
-    private String processRunId;
-
-    @NotNull
-    @Size(max=40,message = "Max 10 characters allow!")
-    private String runId;
-
-    @NotNull
-    @Size(max=40,message = "Max 10 characters allow!")
-    private String stageId;
-
-    @NotNull
-    @Size(max=20,message = "Max 20 characters allow!")
-    private String reportType;
-
-    @Valid
-    private TbAsciiBatchRequestPayload payload;
-}package com.tcs.fincore.AsciiGenerationService.dto;
-
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
-import lombok.Data;
-import lombok.RequiredArgsConstructor;
-
-@Data
-@RequiredArgsConstructor
-public class NormalAsciiPayload {
-    @NotNull(message = "ID cannot be null")
-    @NotBlank(message = "ID cannot be blank")
-    private String id;
-
-    @NotNull(message = "Report Date cannot be null")
-    @NotBlank(message = "Report Date cannot be blank")
-    private String reportDate;
+    private String getSafeSubmissionMessage(ReportStatus status){
+        return switch(status){
+            case REJECTED->"Request rejected";
+            case QUEUED->"Request queued successfully";
+            case GENERATING->"Generation is in progress";
+            case PARTIALLY_FAILED->"Generation partially failed";
+            case SUCCESS->"Generation completed successfully";
+            case FAILED->"Generation failed";
+        };
+    }
 
 }
+
+
+
+Cross-Site Scripting: Reflected Critical
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiController.java, 
+line 124 (Cross-Site Scripting: Reflected) Critical
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: cancelJob(1)
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.cancelJob
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:108
+URL: null
+105  */
+106  @PostMapping("/jobs/{runId}/cancel")
+107  public ResponseEntity<TbJobCancelResponse> cancelJob(@PathVariable("runId") String runId,
+108  @RequestParam(name = "reason", required = false) String reason) {
+109  String why = reason == null || reason.isBlank() ? "Cancelled via API" : reason.trim();
+110  return tbJobService.cancel(runId, why)
+111  .map(result -> {
+Sink Details
+Sink: org.springframework.http.ResponseEntity.BodyBuilder.body()
+Enclosing Method: apply()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiController.java:124
+Taint Flags: WEB, XSS
+121  case ALREADY_REQUESTED -> "Cancellation was already requested.";
+122  case ALREADY_FINISHED -> "The job has already finished; nothing to cancel.";
+123  };
+124  return ResponseEntity.status(httpStatus).body(new TbJobCancelResponse(outcome.name(), message, result.status()));
+125  })
+126  .orElseGet(() -> ResponseEntity.notFound().build());
+127  }
+src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiController.java, 
+line 83 (Cross-Site Scripting: Reflected) Critical
+Issue Details
+Kingdom: Input Validation and Representation
+Dec 16, 2026, 10:59 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+16
+Cross-Site Scripting: Reflected Critical
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiController.java, 
+line 83 (Cross-Site Scripting: Reflected) Critical
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: generateBatch(0)
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.generateB
+atch
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:46
+URL: null
+43  private TbJobService tbJobService;
+44 
+45  @PostMapping("/generate")
+46  public ResponseEntity<Map<String, Object>> generateBatch(@RequestBody TbAsciiBatchRequestDto 
+requestNew) {
+47  if (requestNew == null || requestNew.getPayload() == null) {
+48  return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+49  }
+Sink Details
+Sink: org.springframework.http.ResponseEntity.BodyBuilder.body()
+Enclosing Method: generateBatch()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiController.java:83
+Taint Flags: PRIMARY_KEY, WEB, XSS
+80  case GENERATING, PARTIALLY_FAILED, SUCCESS -> 200;
+81  case FAILED -> 400;
+82  };
+83  return ResponseEntity.status(statusCode).body(response);
+84  }
+85 
+86  /** Live status of one job: state, progress, speed, estimated completion, per-report detail and errors. *
