@@ -1,2361 +1,484 @@
-import React, { useMemo } from "react";
-import {
-  Box,
-  Typography,
-  Button,
-  CircularProgress,
-  Stack,
-  Chip,
-} from "@mui/material";
-import { DataGrid, GridToolbar } from "@mui/x-data-grid";
-import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
-import FileDownloadIcon from "@mui/icons-material/FileDownload";
-import AccountBalanceWalletIcon from "@mui/icons-material/AccountBalanceWallet";
-import dayjs from "dayjs";
-import { useTheme, useMediaQuery } from "@mui/material";
-
-const LedgerDataGrid = ({
-  rows,
-  loading,
-  rowCount,
-  paginationModel,
-  setPaginationModel,
-  sortModel,
-  setSortModel,
-  filterModel,
-  setFilterModel,
-  onExcelExport,
-  exporting,
-  selectedCurrency,
-  selectedCircle,
-  sourceOptions,
-  branchOptions,
-  circleOptions,
-  currencyOptions,
-  selectedCgl,
-}) => {
-  const theme = useTheme();
-  const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
-  const isTablet = useMediaQuery(theme.breakpoints.between("sm", "lg"));
-
-  // Format CGL for display (Splitting "9999999999 - Name" into distinct parts)
-  const [cglCode, ...cglNameParts] = (selectedCgl || "").split(" - ");
-  const cglName = cglNameParts.join(" - ");
-
-  const transactionColumns = useMemo(() => {
-    const cols = [
-      {
-        field: "transactionDate",
-        headerName: "Date",
-        flex: 0.6,
-        minWidth: 120,
-        filterable: false,
-        valueFormatter: (v) => (v ? dayjs(v).format("DD-MM-YYYY") : "-"),
-      },
-      {
-        field: "branchCode",
-        headerName: "Branch",
-        flex: 1,
-        minWidth: 180,
-        ...(branchOptions?.length
-          ? { type: "singleSelect", valueOptions: branchOptions }
-          : { type: "string" }),
-        renderCell: (params) => (
-          <Box sx={{ lineHeight: "1.2", py: 0.5 }}>
-            <Typography
-              variant="body2"
-              sx={{ fontWeight: 700, fontSize: "0.8rem" }}
-            >
-              {params.row.branchCode}
-            </Typography>
-            <Typography
-              variant="caption"
-              sx={{ color: "text.secondary", fontSize: "0.7rem" }}
-            >
-              {params.row.branchName}
-            </Typography>
-          </Box>
-        ),
-      },
-      { field: "narration", headerName: "Narration", flex: 1.5, minWidth: 250 },
-
-      {
-        field: "debitAmount",
-        headerName: "Debit",
-        flex: 1,
-        minWidth: 160,
-        headerAlign: "right",
-        align: "right",
-        filterable: false,
-        renderCell: (params) => {
-          const val = Number(params.value);
-          // if (!val || val === 0) return "-";
-
-          const formattedAmount = new Intl.NumberFormat("en-IN", {
-            minimumFractionDigits: 4,
-            maximumFractionDigits: 4,
-          }).format(Math.abs(val || 0));
-
-          return (
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "flex-end",
-                height: "100%",
-                width: "100%",
-              }}
-            >
-              <Typography
-                variant="body2"
-                sx={{ color: "#d32f2f", fontWeight: 600 }}
-              >
-                {formattedAmount}
-              </Typography>
-            </Box>
-          );
-        },
-      },
-      {
-        field: "creditAmount",
-        headerName: "Credit",
-        flex: 1,
-        minWidth: 160,
-        headerAlign: "right",
-        align: "right",
-        filterable: false,
-        renderCell: (params) => {
-          const val = Number(params.value);
-          // if (!val || val === 0) return "-";
-
-          const formattedAmount = new Intl.NumberFormat("en-IN", {
-            minimumFractionDigits: 4,
-            maximumFractionDigits: 4,
-          }).format(Math.abs(val || 0));
-
-          return (
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "flex-end",
-                height: "100%",
-                width: "100%",
-              }}
-            >
-              <Typography
-                variant="body2"
-                sx={{ color: "#2e7d32", fontWeight: 600 }}
-              >
-                {formattedAmount}
-              </Typography>
-            </Box>
-          );
-        },
-      },
-      {
-        field: "sourceFlag",
-        headerName: "Source",
-        flex: 0.8,
-        minWidth: 150,
-        type: "singleSelect",
-        valueOptions:
-          sourceOptions?.map((flag) => ({
-            value: flag.flagId,
-            label: flag.flagName,
-          })) || [],
-        valueFormatter: (value) => {
-          const matchedFlag = sourceOptions?.find(
-            (flag) => flag.flagId === value,
-          );
-          return matchedFlag?.flagName || value || "-";
-        },
-      },
-    ];
-
-    if (selectedCircle === "ALL") {
-      cols.splice(1, 0, {
-        field: "circleCode",
-        headerName: "Circle",
-        flex: 1,
-        minWidth: 150,
-        type: "singleSelect",
-        valueOptions: circleOptions,
-        renderCell: (params) => (
-          <Box sx={{ lineHeight: "1.2", py: 0.5 }}>
-            <Typography
-              variant="body2"
-              sx={{ fontWeight: 700, fontSize: "0.8rem" }}
-            >
-              {params.row.circleCode}
-            </Typography>
-            <Typography
-              variant="caption"
-              sx={{ color: "text.secondary", fontSize: "0.7rem" }}
-            >
-              {params.row.circleName}
-            </Typography>
-          </Box>
-        ),
-      });
-    }
-
-    // CHECK IF CURRENCY COLUMN SHOULD RENDER
-    const shouldShowCurrency = Array.isArray(selectedCurrency)
-      ? selectedCurrency.includes("ALL") || selectedCurrency.length > 1
-      : selectedCurrency === "All Currencies" || selectedCurrency === "ALL";
-
-    if (shouldShowCurrency) {
-      // Find where "Source" column is to insert Currency right before it dynamically
-      const sourceIndex = cols.findIndex((c) => c.field === "sourceFlag");
-      const insertIndex = sourceIndex !== -1 ? sourceIndex : cols.length;
-
-      cols.splice(insertIndex, 0, {
-        field: "currency",
-        headerName: "Currency",
-        flex: 1,
-        minWidth: 150,
-        type: "singleSelect",
-        valueOptions: currencyOptions,
-        renderCell: (params) => (
-          <Box sx={{ lineHeight: "1.2", py: 0.5 }}>
-            <Typography
-              variant="body2"
-              sx={{ fontWeight: 700, fontSize: "0.8rem" }}
-            >
-              {params.row.currency}
-            </Typography>
-            <Typography
-              variant="caption"
-              sx={{ color: "text.secondary", fontSize: "0.7rem" }}
-            >
-              {params.row.currencyName}
-            </Typography>
-          </Box>
-        ),
-      });
-    }
-    return cols;
-  }, [
-    branchOptions,
-    sourceOptions,
-    selectedCircle,
-    selectedCurrency,
-    circleOptions,
-    currencyOptions,
-  ]);
-
-  const columnVisibilityModel = useMemo(
-    () => ({
-      branchName: false,
-      circleName: false,
-      ...(isMobile && {
-        narration: false,
-        sourceFlag: false,
-        circleCode: false,
-      }),
-      ...(isTablet && { narration: false }),
-    }),
-    [isMobile, isTablet],
-  );
-
-  const CustomNoRowsOverlay = () => (
-    <Box
-      sx={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        justifyContent: "center",
-        alignItems: "center",
-      }}
-    >
-      <ErrorOutlineIcon fontSize="large" color="action" />
-      <Typography variant="h5" fontSize="1.2rem" color="text.secondary">
-        No transactions available for the selected criteria
-      </Typography>
-    </Box>
-  );
-
-  return (
-    <Box sx={{ width: "100%", height: "100%", mt: 3 }}>
-      {/* SEPARATE HEADER SECTION */}
-      <Box
-        sx={{
-          p: 2.5,
-          mb: 3,
-          borderRadius: "20px",
-          background: "rgba(255, 255, 255, 0.4)",
-          backdropFilter: "blur(12px)",
-          border: "1px solid rgba(255, 255, 255, 0.3)",
-          boxShadow: "0 8px 32px rgba(0,0,0,0.05)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 2.5,
-        }}
-      >
-        <Stack
-          direction={{ xs: "column", sm: "row" }}
-          spacing={2}
-          justifyContent="space-between"
-          alignItems={{ xs: "stretch", sm: "center" }}
-        >
-          <Box
-            sx={{
-              display: "flex",
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 1.5,
-              flexWrap: "wrap",
-            }}
-          >
-            <Typography
-              variant="h6"
-              fontWeight={800}
-              sx={{ color: "#1a1a1a", letterSpacing: "-0.5px" }}
-            >
-              Transactions Ledger
-            </Typography>
-
-            {/* NEW CGL BADGE */}
-            {selectedCgl && (
-              <Box
-                sx={{
-                  display: "flex",
-                  alignItems: "center",
-                  bgcolor: "rgba(88, 70, 159, 0.06)",
-                  px: 1.5,
-                  py: 0.5,
-                  borderRadius: 2,
-                  border: "1px solid rgba(88, 70, 159, 0.15)",
-                }}
-              >
-                <AccountBalanceWalletIcon
-                  sx={{ fontSize: 18, color: "#58469f", mr: 1 }}
-                />
-                <Typography
-                  variant="body2"
-                  sx={{ fontWeight: 800, color: "#58469f", mr: 0.5 }}
-                >
-                  {cglCode}
-                </Typography>
-                {cglName && (
-                  <Typography
-                    variant="caption"
-                    sx={{
-                      color: "text.secondary",
-                      fontWeight: 600,
-                      borderLeft: "1px solid rgba(0,0,0,0.1)",
-                      pl: 0.5,
-                    }}
-                  >
-                    {cglName}
-                  </Typography>
-                )}
-              </Box>
-            )}
-
-            <Chip
-              label={
-                rowCount > 0
-                  ? `${rowCount.toLocaleString("en-IN")} Records Found`
-                  : "No Records"
-              }
-              size="small"
-              sx={{
-                fontWeight: 700,
-                color: "#58469f",
-                bgcolor: "rgba(88, 70, 159, 0.1)",
-                borderRadius: "8px",
-              }}
-            />
-          </Box>
-          <Button
-            variant="contained"
-            size={isMobile ? "medium" : "small"}
-            startIcon={
-              exporting ? (
-                <CircularProgress size={16} color="inherit" />
-              ) : (
-                <FileDownloadIcon />
-              )
-            }
-            onClick={onExcelExport}
-            disabled={!rowCount || loading || exporting}
-            sx={{
-              textTransform: "none",
-              bgcolor: "#58469f",
-              fontWeight: 700,
-              borderRadius: "8px",
-              px: 3,
-              "&:hover": { bgcolor: "#45357a" },
-            }}
-          >
-            {exporting ? "Preparing..." : "Export"}
-          </Button>
-        </Stack>
-
-        {/* DATA GRID SECTION */}
-        <Box
-          sx={{
-            width: "100%",
-            minHeight:0,
-            overflow:"hidden",
-            display:"flex",
-            flexDirection:"column",
-            height: { xs: "65vh", sm: "70vh", md: 490 },
-          }}
-        >
-          <DataGrid
-            rows={rows}
-            columns={transactionColumns}
-            rowCount={rowCount}
-            loading={loading}
-            getRowId={(row) => row.transactionId}
-            pagination
-            paginationMode="server"
-            sortingMode="server"
-            filterMode="server"
-            pageSizeOptions={[10, 20, 50, 100]}
-            paginationModel={paginationModel}
-            onPaginationModelChange={setPaginationModel}
-            sortModel={sortModel}
-            onSortModelChange={setSortModel}
-            filterModel={filterModel}
-            onFilterModelChange={setFilterModel}
-            rowHeight={50}
-            disableRowSelectionOnClick
-            slots={{ noRowsOverlay: CustomNoRowsOverlay }}
-            initialState={{
-              columns: { columnVisibilityModel },
-            }}
-            sx={{
-              flex:1,
-              minHeight:0,
-              minWidth:0,
-              width:"100%",
-              borderRadius: "20px",
-              backgroundColor: "rgba(255,255,255,0.4)",
-              border: "1px solid rgba(255,255,255,0.3)",
-              "& .MuiDataGrid-columnHeaders": {
-                bgcolor: "#f8f9fa",
-                fontWeight: 700,
-              },
-            }}
-          />
-        </Box>
-      </Box>
-    </Box>
-  );
-};
-
-export default LedgerDataGrid;
-import React, { useState, useCallback, useMemo, useEffect } from "react";
-import {
-  Card,
-  CardContent,
-  TextField,
-  Button,
-  Autocomplete,
-  Checkbox,
-  Typography,
-  Stack,
-  Box,
-  IconButton,
-  Grid,
-  InputAdornment,
-  Paper,
-  Collapse,
-  Chip,
-  MenuItem,
-} from "@mui/material";
-import { DatePicker } from "@mui/x-date-pickers";
-
-// Icons
-import RestartAltIcon from "@mui/icons-material/RestartAlt";
-import SearchIcon from "@mui/icons-material/Search";
-import VisibilityIcon from "@mui/icons-material/Visibility";
-import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
-import DeleteSweepIcon from "@mui/icons-material/DeleteSweep";
-import AccountBalanceIcon from "@mui/icons-material/AccountBalance";
-import DateRangeIcon from "@mui/icons-material/DateRange";
-import CalendarMonthIcon from "@mui/icons-material/CalendarMonth";
-import ReceiptLongIcon from "@mui/icons-material/ReceiptLong";
-import { createFilterOptions } from "@mui/material/Autocomplete";
-
-import ManageSearchOutlinedIcon from "@mui/icons-material/ManageSearchOutlined";
-
-// Utilities & Hooks
-import { debounce } from "lodash";
-import useApi from "../../../hooks/useApi";
-import CustomChip from "../../../utils/CustomChip";
-import dayjs from "dayjs";
-import {
-  calculateQuickFilterDates,
-  getAvailableFilters,
-} from "../../../utils/CommonUtilities";
-
-const LedgerForm = ({
-  filters,
-  filtersExpanded,
-  searchPerformed,
-  onToggleFilters,
-  onFilterChange,
-  onReset,
-  onFetch,
-  user,
-  circles,
-  currencies,
-  sourceOptions,
-  FOREIGN_CIRCLE_CODE,
-  CIRCLE_GROUPS,
-  minLimit,
-  maxLimit,
-  fetchLoading,
-}) => {
-  const { callApi } = useApi();
-  const filter = createFilterOptions();
-
-  // Search States
-  const [branchSearch, setBranchSearch] = useState(null);
-  const [branches, setBranches] = useState([]);
-  const [cgls, setCgls] = useState([]);
-  const [loading, setLoading] = useState({ branch: false, cgl: false });
-  const req = { branch: true, cgl: true };
-
-  // Dynamic Tray State: "NONE", "BRANCHES", "CURRENCIES"
-  const [activeTray, setActiveTray] = useState("NONE");
-
-  // Validation States
-  const [fromDateError, setFromDateError] = useState(null);
-  const [toDateError, setToDateError] = useState(null);
-  const [quickFilter, setQuickFilter] = useState("custom");
-
-  // Conditional Rendering Booleans
-
-  const hasWholeBank = user?.roleAccess === "W";
-  const isCircleVisible = !!hasWholeBank;
-  const isBranchVisible = user?.roleAccess !== "B";
-
-  const hasSelectedBranches =
-    !filters.branches?.includes("ALL") && filters.branches?.length > 0;
-
-  const hasSelectedCurrencies =
-    !filters.currencies?.includes("ALL") && filters.currencies?.length > 0;
-
-  // Auto-close tray if its list becomes empty
-  useEffect(() => {
-    if (activeTray === "BRANCHES" && !hasSelectedBranches)
-      setActiveTray("NONE");
-    if (activeTray === "CURRENCIES" && !hasSelectedCurrencies)
-      setActiveTray("NONE");
-  }, [activeTray, hasSelectedBranches, hasSelectedCurrencies]);
-
-  // ================= DYNAMIC DATE FILTERS =================
-  const baseDate = maxLimit?.isValid?.() ? maxLimit : dayjs();
-
-  const availableFilters = useMemo(() => {
-    return getAvailableFilters(baseDate, minLimit);
-  }, [minLimit, baseDate]);
-
-  const handleQuickFilter = (e) => {
-    const option = e.target.value;
-    setQuickFilter(option);
-
-    if (option === "custom") return;
-
-    const { newStart, newEnd } = calculateQuickFilterDates(
-      option,
-      baseDate,
-      minLimit,
-    );
-
-    onFilterChange("fromDate", newStart);
-    onFilterChange("toDate", newEnd);
-  };
-
-  // ================= CENTRALIZED DATE VALIDATION =================
-  useEffect(() => {
-    let fromErr = null;
-    let toErr = null;
-
-    const start = filters?.fromDate;
-    const end = filters?.toDate;
-
-    // 1. Validate From Date
-    if (start) {
-      if (!start.isValid?.()) fromErr = "invalidDate";
-      else if (minLimit?.isValid?.() && start.isBefore(minLimit, "day"))
-        fromErr = "minDate";
-      else if (maxLimit?.isValid?.() && start.isAfter(maxLimit, "day"))
-        fromErr = "maxDate";
-    }
-
-    // 2. Validate To Date
-    if (end) {
-      if (!end.isValid?.()) toErr = "invalidDate";
-      else if (minLimit?.isValid?.() && end.isBefore(minLimit, "day"))
-        toErr = "minDate";
-      else if (maxLimit?.isValid?.() && end.isAfter(maxLimit, "day"))
-        toErr = "afterEtlDate";
-    }
-
-    // 3. Cross-field Validation
-    if (start?.isValid?.() && end?.isValid?.() && !fromErr && !toErr) {
-      if (start.isAfter(end, "day")) {
-        fromErr = "fromGreaterThanTo";
-      } else if (end.isAfter(start.clone().add(1, "year"), "day")) {
-        toErr = "rangeExceeds12Months";
-      }
-    }
-
-    setFromDateError(fromErr);
-    setToDateError(toErr);
-  }, [filters?.fromDate, filters?.toDate, minLimit, maxLimit]);
-
-  // ================= API & SEARCH LOGIC =================
-  const searchLogic = useCallback(
-    async (type, term) => {
-      if (!term || term.length < 3) return;
-      try {
-        setLoading((p) => ({ ...p, [type]: true }));
-        let cp = "";
-
-        if (hasWholeBank) {
-          if (
-            filters.circle !== CIRCLE_GROUPS.ALL &&
-            filters.circle !== CIRCLE_GROUPS.DOMESTIC &&
-            filters.circle !== CIRCLE_GROUPS.FOREIGN
-          ) {
-            cp = `&circleCode=${filters.circle}`;
-          } else if (filters.circle === CIRCLE_GROUPS.FOREIGN) {
-            cp = `&circleCode=${FOREIGN_CIRCLE_CODE}`;
-          } else if (filters.circle === CIRCLE_GROUPS.DOMESTIC) {
-            cp = `&circleCode=${CIRCLE_GROUPS.DOMESTIC}`;
-          } else {
-            cp = `&circleCode=${CIRCLE_GROUPS.ALL}`;
-          }
-        } else if (!hasWholeBank) {
-          cp = `&circleCode=${user.circleCode}`;
-        }
-
-        const url =
-          type === "branch"
-            ? `/CM/common-master/branches-code-name-only?q=${encodeURIComponent(
-                term,
-              )}${cp}`
-            : `/CM/common-master/cgl-code-description-only?q=${encodeURIComponent(
-                term,
-              )}`;
-
-        const res = await callApi(url, null, "GET");
-        if (res?.data) {
-          const opts = res.data.map((i) =>
-            type === "branch"
-              ? `${i.code}-${i.name}`
-              : `${i.cglNumber} - ${i.description}`,
-          );
-          type === "branch" ? setBranches(opts) : setCgls(opts);
-        }
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setLoading((p) => ({ ...p, [type]: false }));
-      }
-    },
-    [
-      hasWholeBank,
-      callApi,
-      filters.circle,
-      CIRCLE_GROUPS.ALL,
-      CIRCLE_GROUPS.DOMESTIC,
-      CIRCLE_GROUPS.FOREIGN,
-      FOREIGN_CIRCLE_CODE,
-      user.circleCode,
-    ],
-  );
-
-  const fetchSearchData = useMemo(
-    () => debounce((t, v) => searchLogic(t, v), 300),
-    [searchLogic],
-  );
-  useEffect(() => () => fetchSearchData.cancel(), [fetchSearchData]);
-
-  // ================= HANDLERS =================
-  const handleBranchChange = (val) => {
-    const clickedAll = val.includes("ALL") && !filters.branches.includes("ALL");
-    const isEmpty = val.length === 0;
-
-    if (clickedAll || isEmpty) {
-      onFilterChange("branches", ["ALL"]);
-      if (activeTray === "BRANCHES") setActiveTray("NONE");
-      return;
-    }
-    const valWithoutAll = val.filter((v) => v !== "ALL");
-    onFilterChange("branches", valWithoutAll);
-  };
-
-  const removeBranch = (branchToRemove) => {
-    const updated = filters.branches.filter((b) => b !== branchToRemove);
-    if (updated.length === 0) {
-      onFilterChange("branches", ["ALL"]);
-      setActiveTray("NONE");
-    } else {
-      onFilterChange("branches", updated);
-    }
-  };
-
-  const removeCurrency = (currencyToRemove) => {
-    const updated = filters.currencies.filter((c) => c !== currencyToRemove);
-    if (updated.length === 0) {
-      onFilterChange("currencies", ["ALL"]);
-      setActiveTray("NONE");
-    } else {
-      onFilterChange("currencies", updated);
-    }
-  };
-
-  const handleCircleChange = (value) => {
-    onFilterChange("branches", ["ALL"]);
-    setBranches([]);
-    if (activeTray === "BRANCHES") setActiveTray("NONE");
-    onFilterChange("circle", value?.value || null);
-  };
-
-  const handleLocalReset = () => {
-    setQuickFilter("custom");
-    setFromDateError(null);
-    setToDateError(null);
-    setActiveTray("NONE");
-    onReset();
-  };
-
-  // ================= HELPERS =================
-  const SectionHeader = ({ icon, title }) => (
-    <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 2 }}>
-      <Box
-        sx={{
-          p: 0.5,
-          bgcolor: "primary.main",
-          borderRadius: 1,
-          color: "white",
-          display: "flex",
-        }}
-      >
-        {icon}
-      </Box>
-      <Typography
-        variant="subtitle2"
-        sx={{ fontWeight: 800, color: "text.primary", letterSpacing: 1 }}
-      >
-        {title}
-      </Typography>
-    </Stack>
-  );
-
-  const getDateErrorMessage = (field, error) => {
-    switch (error) {
-      case "invalidDate":
-        return `Please enter a valid ${field}`;
-      case "minDate":
-        return `${field} cannot be earlier than ${minLimit?.format(
-          "DD-MM-YYYY",
-        )}`;
-      case "maxDate":
-        return `${field} cannot exceed ${maxLimit?.format("DD-MM-YYYY")}`;
-      case "fromGreaterThanTo":
-        return "From Date cannot be greater than To Date";
-      case "toLessThanFrom":
-        return "To Date cannot be less than From Date";
-      case "rangeExceeds12Months":
-        return "Date range cannot exceed 12 months";
-      case "afterEtlDate":
-        return `To Date cannot exceed Fincore ETL Date ${maxLimit?.format(
-          "DD-MM-YYYY",
-        )}`;
-      default:
-        return "";
-    }
-  };
-
-  const validationMessages = [
-    fromDateError && getDateErrorMessage("From Date", fromDateError),
-    toDateError && getDateErrorMessage("To Date", toDateError),
-  ].filter(Boolean);
-
-  // ================= DYNAMIC TRAY CONTENT =================
-  const trayTitle =
-    activeTray === "BRANCHES" ? "SELECTED BRANCHES" : "SELECTED CURRENCIES";
-  const trayItems =
-    activeTray === "BRANCHES" ? filters.branches : filters.currencies;
-  const trayRemoveHandler =
-    activeTray === "BRANCHES" ? removeBranch : removeCurrency;
-  const trayClearAllHandler = () => {
-    if (activeTray === "BRANCHES") onFilterChange("branches", ["ALL"]);
-    if (activeTray === "CURRENCIES") onFilterChange("currencies", ["ALL"]);
-    setActiveTray("NONE");
-  };
-
-  const handleInputChange = (e, value, reason) => {
-    onFilterChange("cgl", value);
-
-    if (reason === "input") {
-      if (value?.length >= 3) {
-        fetchSearchData("cgl", value);
-      }
-    } else if (reason === "blur") {
-      setCgls([]);
-    } else if (reason === "clear") {
-      setCgls([]);
-    }
-  };
-
-  // ================= UI =================
-  return (
-    <Box sx={{ position: "relative", mb: 2 }}>
-      <Card
-        sx={{
-          borderRadius: "24px",
-          boxShadow: "0 20px 50px rgba(0,0,0,0.1)",
-          border: "1px solid rgba(255,255,255,0.3)",
-        }}
-      >
-        <CardContent sx={{ p: 4 }}>
-          <Stack
-            direction="row"
-            justifyContent="space-between"
-            sx={{ mb: 1.5 }}
-          >
-            <Box>
-              <Typography variant="h4" sx={{ fontWeight: 900 }}>
-                Ledger Explorer
-              </Typography>
-              <Typography variant="body2" color="text.secondary">
-                Hierarchical data filtering & enquiry
-              </Typography>
-            </Box>
-            {searchPerformed &&(
-             <Button
-              variant="contained"
-              size="small"
-              startIcon={<ManageSearchOutlinedIcon/>}
-              onClick={onToggleFilters}
-              sx={{
-                textTransform: "none",
-                    borderRadius: "8px",
-                    fontWeight: 600,
-                    minWidth: {
-                      xs: "100%",
-                      sm: "140px",
-                    },
-                    width: {
-                      xs: "100%",
-                      sm: "auto",
-                    },
-                    height: {
-                      xs: 38,
-                      sm: 32,
-                    },
-                    px: 1.5,
-                    fontSize: {
-                      xs: "0.8rem",
-                      sm: "0.82rem",
-                    },
-              }}>
-              {filtersExpanded ? "Hide Filters" : "Edit Filters"}
-            </Button>
-            )}
-          </Stack>
-
-          {/* Selected filter summary after search */}
-          {searchPerformed && !filtersExpanded && (
-            <Stack
-              direction="row"
-              spacing={1}
-              useFlexGap
-              flexWrap="wrap"
-              sx={{ mb: 1.5 }}
-            >
-              {filters.branches?.length > 0 && (
-                <Chip
-                  size="small"
-                  label={`Branch: ${
-                    filters.branches.includes("ALL")
-                      ? "All Branches"
-                      : filters.branches.join(", ")
-                  }`}
-                  variant="outlined"
-                />
-              )}
-
-              {filters.circle && (
-                <Chip
-                  size="small"
-                  label={`Circle: ${filters.circle}`}
-                  variant="outlined"
-                />
-              )}
-
-              {filters.cgl && (
-                <Chip
-                  size="small"
-                  label={`CGL: ${filters.cgl}`}
-                  variant="outlined"
-                />
-              )}
-
-              {filters.currencies?.length > 0 && (
-                <Chip
-                  size="small"
-                  label={`Currency: ${
-                    filters.currencies.includes("ALL")
-                      ? "All Currencies"
-                      : filters.currencies.join(", ")
-                  }`}
-                  variant="outlined"
-                />
-              )}
-
-              {filters.fromDate?.isValid?.() &&
-                filters.toDate?.isValid?.() && (
-                  <Chip
-                    size="small"
-                    label={`Date: ${filters.fromDate.format(
-                      "DD-MM-YYYY"
-                    )} - ${filters.toDate.format("DD-MM-YYYY")}`}
-                    variant="outlined"
-                  />
-                )}
-
-              {filters.sourceFlags?.length > 0 && (
-                <Chip
-                  size="small"
-                  label={`Transaction Type: ${
-                    filters.sourceFlags.length === sourceOptions.length
-                      ? "All Types"
-                      : filters.sourceFlags.map((item) => item.flagName).join(", ")
-                  }`}
-                  variant="outlined"
-                />
-              )}
-            </Stack>
-          )}
-        {filtersExpanded && (
-          <Grid container spacing={4}>
-            {/* 1. HIERARCHY ZONE */}
-            {(isCircleVisible || isBranchVisible) && (
-              <Grid size={{ xs: 12, md: 6 }}>
-                <Paper
-                  variant="outlined"
-                  sx={{
-                    p: 3,
-                    borderRadius: "20px",
-                    bgcolor: "rgba(0,0,0,0.01)",
-                    borderStyle: "dashed",
-                    position: "relative",
-                    height: "100%",
-                  }}
-                >
-                  <SectionHeader
-                    icon={<AccountBalanceIcon fontSize="small" />}
-                    title="Hierarchy"
-                  />
-                  <Grid container spacing={2}>
-                    {isCircleVisible && (
-                      <Grid
-                        size={{
-                          xs: 12,
-                          sm: isCircleVisible && filters.circle ? 6 : 12,
-                        }}
-                      >
-                        <Autocomplete
-                          size="small"
-                          autoHighlight
-                          options={[
-                            { value: CIRCLE_GROUPS.ALL, label: "All Circles" },
-                            {
-                              value: CIRCLE_GROUPS.DOMESTIC,
-                              label: "Domestic Circles",
-                            },
-                            {
-                              value: CIRCLE_GROUPS.FOREIGN,
-                              label: "Foreign Circles",
-                            },
-                            ...circles.map((c) => ({
-                              value: c.circleCode,
-                              label:
-                                c.circleCode === FOREIGN_CIRCLE_CODE
-                                  ? `${c.circleCode} - Foreign`
-                                  : `${c.circleCode} - ${c.circleName}`,
-                            })),
-                          ]}
-                          value={(() => {
-                            if (filters.circle === CIRCLE_GROUPS.ALL)
-                              return {
-                                value: CIRCLE_GROUPS.ALL,
-                                label: "All Circles",
-                              };
-                            if (filters.circle === CIRCLE_GROUPS.DOMESTIC)
-                              return {
-                                value: CIRCLE_GROUPS.DOMESTIC,
-                                label: "Domestic Circles",
-                              };
-                            if (filters.circle === CIRCLE_GROUPS.FOREIGN)
-                              return {
-                                value: CIRCLE_GROUPS.FOREIGN,
-                                label: "Foreign Circles",
-                              };
-
-                            const matched = circles.find(
-                              (c) => c.circleCode === filters.circle,
-                            );
-                            return matched
-                              ? {
-                                  value: matched.circleCode,
-                                  label:
-                                    matched.circleCode === FOREIGN_CIRCLE_CODE
-                                      ? `${matched.circleCode} - Foreign`
-                                      : `${matched.circleCode} - ${matched.circleName}`,
-                                }
-                              : null;
-                          })()}
-                          isOptionEqualToValue={(option, value) =>
-                            option?.value === value?.value
-                          }
-                          onChange={(_, value) => handleCircleChange(value)}
-                          renderInput={(params) => (
-                            <TextField
-                              {...params}
-                              sx={{ mt: 1 ,gap:0.5,
-                                "& .MuiAutocomplete-clearIndicator":{
-                                        marginRight:0.5,
-                                        mb:1,
-                                      },
-                                      
-                                "& .MuiAutocomplete-popupIndicator":{
-                                        mb:1,
-                                      }
-                              }}
-                              label="Select Circle"
-                              required
-                              variant="standard"
-                              inputProps={{
-                                ...params.inputProps,
-                                maxLength: 30,
-                              }}
-                            />
-                          )}
-                        />
-                      </Grid>
-                    )}
-                    {filters.circle && (
-                      <Grid
-                        size={{
-                          xs: 12,
-                          sm: isCircleVisible && filters.circle ? 6 : 12,
-                        }}
-                      >
-                        <Autocomplete
-                          multiple
-                          size="small"
-                          disableCloseOnSelect
-                          options={["ALL", ...branches]}
-                          loading={loading.branch}
-                          value={filters.branches}
-                          inputValue={branchSearch}
-                          onClose={(e, reason) => {
-                            if (reason === "blur") {
-                              setBranches([]);
-                              setBranchSearch("");
-                            }
-                          }}
-                          onInputChange={(event, newInputValue, reason) => {
-                            if (newInputValue.length > 30) return;
-                            setBranchSearch(newInputValue);
-
-                            if (
-                              reason === "input" &&
-                              newInputValue.length >= 3
-                            ) {
-                              fetchSearchData("branch", newInputValue);
-                            } else if (reason === "blur") {
-                              setBranches([]);
-                            }
-                          }}
-                          onChange={(_, val) => {
-                            handleBranchChange(val);
-                            setBranchSearch("");
-                          }}
-                          renderTags={() => null}
-                          renderOption={(props, option, { selected }) => (
-                            <li {...props} key={option}>
-                              <Checkbox
-                                size="small"
-                                style={{ marginRight: 8 }}
-                                checked={selected}
-                              />
-                              <Typography variant="body2">{option}</Typography>
-                            </li>
-                          )}
-                          renderInput={(p) => (
-                            <TextField
-                              {...p}
-                              label="Select Branches"
-                              variant="standard"
-                              required
-                              placeholder={"Enter atleast 3 digits..."}
-                              InputProps={{
-                                ...p.InputProps,
-                                maxLength: 30,
-                                endAdornment: (
-                                  <InputAdornment
-                                    position="end"
-                                    sx={{ 
-                                      mb: 0.5,
-                                      gap:0.5,
-                                      mr:0.5,
-
-                                      "& .MuiAutocomplete-clearIndicator":{
-                                        marginRight:0.5,
-                                      },
-                                     }}
-                                  >
-                                    <Stack
-                                      direction="row"
-                                      alignItems="center"
-                                      spacing={1}
-                                    >
-                                      <CustomChip
-                                        label={
-                                          filters.branches?.includes("ALL")
-                                            ? "All Branches"
-                                            : `${filters.branches?.length} Selected`
-                                        }
-                                        color={
-                                          filters.branches?.includes("ALL")
-                                            ? "default"
-                                            : "primary"
-                                        }
-                                        sx={{
-                                          fontWeight: 700,
-                                          fontSize: "0.7rem",
-                                        }}
-                                      />
-                                      {hasSelectedBranches && (
-                                        <IconButton
-                                          size="small"
-                                          onClick={() =>
-                                            setActiveTray((prev) =>
-                                              prev === "BRANCHES"
-                                                ? "NONE"
-                                                : "BRANCHES",
-                                            )
-                                          }
-                                          color={
-                                            activeTray === "BRANCHES"
-                                              ? "primary"
-                                              : "default"
-                                          }
-                                          sx={{
-                                            transition: "0.2s",
-                                            bgcolor:
-                                              activeTray === "BRANCHES"
-                                                ? "rgba(25, 118, 210, 0.08)"
-                                                : "transparent",
-                                          }}
-                                        >
-                                          {activeTray === "BRANCHES" ? (
-                                            <VisibilityOffIcon fontSize="small" />
-                                          ) : (
-                                            <VisibilityIcon fontSize="small" />
-                                          )}
-                                        </IconButton>
-                                      )}
-                                    </Stack>
-                                    {p.InputProps.endAdornment}
-                                  </InputAdornment>
-                                ),
-                              }}
-                            />
-                          )}
-                        />
-                      </Grid>
-                    )}
-                  </Grid>
-                </Paper>
-              </Grid>
-            )}
-
-            {/* 2. ACCOUNT ZONE */}
-            <Grid
-              size={{ xs: 12, md: isCircleVisible || isBranchVisible ? 6 : 12 }}
-            >
-              <Paper
-                variant="outlined"
-                sx={{
-                  p: 3,
-                  borderRadius: "20px",
-                  bgcolor: "rgba(0,0,0,0.01)",
-                  borderStyle: "dashed",
-                  position: "relative",
-                  height: "100%",
-                }}
-              >
-                <SectionHeader
-                  icon={<SearchIcon fontSize="small" />}
-                  title="Account Details"
-                />
-                <Grid container spacing={2}>
-                  <Grid size={{ xs: 12, sm: 6 }}>
-                    <Autocomplete
-                      forcePopupIcon={false}
-                      autoHighlight
-                      value={filters.cglValue || null}
-                      options={cgls}
-                      clearIcon={filters.cgl ? undefined : null}
-                      noOptionsText={
-                        filters.cgl && filters.cgl.length < 3
-                          ? "Please enter at least 3 characters"
-                          : "No Options"
-                      }
-                      inputValue={filters.cgl || ""}
-                      loading={!req.cgl && loading.cgl}
-                      onClose={(e, reason) => {
-                        if (reason === "blur") {
-                          setCgls([]);
-                        }
-                      }}
-                      onInputChange={(e, value, reason) => {
-                        handleInputChange(e, value, reason);
-                      }}
-                      onChange={(_, v) => onFilterChange("cglValue", v)}
-                      renderInput={(params) => (
-                        <TextField
-                          {...params}
-                          sx={{ mt: 0.7 , 
-                                "& .MuiAutocomplete-clearIndicator":{
-                                    mb:0.5,
-                                },}}
-                          label="CGL"
-                          required
-                          InputLabelProps={{ shrink: true }}
-                          placeholder={
-                            "Enter atleast 3 characters (eg. 9999999999)"
-                          }
-                          variant="standard"
-                          inputProps={{ ...params.inputProps, maxLength: 30 }}
-                        />
-                      )}
-                      loadingText="Searching Cgls..."
-                    />
-                  </Grid>
-
-                  {/* CURRENCY FIELD */}
-                  <Grid size={{ xs: 12, sm: 6 }}>
-                    <Autocomplete
-                      multiple
-                      size="small"
-                      disableCloseOnSelect
-                      options={currencies}
-                      value={
-                        filters.currencies?.includes("ALL")
-                          ? currencies
-                          : filters.currencies || []
-                      }
-                      onChange={(_, selectedOptions) => {
-                        const isSelectAllClicked =
-                          selectedOptions.includes("select-all");
-
-                        if (isSelectAllClicked) {
-                          const isAllCurrentlySelected =
-                            filters.currencies?.includes("ALL") ||
-                            (currencies.length > 0 &&
-                              filters.currencies?.length === currencies.length);
-
-                          if (isAllCurrentlySelected) {
-                            onFilterChange("currencies", []);
-                            if (activeTray === "CURRENCIES")
-                              setActiveTray("NONE");
-                          } else {
-                            onFilterChange("currencies", ["ALL"]);
-                            if (activeTray === "CURRENCIES")
-                              setActiveTray("NONE");
-                          }
-                        } else {
-                          if (selectedOptions.length === currencies.length) {
-                            onFilterChange("currencies", ["ALL"]);
-                            if (activeTray === "CURRENCIES")
-                              setActiveTray("NONE");
-                          } else {
-                            const valWithoutAll = selectedOptions.filter(
-                              (c) => c !== "ALL" && c !== "select-all",
-                            );
-                            onFilterChange("currencies", valWithoutAll);
-                            if (
-                              valWithoutAll.length === 0 &&
-                              activeTray === "CURRENCIES"
-                            )
-                              setActiveTray("NONE");
-                          }
-                        }
-                      }}
-                      filterOptions={(options) => ["select-all", ...options]}
-                      renderTags={() => null}
-                      renderOption={(props, option, { selected }) => {
-                        const isAllSelected =
-                          filters.currencies?.includes("ALL") ||
-                          (currencies.length > 0 &&
-                            filters.currencies?.length === currencies.length);
-
-                        const isChecked =
-                          option === "select-all"
-                            ? isAllSelected
-                            : filters.currencies?.includes("ALL")
-                              ? true
-                              : selected;
-
-                        return (
-                          <li {...props} key={option}>
-                            <Checkbox
-                              size="small"
-                              style={{ marginRight: 8 }}
-                              checked={isChecked}
-                            />
-                            <Typography
-                              variant="body2"
-                              sx={{
-                                fontWeight: option === "select-all" ? 700 : 400,
-                              }}
-                            >
-                              {option === "select-all"
-                                ? "All Currencies"
-                                : option}
-                            </Typography>
-                          </li>
-                        );
-                      }}
-                      renderInput={(p) => {
-                        const isAll =
-                          filters.currencies?.includes("ALL") ||
-                          (currencies.length > 0 &&
-                            filters.currencies?.length === currencies.length);
-                        return (
-                          <TextField
-                            {...p}
-                            label="Currency"
-                            required
-                            variant="standard"
-                            InputProps={{
-                              ...p.InputProps,
-                              maxLength: 30,
-                              endAdornment: (
-                                <InputAdornment position="end" sx={{ mb: 0.5,
-                                      gap:0.5,
-                                      mr:0.5,
-
-                                      "& .MuiAutocomplete-clearIndicator":{
-                                        marginRight:0.5,
-                                      }, }}>
-                                  <Stack
-                                    direction="row"
-                                    alignItems="center"
-                                    spacing={1}
-                                  >
-                                    <CustomChip
-                                      label={
-                                        isAll
-                                          ? "All Currencies"
-                                          : `${filters.currencies?.length} Selected`
-                                      }
-                                      color={isAll ? "default" : "primary"}
-                                      sx={{
-                                        fontWeight: 700,
-                                        fontSize: "0.7rem",
-                                      }}
-                                    />
-                                    {!isAll &&
-                                      filters.currencies?.length > 0 && (
-                                        <IconButton
-                                          size="small"
-                                          onClick={() =>
-                                            setActiveTray((prev) =>
-                                              prev === "CURRENCIES"
-                                                ? "NONE"
-                                                : "CURRENCIES",
-                                            )
-                                          }
-                                          color={
-                                            activeTray === "CURRENCIES"
-                                              ? "primary"
-                                              : "default"
-                                          }
-                                          sx={{
-                                            transition: "0.2s",
-                                            bgcolor:
-                                              activeTray === "CURRENCIES"
-                                                ? "rgba(25, 118, 210, 0.08)"
-                                                : "transparent",
-                                          }}
-                                        >
-                                          {activeTray === "CURRENCIES" ? (
-                                            <VisibilityOffIcon fontSize="small" />
-                                          ) : (
-                                            <VisibilityIcon fontSize="small" />
-                                          )}
-                                        </IconButton>
-                                      )}
-                                  </Stack>
-                                  {p.InputProps.endAdornment}
-                                </InputAdornment>
-                              ),
-                            }}
-                          />
-                        );
-                      }}
-                    />
-                  </Grid>
-                </Grid>
-              </Paper>
-            </Grid>
-
-            {/* SHARED DYNAMIC TRAY */}
-            {activeTray !== "NONE" && (
-              <Grid size={{ xs: 12 }}>
-                <Collapse in={activeTray !== "NONE"}>
-                  <Paper
-                    variant="outlined"
-                    sx={{
-                      borderRadius: "12px",
-                      bgcolor: "#fff",
-                      border: "1px solid #e0e6ed",
-                      overflow: "hidden",
-                      boxShadow: "0 4px 20px rgba(0,0,0,0.05)",
-                    }}
-                  >
-                    <Stack
-                      direction="row"
-                      justifyContent="space-between"
-                      alignItems="center"
-                      sx={{
-                        p: 1.5,
-                        borderBottom: "1px solid #f0f0f0",
-                        bgcolor: "rgba(25, 118, 210, 0.02)",
-                      }}
-                    >
-                      <Stack direction="row" spacing={1} alignItems="center">
-                        <Typography
-                          variant="caption"
-                          sx={{
-                            fontWeight: 800,
-                            color: "primary.main",
-                            letterSpacing: 1,
-                          }}
-                        >
-                          {trayTitle}
-                        </Typography>
-                        <CustomChip
-                          label={trayItems?.length || 0}
-                          color="primary"
-                          sx={{ height: 20 }}
-                        />
-                      </Stack>
-                      <Stack direction="row" spacing={1}>
-                        <Button
-                          size="small"
-                          color="error"
-                          variant="text"
-                          startIcon={<DeleteSweepIcon />}
-                          onClick={trayClearAllHandler}
-                          sx={{
-                            p: 0.5,
-                            fontWeight: 700,
-                            "&:hover": {
-                              color: "white",
-                              background: "#9f0400",
-                            },
-                          }}
-                        >
-                          Clear All
-                        </Button>
-                        <IconButton
-                          size="small"
-                          onClick={() => setActiveTray("NONE")}
-                          sx={{ color: "text.secondary" }}
-                        >
-                          <VisibilityOffIcon fontSize="small" />
-                        </IconButton>
-                      </Stack>
-                    </Stack>
-                    <Box
-                      sx={{
-                        p: 1.5,
-                        maxHeight: "180px",
-                        overflowY: "auto",
-                        display: "flex",
-                        flexWrap: "wrap",
-                        gap: 1,
-                        "&::-webkit-scrollbar": { width: "6px" },
-                        "&::-webkit-scrollbar-track": { background: "#f1f1f1" },
-                        "&::-webkit-scrollbar-thumb": {
-                          background: "#ccc",
-                          borderRadius: "10px",
-                        },
-                      }}
-                    >
-                      {trayItems?.map((item) => (
-                        <Chip
-                          key={item}
-                          label={item}
-                          color="primary"
-                          variant="outlined"
-                          onDelete={() => trayRemoveHandler(item)}
-                          sx={{
-                            borderRadius: "8px",
-                            bgcolor: "white",
-                            fontWeight: 500,
-                            "& .MuiChip-deleteIcon": {
-                              transition: "0.2s",
-                              "&:hover": {
-                                transform: "scale(1.2)",
-                              },
-                            },
-                            "&:hover": {
-                              bgcolor: "#f5f9ff",
-                              borderColor: "primary.main",
-                            },
-                          }}
-                        />
-                      ))}
-                    </Box>
-                  </Paper>
-                </Collapse>
-              </Grid>
-            )}
-
-            {/* 3. TIMELINE & FLAGS ZONE */}
-            <Grid size={{ xs: 12 }}>
-              <Paper
-                sx={{
-                  p: 2.5,
-                  borderRadius: "20px",
-                  background: "#58469f",
-                  color: "white",
-                }}
-              >
-                <Grid container spacing={3} alignItems="flex-end">
-                  {/* Quick Filters */}
-                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-                    <Stack spacing={1}>
-                      <Stack direction="row" spacing={1} alignItems="center">
-                        <CalendarMonthIcon fontSize="small" />
-                        <Typography sx={{ fontWeight: 700 }}>
-                          Date Range
-                        </Typography>
-                      </Stack>
-                      <TextField
-                        select
-                        size="small"
-                        value={quickFilter}
-                        onChange={handleQuickFilter}
-                        fullWidth
-                        sx={{ bgcolor: "white", borderRadius: 1 }}
-                      >
-                        {availableFilters.map((opt) => (
-                          <MenuItem key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </MenuItem>
-                        ))}
-                      </TextField>
-                    </Stack>
-                  </Grid>
-
-                  {/* From Date */}
-                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-                    <Stack spacing={1}>
-                      <Stack direction="row" spacing={1} alignItems="center">
-                        <DateRangeIcon fontSize="small" />
-                        <Typography sx={{ fontWeight: 700 }}>
-                          From Date *
-                        </Typography>
-                      </Stack>
-                      <DatePicker
-                        value={filters.fromDate}
-                        format="DD-MM-YYYY"
-                        minDate={minLimit}
-                        maxDate={maxLimit}
-                        views={["year", "month", "day"]}
-                        disableHighlightToday
-                        onChange={(value) => {
-                          onFilterChange("fromDate", value);
-                          setQuickFilter("custom");
-                        }}
-                        slotProps={{
-                          textField: {
-                            size: "small",
-                            fullWidth: true,
-                            placeholder: "DD-MM-YYYY",
-                            error: !!fromDateError,
-                            sx: {
-                              bgcolor: "white",
-                              borderRadius: 1,
-                              "& .MuiPickersInputBase-sectionsContainer": {
-                                opacity: "1",
-                              },
-                            },
-                          },
-                        }}
-                      />
-                    </Stack>
-                  </Grid>
-
-                  {/* To Date */}
-                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-                    <Stack spacing={1}>
-                      <Stack direction="row" spacing={1} alignItems="center">
-                        <DateRangeIcon fontSize="small" />
-                        <Typography sx={{ fontWeight: 700 }}>
-                          To Date *
-                        </Typography>
-                      </Stack>
-                      <DatePicker
-                        value={filters.toDate}
-                        format="DD-MM-YYYY"
-                        minDate={filters?.fromDate || minLimit}
-                        maxDate={maxLimit}
-                        disableHighlightToday
-                        views={["year", "month", "day"]}
-                        disabled={!filters.fromDate}
-                        onChange={(value) => {
-                          onFilterChange("toDate", value);
-                          setQuickFilter("custom");
-                        }}
-                        slotProps={{
-                          textField: {
-                            size: "small",
-                            fullWidth: true,
-                            placeholder: "DD-MM-YYYY",
-                            error: !!toDateError,
-                            sx: {
-                              bgcolor: "white",
-                              borderRadius: 1,
-                              "& .MuiPickersInputBase-sectionsContainer": {
-                                opacity: "1",
-                              },
-                            },
-                          },
-                        }}
-                      />
-                    </Stack>
-                  </Grid>
-
-                  {/* Transaction Type */}
-                  <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-                    <Stack spacing={1}>
-                      <Stack direction="row" spacing={1} alignItems="center">
-                        <ReceiptLongIcon fontSize="small" />
-                        <Typography sx={{ fontWeight: 700 }}>
-                          Transaction Type *
-                        </Typography>
-                      </Stack>
-                      <Autocomplete
-                        multiple
-                        size="small"
-                        autoHighlight
-                        disableCloseOnSelect
-                        options={sourceOptions}
-                        value={filters.sourceFlags}
-                        getOptionLabel={(o) => o.flagName || ""}
-                        isOptionEqualToValue={(option, value) =>
-                          option.flagId === value.flagId
-                        }
-                        onChange={(_, selectedOptions) => {
-                          const isSelectAllClicked = selectedOptions.some(
-                            (option) => option.flagId === "select-all",
-                          );
-                          if (isSelectAllClicked) {
-                            if (
-                              filters.sourceFlags.length ===
-                              sourceOptions.length
-                            ) {
-                              onFilterChange("sourceFlags", []);
-                            } else {
-                              onFilterChange("sourceFlags", sourceOptions);
-                            }
-                          } else {
-                            onFilterChange("sourceFlags", selectedOptions);
-                          }
-                        }}
-                        filterOptions={(options, params) => {
-                          const filtered = filter(options, params);
-
-                          if (params.inputValue) {
-                            return filtered;
-                          }
-
-                          return [
-                            { flagId: "select-all", flagName: "Select All" },
-                            ...filtered,
-                          ];
-                        }}
-                        renderTags={(v) => (
-                          <CustomChip
-                            label={
-                              v.length === sourceOptions.length
-                                ? "All Types"
-                                : `${v.length} Types`
-                            }
-                            color="default"
-                            sx={{ bgcolor: "white" }}
-                          />
-                        )}
-                        renderOption={(props, option, { selected }) => {
-                          const isAllSelected =
-                            filters.sourceFlags.length === sourceOptions.length;
-                          const isChecked =
-                            option.flagId === "select-all"
-                              ? isAllSelected
-                              : selected;
-                          return (
-                            <li {...props} key={option.flagId}>
-                              <Checkbox
-                                size="small"
-                                style={{ marginRight: 8 }}
-                                checked={isChecked}
-                              />
-                              <Typography
-                                variant="body2"
-                                sx={{
-                                  fontWeight:
-                                    option.flagId === "select-all" ? 700 : 400,
-                                }}
-                              >
-                                {option.flagName}
-                              </Typography>
-                            </li>
-                          );
-                        }}
-                        renderInput={(p) => (
-                          <TextField
-                            {...p}
-                            placeholder="Transaction Types"
-                            sx={{
-                              bgcolor: "white",
-                              borderRadius: 1,
-                              "& .MuiOutlinedInput-root": { borderRadius: 1 },
-                                      gap:0.5,
-                                      mr:0.5,
-
-                                      "& .MuiAutocomplete-clearIndicator":{
-                                        marginRight:0.5,
-                                      },
-                            }}
-                            inputProps={{ ...p.inputProps, maxLength: 30 }}
-                          />
-                        )}
-                      />
-                    </Stack>
-                  </Grid>
-                </Grid>
-              </Paper>
-            </Grid>
-          </Grid>
-        )}
-
-          {/* Validation Messages Bottom Block */}
-          <Grid size={{ xs: 12 }}>
-            {validationMessages.length > 0 && (
-              <Paper
-                sx={{
-                  mt: 2,
-                  p: 1.5,
-                  borderRadius: 2,
-                  border: "1px solid",
-                  borderColor: "#ff4d4f",
-                  bgcolor: "#fff1f0",
-                }}
-              >
-                <Stack spacing={0.5}>
-                  {validationMessages.map((msg, index) => (
-                    <Typography
-                      key={index}
-                      variant="body2"
-                      sx={{ color: "#d32f2f", fontWeight: 600 }}
-                    >
-                      • {msg}
-                    </Typography>
-                  ))}
-                </Stack>
-              </Paper>
-            )} 
-          </Grid>
-
-          {/* Action Buttons */}
-          {filtersExpanded && (
-          <Box
-            sx={{
-              mt: 2,
-              position: "sticky",
-              bottom: 12,
-              zIndex: 20,
-              display: "flex",
-              justifyContent: "flex-end",
-              gap: 2,
-            }}
-          >
-            <Button
-              variant="outlined"
-              startIcon={<RestartAltIcon />}
-              onClick={handleLocalReset}
-              sx={{ borderRadius: 2, textTransform: "none", fontWeight: 700, 
-              "&:hover":
-                {
-                  color:"#fff",
-                }, }}
-            >
-              Reset
-            </Button>
-            <Button
-              variant="contained"
-              startIcon={<SearchIcon />}
-              onClick={onFetch}
-              disabled={
-                !filters.circle ||
-                !filters.cgl ||
-                !filters.fromDate ||
-                !filters.toDate ||
-                fromDateError !== null ||
-                toDateError !== null ||
-                !filters.currencies?.length
-              }
-              loading={fetchLoading}
-              sx={{
-                borderRadius: 2,
-                px: 4,
-                textTransform: "none",
-                fontWeight: 800,
-              }}
-            >
-              Search
-            </Button>
-          </Box>
-          )}
-        </CardContent>
-      </Card>
-    </Box>
-  );
-};
-
-export default LedgerForm;
-import React, { useState, useCallback, useEffect, useMemo } from "react";
-import { useSelector } from "react-redux";
-import { Box } from "@mui/material";
-import { LocalizationProvider } from "@mui/x-date-pickers";
-import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
-import dayjs from "dayjs";
-import debounce from "lodash/debounce";
-import LedgerForm from "./components/LedgerForm";
-import LedgerDataGrid from "./components/LedgerDataGrid";
-import useApi from "../../hooks/useApi";
-import useCustomSnackbar from "../../utils/useCustomSnackbar";
-import downloadFile from "../../utils/DownloadUtils";
-
-const DEFAULT_PAGE_SIZE = 20;
-const FOREIGN_CIRCLE_CODE = "021";
-
-const CIRCLE_GROUPS = {
-  ALL: "ALL",
-  DOMESTIC: "DOMESTIC",
-  FOREIGN: "FOREIGN",
-};
-
-const LedgerWiseEnquiry = () => {
-  const { callApi } = useApi();
-  const showSnackBar = useCustomSnackbar();
-  const user = useSelector((state) => state.auth.user);
-  const menu = useSelector((state) => state.menus.selectedMenuItem);
-
-  const MIN_ALLOWED_DATE = dayjs("2026-03-31");
-  const DATE_FORMAT = "DD/MM/YYYY";
-
-  const hasWholeBank = user?.roleAccess === "W";
-  const hasCircle = user?.roleAccess === "C";
-  const isCircleUser = user?.roleAccess === "C";
-
-  const [circles, setCircles] = useState([]);
-  const [initialState, setInitialState] = useState({
-    level: "BRANCH",
-    circle: "ALL",
-    branches: ["ALL"],
-    currencies: ["ALL"], // FIXED: Initialized as Array
-    sourceFlags: [],
-    cgl: "",
-    fromDate: null,
-    toDate: null,
-  });
-  const [currencies, setCurrencies] = useState([]);
-  const [sourceOptions, setSourceOptions] = useState([]);
-  const [etlDate, setEtlDate] = useState(null);
-
-  const [rows, setRows] = useState(null);
-  const [rowCount, setRowCount] = useState(0);
-
-  const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(false);
-
-  const [filtersExpanded, setFiltersExpanded] = useState(true);
-
-  const [paginationModel, setPaginationModel] = useState({
-    page: 0,
-    pageSize: DEFAULT_PAGE_SIZE,
-  });
-
-  const [sortModel, setSortModel] = useState([
-    {
-      field: "transactionDate",
-      sort: "desc",
-    },
-  ]);
-
-  const [filterModel, setFilterModel] = useState({
-    items: [],
-  });
-
-  /* INITIAL FILTERS */
-  const initialDetails = useMemo(() => {
-    return {
-      level: hasWholeBank ? "BANK" : isCircleUser ? "CIRCLE" : "BRANCH",
-      circle: hasWholeBank ? "ALL" : user?.circleCode,
-      branches:
-        user?.roleAccess === "B"
-          ? [`${user?.branch}-${user?.branchName}`]
-          : ["ALL"],
-
-      currencies: ["ALL"], // FIXED: Initialized as Array
-      sourceFlags: sourceOptions || [],
-      cgl: "",
-      fromDate: null,
-      toDate: null,
-    };
-  }, [
-    hasWholeBank,
-    isCircleUser,
-    user?.circleCode,
-    user?.roleAccess,
-    user?.branch,
-    user?.branchName,
-    sourceOptions,
-  ]);
-
-  useEffect(() => {
-    setInitialState(initialDetails);
-    setFilters(initialDetails);
-  }, [initialDetails]);
-
-  const [filters, setFilters] = useState(initialState);
-  const [searchQuery, setSearchQuery] = useState(null);
-
-  /* FETCH MASTERS */
-  const fetchMasters = useCallback(async () => {
-    try {
-      const [dateRes, currRes, flagRes] = await Promise.all([
-        callApi("/PS/file/fincore-date", {}, "GET"),
-        callApi("/CM/common-master/currency-code-name-only", null, "GET"),
-        callApi("/CM/common-master/source-flag", null, "GET"),
-      ]);
-
-      /* ETL DATE */
-      if (dateRes?.data?.userDate) {
-        setEtlDate(dayjs(dateRes.data.userDate, "YYYY-MM-DD"));
-      }
-
-      /* CURRENCIES */
-      const formattedCurrencies =
-        currRes?.data?.map((c) => `${c.currencyCode} - ${c.currencyName}`) ||
-        [];
-
-      const sortedCurrencies = formattedCurrencies.sort((a, b) => {
-        const aCode = a.split(" ")[0];
-        const bCode = b.split(" ")[0];
-
-        // INR always on top
-        if (aCode === "INR") return -1;
-        if (bCode === "INR") return 1;
-
-        // Remaining alphabetical
-        return a.localeCompare(b);
-      });
-
-      setCurrencies(sortedCurrencies);
-
-      /* SOURCE FLAGS */
-      if (flagRes?.data) {
-        setSourceOptions(flagRes.data);
-        setFilters((prev) => ({
-          ...prev,
-          sourceFlags: flagRes.data,
-        }));
-      }
-
-      /* CIRCLES */
-      if (hasWholeBank) {
-        const circleRes = await callApi(
-          "/CM/common-master/circle-codes",
-          null,
-          "GET",
-        );
-        setCircles(circleRes?.data || []);
-      }
-    } catch (error) {
-      console.error(error);
-      showSnackBar(
-        "Failed to load master configuration, Something went wrong Kindly try again after sometime",
-        "error",
-      );
-    }
-  }, [callApi, hasWholeBank, showSnackBar]);
-
-  useEffect(() => {
-    fetchMasters();
-  }, [fetchMasters]);
-
-  /* FILTERED SOURCE OPTIONS */
-  const selectedSourceOptions = useMemo(() => {
-    if (!filters?.sourceFlags?.length) {
-      return sourceOptions;
-    }
-    const selectedIds = new Set(filters.sourceFlags.map((f) => f.flagId));
-    return sourceOptions.filter((option) => selectedIds.has(option.flagId));
-  }, [filters.sourceFlags, sourceOptions]);
-
-  /* BRANCH OPTIONS */
-  const selectedBranchOptions = useMemo(() => {
-    if (!filters.branches?.length || filters.branches.includes("ALL")) {
-      return [];
-    }
-    return filters.branches.map((branch) => ({
-      value: branch.split("-")[0],
-      label: branch,
-    }));
-  }, [filters.branches]);
-
-  /* CIRCLE OPTIONS */
-  const selectedCircleOptions = useMemo(() => {
-    const formattedCircles = circles.map((circle) => ({
-      value: circle.circleCode,
-      label:
-        circle.circleCode === FOREIGN_CIRCLE_CODE
-          ? `${circle.circleCode} - Foreign`
-          : `${circle.circleCode} - ${circle.circleName}`,
-    }));
-
-    if (
-      filters.circle === CIRCLE_GROUPS.ALL ||
-      filters.circle === CIRCLE_GROUPS.DOMESTIC ||
-      filters.circle === CIRCLE_GROUPS.FOREIGN
-    ) {
-      return formattedCircles;
-    }
-
-    return formattedCircles.filter((circle) => circle.value === filters.circle);
-  }, [filters.circle, circles]);
-
-  /* CURRENCY OPTIONS */
-  const selectedCurrencyOptions = useMemo(() => {
-    // FIXED: safely handle arrays
-    if (!filters.currencies?.length || filters.currencies.includes("ALL")) {
-      return currencies.map((currency) => ({
-        value: currency.split(" (")[0],
-        label: currency,
-      }));
-    }
-    return filters.currencies.map((currency) => ({
-      value: currency.split(" (")[0],
-      label: currency,
-    }));
-  }, [filters.currencies, currencies]);
-
-  /* PAYLOAD */
-  const buildPayload = useCallback(() => {
-    if (!searchQuery) return null;
-
-    const gridFilters =
-      filterModel.items
-        ?.filter(
-          (item) =>
-            item.field &&
-            item.operator &&
-            item.value !== undefined &&
-            item.value !== null &&
-            item.value !== "",
-        )
-        .map((item) => ({
-          field: item.field,
-          operator: item.operator,
-          value: item.value,
-        })) || [];
-
-    return {
-      // Main Filters
-      circle: searchQuery.circle,
-      cgl: searchQuery.cgl.split(" - ")[0],
-      cglName: searchQuery.cgl.split(" - ")[1],
-
-      // FIXED: Safely map array to code-only array
-      currencies: searchQuery.currencies?.includes("ALL")
-        ? ["ALL"]
-        : searchQuery.currencies.map((c) => c.split(" (")[0]),
-
-      branches: searchQuery.branches.includes("ALL")
-        ? ["ALL"]
-        : searchQuery.branches.map((b) => b.split("-")[0]),
-
-      sourceFlags: searchQuery.sourceFlags?.map((f) => f.flagId) || [],
-      fromDate: dayjs(searchQuery.fromDate).format("DD/MM/YYYY"),
-      toDate: dayjs(searchQuery.toDate).format("DD/MM/YYYY"),
-
-      // Pagination
-      page: paginationModel.page,
-      size: paginationModel.pageSize,
-
-      // Sorting
-      sortField: sortModel?.[0]?.field || "transactionDate",
-      sortOrder: sortModel?.[0]?.sort || "desc",
-
-      // Grid Filters
-      gridFilters,
-    };
-  }, [searchQuery, paginationModel, sortModel, filterModel]);
-
-  /* FETCH ROWS */
-  const fetchRows = useCallback(async () => {
-    const payload = buildPayload();
-    if (!payload) return;
-    try {
-      setLoading(true);
-      console.log(payload);
-      const res = await callApi("/ES/ledger-enquiries/search", payload, "POST");
-      setRows(res?.data?.content || []);
-      setRowCount(res?.data?.page?.totalElements || 0);
-    } catch (error) {
-      console.error(error);
-      showSnackBar(error?.message || "Enquiry failed", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [callApi, buildPayload, showSnackBar]);
-
-  /* DEBOUNCED FETCH */
-  const debouncedFetch = useMemo(
-    () =>
-      debounce(() => {
-        fetchRows();
-      }, 300),
-    [fetchRows],
-  );
-
-  useEffect(() => {
-    if (!searchQuery) return;
-    debouncedFetch();
-    return () => {
-      debouncedFetch.cancel();
-    };
-  }, [paginationModel, sortModel, filterModel, searchQuery, debouncedFetch]);
-
-  const handleSearch = useCallback(() => {
-    const { cgl, fromDate, toDate } = filters;
-
-    if (!cgl || !fromDate || !toDate) {
-      showSnackBar("Please fill all required fields", "warning");
-      return;
-    }
-
-    if (!fromDate?.isValid?.() || !toDate?.isValid?.()) {
-      showSnackBar("Invalid date selected", "warning");
-      return;
-    }
-
-    if (fromDate.isBefore(MIN_ALLOWED_DATE, "day")) {
-      showSnackBar(
-        `From date cannot be earlier than ${MIN_ALLOWED_DATE.format(
-          DATE_FORMAT,
-        )}`,
-        "warning",
-      );
-      return;
-    }
-
-    if (toDate.isBefore(MIN_ALLOWED_DATE, "day")) {
-      showSnackBar(
-        `To date cannot be earlier than ${MIN_ALLOWED_DATE.format(
-          DATE_FORMAT,
-        )}`,
-        "warning",
-      );
-      return;
-    }
-
-    if (fromDate.isAfter(toDate, "day")) {
-      showSnackBar("From date cannot be greater than To date", "warning");
-      return;
-    }
-
-    if (toDate.isAfter(fromDate.add(1, "year"), "day")) {
-      showSnackBar("Date range cannot exceed 12 months", "warning");
-      return;
-    }
-
-    if (etlDate?.isValid?.() && toDate.isAfter(etlDate, "day")) {
-      showSnackBar(
-        `To date cannot exceed ETL date ${etlDate.format(DATE_FORMAT)}`,
-        "warning",
-      );
-      return;
-    }
-
-    setPaginationModel({
-      page: 0,
-      pageSize: paginationModel.pageSize,
-    });
-
-    setSortModel([
-      {
-        field: "transactionDate",
-        sort: "desc",
-      },
-    ]);
-
-    setFilterModel({
-      items: [],
-    });
-
-    setSearchQuery({
-      ...filters,
-    });
-    setFiltersExpanded(false);
-  }, [
-    filters,
-    etlDate,
-    MIN_ALLOWED_DATE,
-    DATE_FORMAT,
-    paginationModel.pageSize,
-    showSnackBar,
-  ]);
-
-  /* RESET */
-  const handleReset = useCallback(() => {
-    setFilters(initialState);
-    setSearchQuery(null);
-    setRows(null);
-    setRowCount(0);
-    setFiltersExpanded(true);
-    setPaginationModel({
-      page: 0,
-      pageSize: DEFAULT_PAGE_SIZE,
-    });
-    setSortModel([
-      {
-        field: "transactionDate",
-        sort: "desc",
-      },
-    ]);
-    setFilterModel({
-      items: [],
-    });
-  }, [initialState]);
-
-  /* EXPORT */
-  const handleExcelExport = useCallback(async () => {
-    const payload = { ...buildPayload(), menuId: menu.id };
-    if (!payload) return;
-    try {
-      setExporting(true);
-      console.log(payload);
-      const response = await callApi(
-        "/ES/ledger-enquiries/export-excel",
-        payload,
-        "POST",
-        "arraybuffer",
-      );
-      const fileName = `GL_Account_${searchQuery.cgl.split(" - ")[0]}`;
-      if (response?.byteLength) {
-        downloadFile(response, "excel", fileName);
-      } else {
-        showSnackBar(
-          "Failed to download, Something went wrong Kindly try again",
-          "error",
-        );
-      }
-    } catch (error) {
-      showSnackBar(
-        error?.message ||
-          "Failed to export, Something went wrong Kindly try again",
-        "error",
-      );
-    } finally {
-      setExporting(false);
-    }
-  }, [buildPayload, callApi, searchQuery, showSnackBar, menu.id]);
-
-  return (
-    <LocalizationProvider dateAdapter={AdapterDayjs}>
-      <Box
-        sx={{
-          p: 2.5,
-        }}
-      >
-        <LedgerForm
-          filters={filters}
-          filtersExpanded={filtersExpanded}
-          searchPerformed={!!searchQuery}
-          onToggleFilters={() => setFiltersExpanded((prev) => !prev)}
-          onFilterChange={(field, value) =>
-            setFilters((prev) => ({
-              ...prev,
-              [field]: value,
-            }))
-          }
-          onReset={handleReset}
-          onFetch={handleSearch}
-          permissions={{
-            hasWholeBank,
-            hasCircle,
-          }}
-          user={user}
-          circles={circles}
-          currencies={currencies}
-          sourceOptions={sourceOptions}
-          FOREIGN_CIRCLE_CODE={FOREIGN_CIRCLE_CODE}
-          CIRCLE_GROUPS={CIRCLE_GROUPS}
-          minLimit={MIN_ALLOWED_DATE}
-          maxLimit={etlDate || dayjs()}
-          fetchLoading={loading}
-        />
-
-        {rows && (
-          <LedgerDataGrid
-            rows={rows}
-            loading={loading}
-            rowCount={rowCount}
-            paginationModel={paginationModel}
-            setPaginationModel={setPaginationModel}
-            sortModel={sortModel}
-            setSortModel={setSortModel}
-            filterModel={filterModel}
-            setFilterModel={setFilterModel}
-            onExcelExport={handleExcelExport}
-            exporting={exporting}
-            selectedCurrency={searchQuery?.currencies || ["ALL"]}
-            selectedCircle={searchQuery?.circle || "ALL"}
-            sourceOptions={selectedSourceOptions}
-            branchOptions={selectedBranchOptions}
-            circleOptions={selectedCircleOptions}
-            currencyOptions={selectedCurrencyOptions}
-            searchPerformed={!!searchQuery}
-            selectedCgl={searchQuery?.cgl || ""}
-          />
-        )}
-      </Box>
-    </LocalizationProvider>
-  );
-};
-
-export default React.memo(LedgerWiseEnquiry);
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <!-- 4.1.1 -> 4.2.0: brings Spring Framework 7.1.0, Hibernate 7.4.15, Kafka 4.4.0,
+             Logback 1.6.6, commons-codec 1.22.1, json-smart 2.6.1 via dependency management -->
+        <version>4.2.0</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.tcs.fincore</groupId>
+    <artifactId>AsciiGenerationService</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <name>ascii-generation-service</name>
+    <description>Ascii Generation Service</description>
+
+    <properties>
+        <java.version>21</java.version>
+        <hadoop.version>3.5.0</hadoop.version>
+        <logstash-logback.version>9.0</logstash-logback.version>
+
+        <!-- Overrides: newer than what Spring Boot 4.2.0 manages -->
+        <tomcat.version>11.0.29</tomcat.version>
+        <netty.version>4.2.21.Final</netty.version>
+        <jackson-bom.version>3.3.0</jackson-bom.version>
+        <jackson-2-bom.version>2.23.0</jackson-2-bom.version>
+        <lz4-java.version>1.13.0</lz4-java.version>
+        <zstd-jni.version>1.6.0-1</zstd-jni.version>
+        <commons-codec.version>1.23.0</commons-codec.version>
+        <hibernate.version>7.4.17.Final</hibernate.version>
+        <guava.version>33.8.0-jre</guava.version>
+        <dnsjava.version>3.7.1</dnsjava.version>
+        <kerby.version>2.1.2</kerby.version>
+
+        <!-- Same as Spring Boot 4.2.0 default (kept explicit for the patched Jetty) -->
+        <jetty.version>12.1.15</jetty.version>
+
+        <!-- Unchanged (no newer release found / not flagged by scan) -->
+        <bouncycastle.version>1.86</bouncycastle.version>
+        <jline.version>4.4.8</jline.version>
+        <commons-config2.version>2.15.1</commons-config2.version>
+        <snappy-java.version>1.1.10.12</snappy-java.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Bouncy Castle -->
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcprov-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcpkix-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+
+            <!-- Patched Commons Configuration -->
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-configuration2</artifactId>
+                <version>${commons-config2.version}</version>
+            </dependency>
+
+            <dependency>
+                <groupId>org.jline</groupId>
+                <artifactId>jline</artifactId>
+                <version>${jline.version}</version>
+            </dependency>
+
+            <!-- Patched LZ4 Java Version -->
+            <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>${lz4-java.version}</version>
+            </dependency>
+
+            <!-- Patched Snappy Java Version -->
+            <dependency>
+                <groupId>org.xerial.snappy</groupId>
+                <artifactId>snappy-java</artifactId>
+                <version>${snappy-java.version}</version>
+            </dependency>
+
+            <!-- Patched Zstd JNI Version -->
+            <dependency>
+                <groupId>com.github.luben</groupId>
+                <artifactId>zstd-jni</artifactId>
+                <version>${zstd-jni.version}</version>
+            </dependency>
+
+            <!-- Patched Guava -->
+            <dependency>
+                <groupId>com.google.guava</groupId>
+                <artifactId>guava</artifactId>
+                <version>${guava.version}</version>
+            </dependency>
+
+            <!-- Patched dnsjava -->
+            <dependency>
+                <groupId>dnsjava</groupId>
+                <artifactId>dnsjava</artifactId>
+                <version>${dnsjava.version}</version>
+            </dependency>
+
+            <!-- Patched Apache Kerby (pulled in by Hadoop): BOM keeps all kerb* modules aligned -->
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-bom</artifactId>
+                <version>${kerby.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+
+        <!-- Spring Boot Core Starters -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+
+        <!-- Messaging & Utilities -->
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+
+        <!-- Database Driver -->
+        <dependency>
+            <groupId>com.oracle.database.jdbc</groupId>
+            <artifactId>ojdbc11</artifactId>
+        </dependency>
+
+        <!-- Hadoop Client with Logging Exclusions -->
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-client</artifactId>
+            <version>${hadoop.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.slf4j</groupId>
+                    <artifactId>slf4j-reload4j</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.slf4j</groupId>
+                    <artifactId>slf4j-log4j12</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>log4j</groupId>
+                    <artifactId>log4j</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>ch.qos.logback</groupId>
+                    <artifactId>logback-classic</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.fasterxml.jackson.module</groupId>
+                    <artifactId>jackson-module-jaxb-annotations</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+            <version>${logstash-logback.version}</version>
+        </dependency>
+
+        <!-- Developer Tools & Boilerplate Reduction -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-devtools</artifactId>
+            <scope>runtime</scope>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Testing -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Kafka Starter -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <excludes>
+                        <exclude>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>Running with gitlab-runner 19.4.1 (3c39fceb)
+  on dc_runner_80 KtJCK3d-w, system ID: s_37748334dac5
+  UUID: 01a1239a-600e-7b48-a47a-a4c2a2c06502
+Resolving secrets
+Preparing the "docker" executor
+00:01
+Using Docker executor with image artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1 ...
+Using helper image:  artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.4.1 )
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1
+Using locally found image version due to "if-not-present" pull policy
+Using docker image sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf for artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1 with digest artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper@sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf ...
+Using helper image:  artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.4.1 )
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1
+Using docker image sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf for artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1 with digest artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper@sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf ...
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1
+Using locally found image version due to "if-not-present" pull policy
+Using docker image sha256:26834e2b7839f7d5d440948c8d561124b44bd5305be9669b455ccff74eade7ed for artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1 with digest artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9@sha256:26834e2b7839f7d5d440948c8d561124b44bd5305be9669b455ccff74eade7ed ...
+Preparing environment
+00:01
+Using helper image:  artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.4.1 )
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1
+Using docker image sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf for artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1 with digest artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper@sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf ...
+Using effective pull policy of [if-not-present] for container sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf
+Running on runner-ktjck3d-w-project-2443-concurrent-0 via PE3DSOPGRUNNERS6...
+Getting source from Git repository
+00:05
+Gitaly correlation ID: 01M9YQZWXTZVB8K8BC57N6A4H8
+Fetching changes with git depth set to 20...
+Initialized empty Git repository in /builds/cb-ops/fincore/fincorebackend/fincore_ascii_generation_service/.git/
+Created fresh repository.
+Checking out fbcf1200 as detached HEAD (ref is feature_fortify_fix)...
+Skipping Git submodules setup
+Downloading artifacts
+00:02
+Downloading artifacts for build_job (2597294)...
+Downloading artifacts from coordinator... ok        correlation_id=01M9YR04P21TT52KR0CWGG30T4 id=2597294 status=200 token=eyJraWQiO
+Executing "step_script" stage of the job script
+00:38
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1
+Using docker image sha256:26834e2b7839f7d5d440948c8d561124b44bd5305be9669b455ccff74eade7ed for artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1 with digest artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9@sha256:26834e2b7839f7d5d440948c8d561124b44bd5305be9669b455ccff74eade7ed ...
+$ echo "=== Runner debug ===" # collapsed multi-line command
+=== Runner debug ===
+Runner: Common Build Runner #4 | Job: 2598226 | Image: artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1
+uid=0(root) gid=0(root) groups=0(root)
+         0       1004          1
+         1     362144      65536
+drwxr-xr-x 1 root root 68 Dec 16 06:17 /
+drwxrwxrwt 1 root root 29 Dec 15  2025 /tmp
+Filesystem                    Type     Size  Used Avail Use% Mounted on
+overlay                       overlay  600G  326G  275G  55% /
+/dev/mapper/vg_runner-lv_data xfs      600G  326G  275G  55% /var/lib/containers
+32
+/usr/bin/bash: line 244: free: command not found
+BUILDAH_ISOLATION=chroot STORAGE_DRIVER=vfs
+====================
+$ jf config add \--url="$JF_URL" \--xray-url="$JF_XRAY_URL" \--user="$JF_USER" \--access-token="$JF_TOKEN" \--interactive=false
+$ ls target
+fincore_ascii_generation_service-fbcf1200-2597294.jar
+$ jf scan target/*.jar --watches=CB-OPS --fail=true
+06:18:00 [Info] JFrog Xray Indexer 3.150.38 is not cached locally. Downloading it now...
+2026/12/16 06:18:02 maxprocs: Updating GOMAXPROCS=2: determined from CPU quota
+06:18:02 [Info] The downloaded Xray Indexer version is 3.150.38
+06:18:02 [Info] [Thread 2] Indexing file: target/fincore_ascii_generation_service-fbcf1200-2597294.jar
+06:18:21 [Info] 2026/12/16 06:18:02 maxprocs: Updating GOMAXPROCS=2: determined from CPU quota
+2026-12-16T06:18:10.678Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.slf4j:slf4j-api to :logback-classic: dependency again as already in list
+2026-12-16T06:18:10.678Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ch.qos.logback:logback-core to :logback-classic: dependency again as already in list
+2026-12-16T06:18:10.716Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ch.qos.logback:logback-core to :log4j-to-slf4j:2.26.1 dependency again as already in list
+2026-12-16T06:18:14.699Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-auth to :hadoop-common:3.5.0 dependency again as already in list
+2026-12-16T06:18:14.699Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.zookeeper:zookeeper to :hadoop-common:3.5.0 dependency again as already in list
+2026-12-16T06:18:17.781Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.curator:curator-framework to :curator-recipes:5.2.0 dependency again as already in list
+2026-12-16T06:18:17.855Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.jctools:jctools-core to org.jctools:jctools-core-jdk11:4.0.7 dependency again as already in list
+2026-12-16T06:18:18.552Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-common to :hadoop-hdfs-client:3.5.0 dependency again as already in list
+2026-12-16T06:18:18.647Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-common to :hadoop-yarn-api:3.5.0 dependency again as already in list
+2026-12-16T06:18:18.654Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-hdfs to :hadoop-yarn-client:3.5.0 dependency again as already in list
+2026-12-16T06:18:18.654Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-common to :hadoop-yarn-client:3.5.0 dependency again as already in list
+2026-12-16T06:18:18.654Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-yarn-common to :hadoop-yarn-client:3.5.0 dependency again as already in list
+2026-12-16T06:18:18.654Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-yarn-server-resourcemanager to :hadoop-yarn-client:3.5.0 dependency again as already in list
+2026-12-16T06:18:18.657Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.eclipse.jetty.websocket:websocket-common to :websocket-client: dependency again as already in list
+2026-12-16T06:18:18.816Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.jline:jline-reader to :jline-builtins: dependency again as already in list
+2026-12-16T06:18:18.849Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.jline:jline-terminal to :jline-reader: dependency again as already in list
+2026-12-16T06:18:19.025Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-common to :hadoop-yarn-common:3.5.0 dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-kqueue to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-resolver-dns-native-macos to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.063Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-kqueue to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-kqueue to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-resolver-dns-native-macos to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-resolver-dns-native-macos to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-epoll to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-transport-native-io_uring to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.064Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-all:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.111Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-codec-http3:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.111Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-codec-http3:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.111Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-codec-http3:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.111Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-codec-http3:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:19.111Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding io.netty:netty-codec-native-quic to io.netty:netty-codec-http3:4.2.21.Final dependency again as already in list
+2026-12-16T06:18:20.331Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-mapreduce-client-app to :hadoop-mapreduce-client-jobclient:3.5.0 dependency again as already in list
+2026-12-16T06:18:20.331Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.apache.hadoop:hadoop-yarn-server-resourcemanager to :hadoop-mapreduce-client-jobclient:3.5.0 dependency again as already in list
+2026-12-16T06:18:20.970Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ch.qos.logback:logback-core to commons-logging:commons-logging:1.4.0 dependency again as already in list
+06:18:21 [Info] Waiting for scan to complete on JFrog Xray...
+Security Violations
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE             | SEVERITY   | DIRECT                    | DIRECT       | AFFECTED                  | AFFECTED     | FIXED           | TYPE  |
+|                 |            | PACKAGE                   | PACKAGE      | COMPONENT                 | COMPONENT    | VERSIONS        |       |
+|                 |            |                           | VERSION      | NAME                      | VERSION      |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150713 | 💀Critical | com.github.luben:zstd-jni | 1.6.0-1      | com.github.luben:zstd-jni | 1.6.0-1      | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150714 | 🔥High     | com.github.luben:zstd-jni | 1.6.0-1      | com.github.luben:zstd-jni | 1.6.0-1      | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147423 | 🔥High     | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            | 2                         |              | 2                         |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147431 | 🔥High     | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            | 2                         |              | 2                         |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147430 | 🔥High     | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.2.22.Final]  | Maven |
+|                 |            | 3                         |              | 3                         |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147410 | 🔥High     | io.netty:netty-transport- | 4.2.21.Final | io.netty:netty-transport- | 4.2.21.Final | [4.2.22.Final]  | Maven |
+|                 |            | classes-kqueue            |              | classes-kqueue            |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147420 | 🔥High     | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147403 | 🔥High     | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.2.22.Final]  | Maven |
+|                 |            | 3                         |              | 3                         |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147407 | 🔥High     | io.netty:netty-handler    | 4.2.21.Final | io.netty:netty-handler    | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147406 | 🔥High     | io.netty:netty-transport- | 4.2.21.Final | io.netty:netty-transport- | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            | classes-kqueue            |              | classes-kqueue            |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147411 | 🔥High     | io.netty:netty-codec-stom | 4.2.21.Final | io.netty:netty-codec-stom | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            | p                         |              | p                         |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147409 | 🔥High     | io.netty:netty-buffer     | 4.2.21.Final | io.netty:netty-buffer     | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142548 | 🎃Medium   | com.fasterxml.jackson.cor | 2.23.0       | com.fasterxml.jackson.cor | 2.23.0       | [2.18.13]       | Maven |
+|                 |            | e:jackson-databind        |              | e:jackson-databind        |              | [2.21.9]        |       |
+|                 |            |                           |              |                           |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142546 | 🎃Medium   | com.fasterxml.jackson.cor | 2.23.0       | com.fasterxml.jackson.cor | 2.23.0       | [2.21.10]       | Maven |
+|                 |            | e:jackson-databind        |              | e:jackson-databind        |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142546 | 🎃Medium   | tools.jackson.core:jackso | 3.3.0        | tools.jackson.core:jackso | 3.3.0        | [3.1.10]        | Maven |
+|                 |            | n-databind                |              | n-databind                |              | [3.3.1]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150521 | 🎃Medium   | com.fasterxml.jackson.cor | 2.23.0       | com.fasterxml.jackson.cor | 2.23.0       | [2.18.13]       | Maven |
+|                 |            | e:jackson-databind        |              | e:jackson-databind        |              | [2.21.10]       |       |
+|                 |            |                           |              |                           |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150521 | 🎃Medium   | tools.jackson.core:jackso | 3.3.0        | tools.jackson.core:jackso | 3.3.0        | [3.1.10]        | Maven |
+|                 |            | n-databind                |              | n-databind                |              | [3.3.1]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142547 | 🎃Medium   | com.fasterxml.jackson.cor | 2.23.0       | com.fasterxml.jackson.cor | 2.23.0       | [2.21.10]       | Maven |
+|                 |            | e:jackson-core            |              | e:jackson-core            |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142547 | 🎃Medium   | tools.jackson.core:jackso | 3.3.0        | tools.jackson.core:jackso | 3.3.0        | [3.1.10]        | Maven |
+|                 |            | n-core                    |              | n-core                    |              | [3.3.1]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150716 | 🎃Medium   | com.github.luben:zstd-jni | 1.6.0-1      | com.github.luben:zstd-jni | 1.6.0-1      | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150715 | 🎃Medium   | com.github.luben:zstd-jni | 1.6.0-1      | com.github.luben:zstd-jni | 1.6.0-1      | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147405 | 🎃Medium   | io.netty:netty-handler    | 4.2.21.Final | io.netty:netty-handler    | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147412 | 🎃Medium   | io.netty:netty-codec-clas | 4.2.21.Final | io.netty:netty-codec-clas | 4.2.21.Final | [4.2.22.Final]  | Maven |
+|                 |            | ses-quic                  |              | ses-quic                  |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147428 | 🎃Medium   | io.netty:netty-handler-ss | 4.2.21.Final | io.netty:netty-handler-ss | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            | l-ocsp                    |              | l-ocsp                    |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147426 | 🎃Medium   | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147408 | 🎃Medium   | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.2.22.Final]  | Maven |
+|                 |            | 3                         |              | 3                         |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147421 | 🎃Medium   | io.netty:netty-handler-ss | 4.2.21.Final | io.netty:netty-handler-ss | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            | l-ocsp                    |              | l-ocsp                    |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147402 | 🎃Medium   | io.netty:netty-codec-hapr | 4.2.21.Final | io.netty:netty-codec-hapr | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            | oxy                       |              | oxy                       |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147427 | 🎃Medium   | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147414 | 🎃Medium   | io.netty:netty-codec-http | 4.2.21.Final | io.netty:netty-codec-http | 4.2.21.Final | [4.2.22.Final]  | Maven |
+|                 |            | 3                         |              | 3                         |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-102554 | 🎃Medium   | org.apache.hadoop.thirdpa | 1.5.0        | com.google.guava:guava    | 33.4.8-jre   | [33.7.2]        | Maven |
+|                 |            | rty:hadoop-shaded-guava   |              |                           |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147404 | 👻Low      | io.netty:netty-handler    | 4.2.21.Final | io.netty:netty-handler    | 4.2.21.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-118042 | 👻Low      | org.apache.hadoop.thirdpa | 1.5.0        | com.google.guava:guava    | 33.4.8-jre   | [33.8.0-jre]    | Maven |
+|                 |            | rty:hadoop-shaded-guava   |              |                           |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+License Compliance Violations
++---------------------------------------------+
+| No license compliance violations were found |
++---------------------------------------------+
+Operational Risk Violations
++-------------------------------------------+
+| No operational risk violations were found |
++-------------------------------------------+
+06:18:34 [Info] Trace ID for JFrog Platform logs: 6f1dd6e7f41aa324
+06:18:34 [Error] One or more of the detected violations are configured to fail the build that including them
+Cleaning up project directory and file based variables
+00:01
+ERROR: Job failed: exit code 3
