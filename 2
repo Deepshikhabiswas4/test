@@ -1,76 +1,274 @@
+package com.fincore.NwsaVariance.service;
 
-package com.fincore.NwsaVariance.util;
-
+import com.fincore.NwsaVariance.config.NwsaProperties;
+import com.fincore.NwsaVariance.domain.BankVariance;
+import com.fincore.NwsaVariance.domain.BranchVariance;
+import com.fincore.NwsaVariance.domain.NwsaRow;
+import com.fincore.NwsaVariance.domain.VarianceReport;
 import com.fincore.NwsaVariance.hdfs.FileSystemClient;
-import java.io.BufferedReader;
+import com.fincore.NwsaVariance.parser.PsvParser;
+import com.fincore.NwsaVariance.util.BranchMetadataReader;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-import org.springframework.stereotype.Component;
+import java.io.InputStream;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.Collectors;
 
-@Component
-public class BranchMetadataReader {
+/**
+ * Computes the NWSA variance report.
+ *
+ * Production-grade design:
+ * - Bank-level files are read sequentially (just 2 files).
+ * - Branch-level files (up to 25 000 branches × 2 dates = 50 000 files) are
+ *   processed in parallel using a dedicated fixed thread pool whose size is
+ *   controlled by nwsa.branch-parallelism (default 32).
+ *
+ * Path conventions
+ * ─────────────────
+ *   Folder  : {reportRoot}/{yyyy-MM-dd}/nwsa_report/
+ *   Bank PSV: {reportRoot}/{yyyy-MM-dd}/nwsa_report/nwsa_report_{ddMMyyyy}.psv
+ *   Branch  : {reportRoot}/{yyyy-MM-dd}/nwsa_report/{branchCode}/nwsa_report_{ddMMyyyy}_{branchCode}.psv
+ */
+@Service
+public class VarianceComputationService {
 
-    // Maximum allowed characters in one line
-    private static final int MAX_LINE_LENGTH = 10_000;
+    private static final Logger log = LoggerFactory.getLogger(VarianceComputationService.class);
+    private static final BigDecimal CRORE_MULTIPLIER = new BigDecimal("10000000");
 
+    private final NwsaProperties props;
     private final FileSystemClient fs;
+    private final PsvParser parser;
+    private final BranchMetadataReader branchMetadataReader;
 
-    public BranchMetadataReader(FileSystemClient fs) {
+    public VarianceComputationService(NwsaProperties props,
+                                      FileSystemClient fs,
+                                      PsvParser parser,
+                                      BranchMetadataReader branchMetadataReader) {
+        this.props = props;
         this.fs = fs;
+        this.parser = parser;
+        this.branchMetadataReader = branchMetadataReader;
     }
 
-    public String readBranchName(String filePath, String defaultCode) {
+    public VarianceReport generate(LocalDate today, LocalDate yesterday) throws IOException {
+        log.info("Generating variance report: today={} yesterday={}", today, yesterday);
 
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(
-                        fs.open(filePath), StandardCharsets.UTF_8))) {
+        // Read bank-level files (2 files)
+        Map<String, NwsaRow> todayBank     = readBankRows(today);
+        Map<String, NwsaRow> yesterdayBank = readBankRows(yesterday);
 
-            for (int i = 0; i < 30; i++) {
+        // Identify heads that exceed the variance threshold
+        BigDecimal threshold = props.failedThresholdCrore().multiply(CRORE_MULTIPLIER);
 
-                String line = readLimitedLine(reader);
+//        log.info("{} {}", props.failedThresholdCrore(), threshold);
 
-                if (line == null) {
-                    break;
-                }
+        List<BankVariance> failedHeads = computeBankVariance(todayBank, yesterdayBank, threshold);
+//        failedHeads.sort(Comparator.comparing(BankVariance::difference).reversed());
+        failedHeads.sort(Comparator.comparing(BankVariance::headCode));
 
-                String normalized = line.trim();
+        // 3. Compute branch-level details in parallel
+        Map<String, List<BranchVariance>> branchDetails =
+                computeBranchDetails(today, yesterday, failedHeads, threshold);
 
-                if (normalized.startsWith("BRANCH :")) {
+        return new VarianceReport(today, yesterday, failedHeads, branchDetails);
+    }
 
-                    int idx = normalized.indexOf('-');
+    // -----------------------------------------------------------------------
+    //  Bank level
+    // -----------------------------------------------------------------------
 
-                    if (idx > -1 && idx + 1 < normalized.length()) {
-                        return normalized.substring(idx + 1).trim();
+    private List<BankVariance> computeBankVariance(
+            Map<String, NwsaRow> todayBank,
+            Map<String, NwsaRow> yesterdayBank,
+            BigDecimal threshold) {
+
+        Set<String> union = new HashSet<>(todayBank.keySet());
+        union.addAll(yesterdayBank.keySet());
+
+        List<BankVariance> result = new ArrayList<>();
+        for (String head : union) {
+            NwsaRow t    = todayBank.get(head);
+            NwsaRow y    = yesterdayBank.get(head);
+            BigDecimal tA = t != null ? t.innerAmount() : BigDecimal.ZERO;
+            BigDecimal yA = y != null ? y.innerAmount() : BigDecimal.ZERO;
+            BigDecimal diff = tA.subtract(yA).abs();
+            if (diff.compareTo(threshold) > 0 && !head.startsWith("S") && !head.startsWith("N") && !head.equals("L99") && !head.equals("A99")) {
+                String desc = t != null ? t.description() : (y != null ? y.description() : "");
+                result.add(new BankVariance(head, desc, tA, yA, diff));
+            }
+        }
+        return result;
+    }
+
+    private Map<String, NwsaRow> readBankRows(LocalDate date) throws IOException {
+        String path = bankPath(date);
+        log.debug("Reading bank file: {}", path);
+        Map<String, NwsaRow> rows = new LinkedHashMap<>(4096);
+        try (InputStream in = fs.open(path)) {
+            parser.streamRows(in, row -> rows.put(row.headCode(), row));
+        }
+        return rows;
+    }
+
+    // -----------------------------------------------------------------------
+    //  Branch level – PARALLEL
+    // -----------------------------------------------------------------------
+
+    private Map<String, List<BranchVariance>> computeBranchDetails(
+            LocalDate today,
+            LocalDate yesterday,
+            List<BankVariance> failedHeads, BigDecimal threshold) throws IOException {
+
+        if (failedHeads.isEmpty()) return Collections.emptyMap();
+
+        Set<String> failedSet = failedHeads.stream()
+                .map(BankVariance::headCode)
+                .collect(Collectors.toSet());
+
+        // Pre-build result map preserving bankSummary order
+        Map<String, List<BranchVariance>> result = new LinkedHashMap<>();
+        failedHeads.forEach(fh -> result.put(fh.headCode(), Collections.synchronizedList(new ArrayList<>())));
+
+        // Discover all branch directories from today's folder
+        String todayDir = branchRoot(today);
+        List<String> branches;
+        try {
+            branches = fs.listDirectories(todayDir).sorted().toList();
+        } catch (IOException ex) {
+            log.warn("Cannot list branch directories under {}: {}", todayDir, ex.getMessage());
+            return result;
+        }
+
+        log.info("Processing {} branches in parallel (parallelism={})", branches.size(), props.branchParallelism());
+
+        // Dedicated thread pool – avoids starving the Spring request threads
+        ExecutorService pool = Executors.newFixedThreadPool(
+                Math.min(props.branchParallelism(), Math.max(1, branches.size())),
+                r -> {
+                    Thread t = new Thread(r, "nwsa-branch-io");
+                    t.setDaemon(true);
+                    return t;
+                });
+
+        try {
+            List<Future<?>> futures = new ArrayList<>(branches.size());
+
+            for (String branchCode : branches) {
+                futures.add(pool.submit(() -> {
+                    try {
+                        processBranch(branchCode, today, yesterday, failedSet, result, threshold);
+                    } catch (Exception ex) {
+                        log.warn("Error processing branch {}: {}", branchCode, ex.getMessage());
                     }
+                }));
+            }
+
+            // Wait for all branches to complete
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Branch processing interrupted", e);
+                } catch (ExecutionException e) {
+                    // Individual branch errors are already logged; continue
                 }
             }
-
-        } catch (IOException ignored) {
+        } finally {
+            pool.shutdown();
         }
 
-        return defaultCode;
+        // Sort each head's branch list by difference descending
+        result.values().forEach(list ->
+                list.sort(Comparator.comparing(BranchVariance::difference).reversed()));
+
+        return result;
     }
 
-    // Reads one line with a maximum length restriction
-    private String readLimitedLine(BufferedReader reader) throws IOException {
+    private void processBranch(String branchCode,
+                               LocalDate today,
+                               LocalDate yesterday,
+                               Set<String> failedHeads,
+                               Map<String, List<BranchVariance>> result, BigDecimal threshold) throws IOException {
 
-        StringBuilder line = new StringBuilder();
-        int ch;
+        String todayPath     = branchPath(today, branchCode);
+        String yesterdayPath = branchPath(yesterday, branchCode);
 
-        while ((ch = reader.read()) != -1) {
-
-            if (ch == '\n' || ch == '\r') {
-                return line.toString();
-            }
-
-            if (line.length() >= MAX_LINE_LENGTH) {
-                throw new IOException("Maximum line length exceeded");
-            }
-
-            line.append((char) ch);
+        if (!fs.exists(todayPath) || !fs.exists(yesterdayPath)) {
+            log.debug("Skipping branch {} – file missing for one of the dates", branchCode);
+            return;
         }
 
-        return line.length() == 0 ? null : line.toString();
+        Map<String, NwsaRow> todayRows     = readFiltered(todayPath, failedHeads);
+        Map<String, NwsaRow> yesterdayRows = readFiltered(yesterdayPath, failedHeads);
+
+        String branchName = branchMetadataReader.readBranchName(todayPath, branchCode);
+
+        for (String head : failedHeads) {
+            NwsaRow t    = todayRows.get(head);
+            NwsaRow y    = yesterdayRows.get(head);
+            BigDecimal tA = t != null ? t.innerAmount() : BigDecimal.ZERO;
+            BigDecimal yA = y != null ? y.innerAmount() : BigDecimal.ZERO;
+            BigDecimal diff = tA.subtract(yA).abs();
+            log.debug("{} {} {} {} {}", tA, yA, diff, branchCode, diff.compareTo(threshold));
+
+            if (diff.compareTo(threshold) > 0) {
+                String desc = t != null ? t.description() : (y != null ? y.description() : "");
+                result.get(head).add(new BranchVariance(branchCode, branchName, head, tA, yA, diff));
+            }
+//            result.get(head).add(new BranchVariance(branchCode, branchName, head, tA, yA, diff));
+        }
+    }
+
+    private Map<String, NwsaRow> readFiltered(String path, Set<String> failedHeads) throws IOException {
+        Map<String, NwsaRow> rows = new HashMap<>();
+        try (InputStream in = fs.open(path)) {
+            parser.streamRows(in, row -> {
+                if (failedHeads.contains(row.headCode())) {
+                    rows.put(row.headCode(), row);
+                }
+            });
+        }
+        return rows;
+    }
+
+    // -----------------------------------------------------------------------
+    //  Path helpers
+    //
+    //  Folder  : {reportRoot}/{yyyy-MM-dd}/nwsa_report/
+    //  Bank    : {folder}/NWSA_report_{ddMMyyyy}.psv
+    //  Branch  : {folder}/{branchCode}/nwsa_report_{ddMMyyyy}_{branchCode}.psv
+    // -----------------------------------------------------------------------
+
+    private String folderDate(LocalDate date) {
+        return date.format(props.folderFormatter());   // e.g. 2026-02-18
+    }
+
+    private String fileDate(LocalDate date) {
+        return date.format(props.fileFormatter());     // e.g. 18022026
+    }
+
+    private String bankPath(LocalDate date) {
+        String filename = props.bankFilenamePattern()
+                .replace("{fileDate}", fileDate(date));
+        return "%s/%s/nwsa_report/%s".formatted(props.reportRoot(), folderDate(date), filename);
+    }
+
+    private String branchRoot(LocalDate date) {
+        return "%s/%s/nwsa_report".formatted(props.reportRoot(), folderDate(date));
+    }
+
+    private String branchPath(LocalDate date, String branchCode) {
+        String filename = props.branchFilenamePattern()
+                .replace("{fileDate}", fileDate(date))
+                .replace("{branchCode}", branchCode);
+        return "%s/%s/nwsa_report/%s/%s".formatted(
+                props.reportRoot(), folderDate(date), branchCode, filename);
     }
 }
