@@ -1,126 +1,82 @@
+spring.application.name=nwsa-variance-service
+spring.profiles.active=local
+server.port=8093
 
-2026-12-18T14:47:27.307+05:30  INFO 22148 --- [nwsa-variance-service] [           main] o.a.k.c.t.i.KafkaMetricsCollector        : initializing Kafka metrics collector
-2026-12-18T14:47:27.669+05:30  WARN 22148 --- [nwsa-variance-service] [           main] org.apache.kafka.clients.ClientUtils     : Couldn't resolve server kafka-0.kafka.be-test.svc.cluster.local:9092 from bootstrap.servers as DNS resolution failed for kafka-0.kafka.be-test.svc.cluster.local
-2026-12-18T14:47:27.669+05:30  INFO 22148 --- [nwsa-variance-service] [           main] o.apache.kafka.common.metrics.Metrics    : Metrics scheduler closed
-2026-12-18T14:47:27.669+05:30  INFO 22148 --- [nwsa-variance-service] [           main] o.apache.kafka.common.metrics.Metrics    : Closing reporter org.apache.kafka.common.metrics.JmxReporter
-2026-12-18T14:47:27.669+05:30  INFO 22148 --- [nwsa-variance-service] [           main] o.apache.kafka.common.metrics.Metrics    : Closing reporter org.apache.kafka.common.telemetry.internals.ClientTelemetryReporter
-2026-12-18T14:47:27.669+05:30  INFO 22148 --- [nwsa-variance-service] [           main] o.apache.kafka.common.metrics.Metrics    : Metrics reporters closed
-2026-12-18T14:47:27.669+05:30  INFO 22148 --- [nwsa-variance-service] [           main] o.a.kafka.common.utils.AppInfoParser     : App info kafka.consumer for consumer-nwsa-variance-group-1 unregistered
-2026-12-18T14:47:27.669+05:30  INFO 22148 --- [nwsa-variance-service] [           main] o.s.boot.tomcat.GracefulShutdown         : Commencing graceful shutdown. Waiting for active requests to complete
-2026-12-18T14:47:27.690+05:30  INFO 22148 --- [nwsa-variance-service] [tomcat-shutdown] o.s.boot.tomcat.GracefulShutdown         : Graceful shutdown complete
-2026-12-18T14:47:27.706+05:30  WARN 22148 --- [nwsa-variance-service] [           main] ConfigServletWebServerApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.context.ApplicationContextException: Failed to start bean 'org.springframework.kafka.config.internalKafkaListenerEndpointRegistry'
-2026-12-18T14:47:27.743+05:30  INFO 22148 --- [nwsa-variance-service] [           main] .s.b.a.l.ConditionEvaluationReportLogger : 
+management.endpoints.web.exposure.include=health,info,metrics
 
-Error starting ApplicationContext. To display the condition evaluation report re-run your application with 'debug' enabled.
-2026-12-18T14:47:27.753+05:30 ERROR 22148 --- [nwsa-variance-service] [           main] o.s.boot.SpringApplication               : Application run failed
+# HDFS / local file system URI
+#nwsa.hdfs-uri=file:///
 
-org.springframework.context.ApplicationContextException: Failed to start bean 'org.springframework.kafka.config.internalKafkaListenerEndpointRegistry'
-        at org.springframework.context.support.DefaultLifecycleProcessor.doStart(DefaultLifecycleProcessor.java:428) ~[spring-context-7.0.11.jar:7.0.11]
-        at org.springframework.context.support.DefaultLifecycleProcessor.doStart(DefaultLifecycleProcessor.java:409) ~[spring-context-7.0.11.jar:7.0.11]
-        at org.springframework.context.support.DefaultLifecycleProcessor$LifecycleGroup.start(DefaultLifecycleProcessor.java:636) ~[spring-context-7.0.11.jar:7.0.11]
-        at java.base/java.lang.Iterable.forEach(Iterable.java:75) ~[na:na]
-        at org.springframework.context.support.DefaultLifecycleProcessor.startBeans(DefaultLifecycleProcessor.java:379) ~[spring-context-7.0.11.jar:7.0.11]
-        at org.springframework.context.support.DefaultLifecycleProcessor.onRefresh(DefaultLifecycleProcessor.java:306) ~[spring-context-7.0.11.jar:7.0.11]
-        at org.springframework.context.support.AbstractApplicationContext.finishRefresh(AbstractApplicationContext.java:1013) ~[spring-context-7.0.11.jar:7.0.11]
-        at org.springframework.context.support.AbstractApplicationContext.refresh(AbstractApplicationContext.java:624) ~[spring-context-7.0.11.jar:7.0.11]
-        at org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext.refresh(ServletWebServerApplicationContext.java:131) ~[spring-boot-web-server-4.1.3.jar:4.1.3]
-        at org.springframework.boot.SpringApplication.refresh(SpringApplication.java:742) ~[spring-boot-4.1.3.jar:4.1.3]
-        at org.springframework.boot.SpringApplication.refreshContext(SpringApplication.java:431) ~[spring-boot-4.1.3.jar:4.1.3]
-        at org.springframework.boot.SpringApplication.run(SpringApplication.java:309) ~[spring-boot-4.1.3.jar:4.1.3]
-        at org.springframework.boot.SpringApplication.run(SpringApplication.java:1354) ~[spring-boot-4.1.3.jar:4.1.3]
-        at org.springframework.boot.SpringApplication.run(SpringApplication.java:1343) ~[spring-boot-4.1.3.jar:4.1.3]
-        at com.fincore.NwsaVariance.NwsaVarianceApplication.main(NwsaVarianceApplication.java:13) ~[classes/:na]
-Caused by: org.apache.kafka.common.KafkaException: Failed to construct kafka consumer
-        at org.apache.kafka.clients.consumer.internals.ClassicKafkaConsumer.<init>(ClassicKafkaConsumer.java:274) ~[kafka-clients-4.2.2.jar:na]
-        at org.apache.kafka.clients.consumer.internals.ConsumerDelegateCreator.create(ConsumerDelegateCreator.java:66) ~[kafka-clients-4.2.2.jar:na]
-        at org.apache.kafka.clients.consumer.KafkaConsumer.<init>(KafkaConsumer.java:609) ~[kafka-clients-4.2.2.jar:na]
-        at org.apache.kafka.clients.consumer.KafkaConsumer.<init>(KafkaConsumer.java:604) ~[kafka-clients-4.2.2.jar:na]
-        at org.springframework.kafka.core.DefaultKafkaConsumerFactory$ExtendedKafkaConsumer.<init>(DefaultKafkaConsumerFactory.java:498) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.core.DefaultKafkaConsumerFactory.createRawConsumer(DefaultKafkaConsumerFactory.java:453) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.core.DefaultKafkaConsumerFactory.createKafkaConsumer(DefaultKafkaConsumerFactory.java:430) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.core.DefaultKafkaConsumerFactory.createConsumerWithAdjustedProperties(DefaultKafkaConsumerFactory.java:402) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.core.DefaultKafkaConsumerFactory.createKafkaConsumer(DefaultKafkaConsumerFactory.java:364) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.core.DefaultKafkaConsumerFactory.createConsumer(DefaultKafkaConsumerFactory.java:324) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.listener.KafkaMessageListenerContainer$ListenerConsumer.<init>(KafkaMessageListenerContainer.java:904) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.listener.KafkaMessageListenerContainer.doStart(KafkaMessageListenerContainer.java:394) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.listener.AbstractMessageListenerContainer.start(AbstractMessageListenerContainer.java:520) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.listener.ConcurrentMessageListenerContainer.doStart(ConcurrentMessageListenerContainer.java:260) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.listener.AbstractMessageListenerContainer.start(AbstractMessageListenerContainer.java:520) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.config.KafkaListenerEndpointRegistry.startIfNecessary(KafkaListenerEndpointRegistry.java:435) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.kafka.config.KafkaListenerEndpointRegistry.start(KafkaListenerEndpointRegistry.java:379) ~[spring-kafka-4.1.3.jar:4.1.3]
-        at org.springframework.context.support.DefaultLifecycleProcessor.doStart(DefaultLifecycleProcessor.java:424) ~[spring-context-7.0.11.jar:7.0.11]
-        ... 14 common frames omitted
-Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
-        at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104) ~[kafka-clients-4.2.2.jar:na]
-        at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63) ~[kafka-clients-4.2.2.jar:na]
-        at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59) ~[kafka-clients-4.2.2.jar:na]
-        at org.apache.kafka.clients.consumer.internals.ClassicKafkaConsumer.<init>(ClassicKafkaConsumer.java:191) ~[kafka-clients-4.2.2.jar:na]
-        ... 31 common frames omitted
+hadoop.fs.nameservice=${HADOOP_SERVICE_NAME}
+# hadoop.fs.uri=${HADOOP_URI}
+# hadoop.fs.user=${HADOOP_USER}
 
-[INFO] ------------------------------------------------------------------------
-[INFO] BUILD FAILURE
-[INFO] ------------------------------------------------------------------------
-[INFO] Total time:  13.898 s
-[INFO] Finished at: 2026-12-18T14:47:29+05:30
-[INFO] ------------------------------------------------------------------------
-[ERROR] Failed to execute goal org.springframework.boot:spring-boot-maven-plugin:4.1.3:run (default-cli) on project NwsaVariance: Process terminated with exit code: 1 -> [Help 1]
-org.apache.maven.lifecycle.LifecycleExecutionException: Failed to execute goal org.springframework.boot:spring-boot-maven-plugin:4.1.3:run (default-cli) on project NwsaVariance: Process terminated with exit code: 1
-    at org.apache.maven.lifecycle.internal.MojoExecutor.doExecute2 (MojoExecutor.java:333)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.doExecute (MojoExecutor.java:316)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.execute (MojoExecutor.java:212)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.execute (MojoExecutor.java:174)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.access$000 (MojoExecutor.java:75)
-    at org.apache.maven.lifecycle.internal.MojoExecutor$1.run (MojoExecutor.java:162)
-    at org.apache.maven.plugin.DefaultMojosExecutionStrategy.execute (DefaultMojosExecutionStrategy.java:39)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.execute (MojoExecutor.java:159)
-    at org.apache.maven.lifecycle.internal.LifecycleModuleBuilder.buildProject (LifecycleModuleBuilder.java:105)
-    at org.apache.maven.lifecycle.internal.LifecycleModuleBuilder.buildProject (LifecycleModuleBuilder.java:73)
-    at org.apache.maven.lifecycle.internal.builder.singlethreaded.SingleThreadedBuilder.build (SingleThreadedBuilder.java:53)
-    at org.apache.maven.lifecycle.internal.LifecycleStarter.execute (LifecycleStarter.java:118)
-    at org.apache.maven.DefaultMaven.doExecute (DefaultMaven.java:261)
-    at org.apache.maven.DefaultMaven.doExecute (DefaultMaven.java:173)
-    at org.apache.maven.DefaultMaven.execute (DefaultMaven.java:101)
-    at org.apache.maven.cli.MavenCli.execute (MavenCli.java:906)
-    at org.apache.maven.cli.MavenCli.doMain (MavenCli.java:283)
-    at org.apache.maven.cli.MavenCli.main (MavenCli.java:206)
-    at jdk.internal.reflect.DirectMethodHandleAccessor.invoke (DirectMethodHandleAccessor.java:103)
-    at java.lang.reflect.Method.invoke (Method.java:580)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.launchEnhanced (Launcher.java:255)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.launch (Launcher.java:201)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.mainWithExitCode (Launcher.java:361)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.main (Launcher.java:314)
-Caused by: org.apache.maven.plugin.MojoExecutionException: Process terminated with exit code: 1
-    at org.springframework.boot.maven.JavaProcessExecutor.run (JavaProcessExecutor.java:63)
-    at org.springframework.boot.maven.RunMojo.run (RunMojo.java:72)
-    at org.springframework.boot.maven.AbstractRunMojo.run (AbstractRunMojo.java:251)
-    at org.springframework.boot.maven.AbstractRunMojo.execute (AbstractRunMojo.java:214)
-    at org.apache.maven.plugin.DefaultBuildPluginManager.executeMojo (DefaultBuildPluginManager.java:126)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.doExecute2 (MojoExecutor.java:328)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.doExecute (MojoExecutor.java:316)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.execute (MojoExecutor.java:212)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.execute (MojoExecutor.java:174)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.access$000 (MojoExecutor.java:75)
-    at org.apache.maven.lifecycle.internal.MojoExecutor$1.run (MojoExecutor.java:162)
-    at org.apache.maven.plugin.DefaultMojosExecutionStrategy.execute (DefaultMojosExecutionStrategy.java:39)
-    at org.apache.maven.lifecycle.internal.MojoExecutor.execute (MojoExecutor.java:159)
-    at org.apache.maven.lifecycle.internal.LifecycleModuleBuilder.buildProject (LifecycleModuleBuilder.java:105)
-    at org.apache.maven.lifecycle.internal.LifecycleModuleBuilder.buildProject (LifecycleModuleBuilder.java:73)
-    at org.apache.maven.lifecycle.internal.builder.singlethreaded.SingleThreadedBuilder.build (SingleThreadedBuilder.java:53)
-    at org.apache.maven.lifecycle.internal.LifecycleStarter.execute (LifecycleStarter.java:118)
-    at org.apache.maven.DefaultMaven.doExecute (DefaultMaven.java:261)
-    at org.apache.maven.DefaultMaven.doExecute (DefaultMaven.java:173)
-    at org.apache.maven.DefaultMaven.execute (DefaultMaven.java:101)
-    at org.apache.maven.cli.MavenCli.execute (MavenCli.java:906)
-    at org.apache.maven.cli.MavenCli.doMain (MavenCli.java:283)
-    at org.apache.maven.cli.MavenCli.main (MavenCli.java:206)
-    at jdk.internal.reflect.DirectMethodHandleAccessor.invoke (DirectMethodHandleAccessor.java:103)
-    at java.lang.reflect.Method.invoke (Method.java:580)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.launchEnhanced (Launcher.java:255)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.launch (Launcher.java:201)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.mainWithExitCode (Launcher.java:361)
-    at org.codehaus.plexus.classworlds.launcher.Launcher.main (Launcher.java:314)
-[ERROR] 
-[ERROR] Re-run Maven using the -X switch to enable full debug logging.
-[ERROR] 
-[ERROR] For more information about the errors and possible solutions, please read the following articles:
-[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoExecutionException
+hadoop.fs.uri=hdfs://10.177.103.199:8022
+hadoop.fs.user=root
+
+hadoop.fs.ha.nn1.rpc=${HADOOP_NN1}
+hadoop.fs.ha.nn2.rpc=${HADOOP_NN2}
+hadoop.fs.ha.nn3.rpc=${HADOOP_NN3}
+hadoop.fs.ha.nn4.rpc=${HADOOP_NN4}
+hadoop.fs.ha.nn5.rpc=${HADOOP_NN5}
+
+spring.cache.type=redis
+spring.cache.redis.time-to-live=300000
+spring.cache.redis.enable-statistics=true
+# spring.data.redis.host=${REDIS_HOST}
+# spring.data.redis.port=${REDIS_PORT}
+spring.data.redis.host=10.0.17.242
+spring.data.redis.port=6379
+spring.data.redis.timeout=3000ms
+spring.data.redis.lettuce.pool.max-active=48
+spring.data.redis.lettuce.pool.max-idle=24
+spring.data.redis.lettuce.pool.min-idle=8
+
+# Root folder where date-partitioned report folders sit
+# Folder structure: {report-root}/{yyyy-MM-dd}/nwsa_report/
+nwsa.report-root=/reports
+
+# Date pattern used in FOLDER names  (yyyy-MM-dd)
+nwsa.folder-date-pattern=yyyy-MM-dd
+
+# Date pattern used INSIDE FILE NAMES  (ddMMyyyy)
+nwsa.file-date-pattern=ddMMyyyy
+
+# Bank-level PSV filename pattern  (no branch code)
+nwsa.bank-filename-pattern=nwsa_report_{fileDate}.psv
+
+# Branch-level PSV filename pattern
+# e.g.  nwsa_report_18022026_001.psv
+nwsa.branch-filename-pattern=nwsa_report_{fileDate}_{branchCode}.psv
+
+# Variance threshold heads whose |today-yesterday| exceeds this (in crore) are reported
+nwsa.failed-threshold-crore=500
+
+# Output directory for generated report files in HDFS
+# Final path: /reports/nwsa_variance/{date}/nwsa_variance_{date}.pdf|psv
+nwsa.generated-report-root=/reports
+
+# Number of parallel threads for branch-file I/O (tune to HDFS / disk concurrency)
+nwsa.branch-parallelism=32
+
+# Kafka integration
+
+spring.kafka.bootstrap-servers=kafka-0.kafka.be-test.svc.cluster.local:9092
+# spring.kafka.bootstrap-servers=${KAFKA_CONSUMER_BOOTSTRAP_SERVERS}
+spring.kafka.consumer.group-id=nwsa-variance-group
+spring.kafka.consumer.auto-offset-reset=latest
+spring.kafka.producer.key-serializer=org.apache.kafka.common.serialization.StringSerializer
+spring.kafka.producer.value-serializer=org.springframework.kafka.support.serializer.JsonSerializer
+spring.kafka.consumer.key-deserializer=org.apache.kafka.common.serialization.StringDeserializer
+spring.kafka.consumer.value-deserializer=org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+spring.kafka.consumer.properties.spring.deserializer.value.delegate.class=org.springframework.kafka.support.serializer.JsonDeserializer
+spring.kafka.consumer.properties.spring.json.trusted.packages=com.fincore.NwsaVariance.kafka
+spring.kafka.consumer.properties.spring.json.value.default.type=com.fincore.NwsaVariance.kafka.NwsaVarianceTriggerEvent
+
+nwsa.kafka.trigger-topic=nwsa-variance-report.trigger
+nwsa.kafka.started-topic=nwsa-variance-report.started
+nwsa.kafka.completed-topic=nwsa-variance-report.completed
+nwsa.kafka.failed-topic=nwsa-variance-report.failed
+nwsa.kafka.group-id=nwsa-variance-group
+
+report.logo.path=classpath:images/sbi-logo.png
