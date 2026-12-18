@@ -1,41 +1,38 @@
-package com.fincore.NwsaVariance.exception;
+package com.fincore.NwsaVariance.util;
 
+import com.fincore.NwsaVariance.hdfs.FileSystemClient;
+import java.io.BufferedReader;
 import java.io.IOException;
-import java.util.Map;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.MethodArgumentNotValidException;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.RestControllerAdvice;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import org.springframework.stereotype.Component;
 
-@RestControllerAdvice
-public class GlobalExceptionHandler {
+@Component
+public class BranchMetadataReader {
 
-    @ExceptionHandler(IOException.class)
-    public ResponseEntity<Map<String, String>> io(IOException ex) {
-        ex.printStackTrace();
-        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
-                .body(Map.of(
-                        "error", "FILE_ACCESS_ERROR",
-                        "message", ex.getMessage() != null ? ex.getMessage() : "IO error"));
+    private final FileSystemClient fs;
+
+    public BranchMetadataReader(FileSystemClient fs) {
+        this.fs = fs;
     }
 
-    @ExceptionHandler(RuntimeException.class)
-    public ResponseEntity<Map<String, String>> runtime(RuntimeException ex) {
-        ex.printStackTrace();
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of(
-                        "error", "PROCESSING_ERROR",
-                        "message", ex.getMessage() != null ? ex.getMessage() : "Unexpected error"));
-    }
-
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<Map<String, String>> badInput(MethodArgumentNotValidException ex) {
-        String message = ex.getBindingResult().getFieldErrors().stream()
-                .map(e -> e.getField() + ": " + e.getDefaultMessage())
-                .findFirst()
-                .orElse(ex.getMessage());
-        return ResponseEntity.badRequest()
-                .body(Map.of("error", "INVALID_INPUT", "message", message));
+    public String readBranchName(String filePath, String defaultCode) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(filePath), StandardCharsets.UTF_8))) {
+            for (int i = 0; i < 30; i++) {
+                String line = reader.readLine();
+                if (line == null) {
+                    break;
+                }
+                String normalized = line.trim();
+                if (normalized.startsWith("BRANCH :")) {
+                    int idx = normalized.indexOf('-');
+                    if (idx > -1 && idx + 1 < normalized.length()) {
+                        return normalized.substring(idx + 1).trim();
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return defaultCode;
     }
 }
