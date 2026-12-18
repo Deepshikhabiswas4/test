@@ -1,3 +1,7 @@
+mvn clean compile -DskipTests
+mvn dependency:tree -Dincludes=io.netty:netty-handler,io.netty:netty-buffer,org.hibernate.orm:hibernate-core,com.fasterxml.jackson.core:jackson-databind,tools.jackson.core:jackson-databind,org.json:json
+
+
 Running with gitlab-runner 19.4.1 (3c39fceb)
   on dr_runner_79 YGTIuKwoM, system ID: s_37748334dac5
   UUID: 01a25f1f-091f-7970-b2b5-9713eb3b32ad
