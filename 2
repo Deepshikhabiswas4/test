@@ -1,82 +1,76 @@
-spring.application.name=nwsa-variance-service
-spring.profiles.active=local
-server.port=8093
 
-management.endpoints.web.exposure.include=health,info,metrics
+package com.fincore.NwsaVariance.util;
 
-# HDFS / local file system URI
-#nwsa.hdfs-uri=file:///
+import com.fincore.NwsaVariance.hdfs.FileSystemClient;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import org.springframework.stereotype.Component;
 
-hadoop.fs.nameservice=${HADOOP_SERVICE_NAME}
-# hadoop.fs.uri=${HADOOP_URI}
-# hadoop.fs.user=${HADOOP_USER}
+@Component
+public class BranchMetadataReader {
 
-hadoop.fs.uri=hdfs://10.177.103.199:8022
-hadoop.fs.user=root
+    // Maximum allowed characters in one line
+    private static final int MAX_LINE_LENGTH = 10_000;
 
-hadoop.fs.ha.nn1.rpc=${HADOOP_NN1}
-hadoop.fs.ha.nn2.rpc=${HADOOP_NN2}
-hadoop.fs.ha.nn3.rpc=${HADOOP_NN3}
-hadoop.fs.ha.nn4.rpc=${HADOOP_NN4}
-hadoop.fs.ha.nn5.rpc=${HADOOP_NN5}
+    private final FileSystemClient fs;
 
-spring.cache.type=redis
-spring.cache.redis.time-to-live=300000
-spring.cache.redis.enable-statistics=true
-# spring.data.redis.host=${REDIS_HOST}
-# spring.data.redis.port=${REDIS_PORT}
-spring.data.redis.host=10.0.17.242
-spring.data.redis.port=6379
-spring.data.redis.timeout=3000ms
-spring.data.redis.lettuce.pool.max-active=48
-spring.data.redis.lettuce.pool.max-idle=24
-spring.data.redis.lettuce.pool.min-idle=8
+    public BranchMetadataReader(FileSystemClient fs) {
+        this.fs = fs;
+    }
 
-# Root folder where date-partitioned report folders sit
-# Folder structure: {report-root}/{yyyy-MM-dd}/nwsa_report/
-nwsa.report-root=/reports
+    public String readBranchName(String filePath, String defaultCode) {
 
-# Date pattern used in FOLDER names  (yyyy-MM-dd)
-nwsa.folder-date-pattern=yyyy-MM-dd
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(
+                        fs.open(filePath), StandardCharsets.UTF_8))) {
 
-# Date pattern used INSIDE FILE NAMES  (ddMMyyyy)
-nwsa.file-date-pattern=ddMMyyyy
+            for (int i = 0; i < 30; i++) {
 
-# Bank-level PSV filename pattern  (no branch code)
-nwsa.bank-filename-pattern=nwsa_report_{fileDate}.psv
+                String line = readLimitedLine(reader);
 
-# Branch-level PSV filename pattern
-# e.g.  nwsa_report_18022026_001.psv
-nwsa.branch-filename-pattern=nwsa_report_{fileDate}_{branchCode}.psv
+                if (line == null) {
+                    break;
+                }
 
-# Variance threshold heads whose |today-yesterday| exceeds this (in crore) are reported
-nwsa.failed-threshold-crore=500
+                String normalized = line.trim();
 
-# Output directory for generated report files in HDFS
-# Final path: /reports/nwsa_variance/{date}/nwsa_variance_{date}.pdf|psv
-nwsa.generated-report-root=/reports
+                if (normalized.startsWith("BRANCH :")) {
 
-# Number of parallel threads for branch-file I/O (tune to HDFS / disk concurrency)
-nwsa.branch-parallelism=32
+                    int idx = normalized.indexOf('-');
 
-# Kafka integration
+                    if (idx > -1 && idx + 1 < normalized.length()) {
+                        return normalized.substring(idx + 1).trim();
+                    }
+                }
+            }
 
-spring.kafka.bootstrap-servers=kafka-0.kafka.be-test.svc.cluster.local:9092
-# spring.kafka.bootstrap-servers=${KAFKA_CONSUMER_BOOTSTRAP_SERVERS}
-spring.kafka.consumer.group-id=nwsa-variance-group
-spring.kafka.consumer.auto-offset-reset=latest
-spring.kafka.producer.key-serializer=org.apache.kafka.common.serialization.StringSerializer
-spring.kafka.producer.value-serializer=org.springframework.kafka.support.serializer.JsonSerializer
-spring.kafka.consumer.key-deserializer=org.apache.kafka.common.serialization.StringDeserializer
-spring.kafka.consumer.value-deserializer=org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
-spring.kafka.consumer.properties.spring.deserializer.value.delegate.class=org.springframework.kafka.support.serializer.JsonDeserializer
-spring.kafka.consumer.properties.spring.json.trusted.packages=com.fincore.NwsaVariance.kafka
-spring.kafka.consumer.properties.spring.json.value.default.type=com.fincore.NwsaVariance.kafka.NwsaVarianceTriggerEvent
+        } catch (IOException ignored) {
+        }
 
-nwsa.kafka.trigger-topic=nwsa-variance-report.trigger
-nwsa.kafka.started-topic=nwsa-variance-report.started
-nwsa.kafka.completed-topic=nwsa-variance-report.completed
-nwsa.kafka.failed-topic=nwsa-variance-report.failed
-nwsa.kafka.group-id=nwsa-variance-group
+        return defaultCode;
+    }
 
-report.logo.path=classpath:images/sbi-logo.png
+    // Reads one line with a maximum length restriction
+    private String readLimitedLine(BufferedReader reader) throws IOException {
+
+        StringBuilder line = new StringBuilder();
+        int ch;
+
+        while ((ch = reader.read()) != -1) {
+
+            if (ch == '\n' || ch == '\r') {
+                return line.toString();
+            }
+
+            if (line.length() >= MAX_LINE_LENGTH) {
+                throw new IOException("Maximum line length exceeded");
+            }
+
+            line.append((char) ch);
+        }
+
+        return line.length() == 0 ? null : line.toString();
+    }
+}
