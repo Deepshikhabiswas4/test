@@ -1,142 +1,261 @@
-CREATE OR REPLACE PROCEDURE SP_UPDATE_GL_BALANCE_BUCKET (
-    p_run_date IN DATE     DEFAULT SYSDATE,
-    p_is_rerun IN VARCHAR2 DEFAULT 'N'  -- 'N' = normal daily EOD, 'Y' = EOD re-run
-) AS
-    v_run_date     DATE := TRUNC(p_run_date);
-    v_fy_start     DATE;
-    v_prev_yr_end  DATE;
-    v_month        PLS_INTEGER;
-    v_fy_month     PLS_INTEGER; -- Financial year month index: APR=1, MAY=2, ..., MAR=12
-BEGIN
-    -- 1. Determine Financial Year boundaries (1st April to 31st March)
-    v_month := EXTRACT(MONTH FROM v_run_date);
-
-    IF v_month >= 4 THEN
-        v_fy_start := TRUNC(v_run_date, 'YYYY') + INTERVAL '3' MONTH; -- 01-APR of current year
-        v_fy_month := v_month - 3;                                     -- APR(4)->1 ... DEC(12)->9
-    ELSE
-        v_fy_start := ADD_MONTHS(TRUNC(v_run_date, 'YYYY'), -9);       -- 01-APR of prior year
-        v_fy_month := v_month + 9;                                     -- JAN(1)->10 ... MAR(3)->12
-    END IF;
-
-    v_prev_yr_end := v_fy_start - 1; -- 31-MAR (Opening Balance date)
-
-    -- 2. Merge GL_BAL (CB) + GL_BALANCE_YEAR_END (OB) into GL_BALANCE_BUCKET
-    MERGE INTO GL_BALANCE_BUCKET tgt
-    USING (
-        WITH ob_data AS (
-            SELECT
-                CGL,
-                CURRENCY,
-                BRANCH_CODE,
-                NVL(BALANCE, 0) AS OB
-            FROM GL_BALANCE_YEAR_END
-            WHERE TRUNC(BALANCE_DATE) = v_prev_yr_end
-        ),
-        gl_bal_data AS (
-            -- TODO: Verify exact table & column names of your GL_BAL table
-            SELECT
-                CGL,
-                CURRENCY,
-                BRANCH_CODE,
-                NVL(BALANCE, 0) AS CB
-            FROM GL_BAL
-            WHERE TRUNC(BALANCE_DATE) = v_run_date
-        )
-        SELECT
-            COALESCE(o.CGL, b.CGL) || '-' ||
-            COALESCE(o.CURRENCY, b.CURRENCY) || '-' ||
-            COALESCE(o.BRANCH_CODE, b.BRANCH_CODE) AS GLCC,
-            COALESCE(o.CGL, b.CGL)                 AS CGL,
-            COALESCE(o.CURRENCY, b.CURRENCY)       AS CURRENCY,
-            COALESCE(o.BRANCH_CODE, b.BRANCH_CODE) AS BRANCH_CODE,
-            NVL(o.OB, 0)                           AS OB,
-            NVL(b.CB, NVL(o.OB, 0))                AS CB
-        FROM ob_data o
-        FULL OUTER JOIN gl_bal_data b
-            ON  o.CGL         = b.CGL
-            AND o.CURRENCY    = b.CURRENCY
-            AND o.BRANCH_CODE = b.BRANCH_CODE
-    ) src
-    ON (
-            tgt.CGL         = src.CGL
-        AND tgt.CURRENCY    = src.CURRENCY
-        AND tgt.BRANCH_CODE = src.BRANCH_CODE
-    )
-    WHEN MATCHED THEN
-        UPDATE SET
-            tgt.OB = src.OB,
-            -- Rule for every month k (1=APR ... 12=MAR):
-            --   v_fy_month > k  -> keep prior closed month as-is
-            --   v_fy_month = k  -> CB - (OB + sum of prior months)
-            --   v_fy_month < k  -> reset to 0 (prevents stale data on cross-month re-run)
-            tgt.APR = CASE WHEN v_fy_month > 1  THEN tgt.APR
-                           WHEN v_fy_month = 1  THEN src.CB - src.OB
-                           ELSE 0 END,
-            tgt.MAY = CASE WHEN v_fy_month > 2  THEN tgt.MAY
-                           WHEN v_fy_month = 2  THEN src.CB - (src.OB + tgt.APR)
-                           ELSE 0 END,
-            tgt.JUN = CASE WHEN v_fy_month > 3  THEN tgt.JUN
-                           WHEN v_fy_month = 3  THEN src.CB - (src.OB + tgt.APR + tgt.MAY)
-                           ELSE 0 END,
-            tgt.JUL = CASE WHEN v_fy_month > 4  THEN tgt.JUL
-                           WHEN v_fy_month = 4  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN)
-                           ELSE 0 END,
-            tgt.AUG = CASE WHEN v_fy_month > 5  THEN tgt.AUG
-                           WHEN v_fy_month = 5  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL)
-                           ELSE 0 END,
-            tgt.SEP = CASE WHEN v_fy_month > 6  THEN tgt.SEP
-                           WHEN v_fy_month = 6  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG)
-                           ELSE 0 END,
-            tgt.OCT = CASE WHEN v_fy_month > 7  THEN tgt.OCT
-                           WHEN v_fy_month = 7  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP)
-                           ELSE 0 END,
-            tgt.NOV = CASE WHEN v_fy_month > 8  THEN tgt.NOV
-                           WHEN v_fy_month = 8  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT)
-                           ELSE 0 END,
-            tgt.DEC = CASE WHEN v_fy_month > 9  THEN tgt.DEC
-                           WHEN v_fy_month = 9  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV)
-                           ELSE 0 END,
-            tgt.JAN = CASE WHEN v_fy_month > 10 THEN tgt.JAN
-                           WHEN v_fy_month = 10 THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV + tgt.DEC)
-                           ELSE 0 END,
-            tgt.FEB = CASE WHEN v_fy_month > 11 THEN tgt.FEB
-                           WHEN v_fy_month = 11 THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV + tgt.DEC + tgt.JAN)
-                           ELSE 0 END,
-            tgt.MAR = CASE WHEN v_fy_month > 12 THEN tgt.MAR
-                           WHEN v_fy_month = 12 THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV + tgt.DEC + tgt.JAN + tgt.FEB)
-                           ELSE 0 END,
-            tgt.CLOSING         = src.CB,
-            tgt.LAST_UPDATED_ON = v_run_date
-        -- Normal EOD ('N'): only move forward (prevents duplicate/out-of-order runs)
-        -- Re-run EOD ('Y'): allow overwriting same-day or earlier rollback dates
-        WHERE TRUNC(tgt.LAST_UPDATED_ON) < v_run_date
-           OR UPPER(p_is_rerun) = 'Y'
-    WHEN NOT MATCHED THEN
-        INSERT (
-            GLCC, CGL, CURRENCY, BRANCH_CODE,
-            OB,
-            APR, MAY, JUN, JUL, AUG, SEP, OCT, NOV, DEC, JAN, FEB, MAR,
-            CLOSING, LAST_UPDATED_ON
-        ) VALUES (
-            src.GLCC, src.CGL, src.CURRENCY, src.BRANCH_CODE,
-            src.OB,
-            CASE WHEN v_fy_month = 1  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 2  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 3  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 4  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 5  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 6  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 7  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 8  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 9  THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 10 THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 11 THEN src.CB - src.OB ELSE 0 END,
-            CASE WHEN v_fy_month = 12 THEN src.CB - src.OB ELSE 0 END,
-            src.CB,
-            v_run_date
-        );
-
-    COMMIT;
-END SP_UPDATE_GL_BALANCE_BUCKET;
-/
+Running with gitlab-runner 19.4.1 (3c39fceb)
+  on dr_runner_29 FHZN0T8cr, system ID: s_37748334dac5
+  UUID: 01a1239a-600e-72e6-b3a5-e7f5576236df
+Resolving secrets
+Preparing the "docker" executor
+00:00
+Using Docker executor with image artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1 ...
+Using helper image:  artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.4.1 )
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1
+Using locally found image version due to "if-not-present" pull policy
+Using docker image sha256:efa512964a9870eb1b2a8f574386feb4747f150ecdf5f660d61806d0fdbc3c85 for artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1 with digest artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper@sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf ...
+Using helper image:  artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.4.1 )
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1
+Using docker image sha256:efa512964a9870eb1b2a8f574386feb4747f150ecdf5f660d61806d0fdbc3c85 for artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1 with digest artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper@sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf ...
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1
+Using locally found image version due to "if-not-present" pull policy
+Using docker image sha256:f870f1645e13e94b09e946dd2bf52c9e7a1a39b5c85b245ad8e1927e82fb313a for artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1 with digest artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9@sha256:26834e2b7839f7d5d440948c8d561124b44bd5305be9669b455ccff74eade7ed ...
+Preparing environment
+00:01
+Using helper image:  artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1  (overridden, default would be  registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:x86_64-v19.4.1 )
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1
+Using docker image sha256:efa512964a9870eb1b2a8f574386feb4747f150ecdf5f660d61806d0fdbc3c85 for artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper:x86_64-v19.4.1 with digest artifactory.jfrog.sbi:443/devsecops-docker-redhat-virtual/gitlab/gitlab-runner-helper@sha256:25db4eaaff9ff231b010eca4e189065b821b637a443897e14e0271a9faf370bf ...
+Using effective pull policy of [if-not-present] for container sha256:efa512964a9870eb1b2a8f574386feb4747f150ecdf5f660d61806d0fdbc3c85
+Running on runner-fhzn0t8cr-project-1759-concurrent-0 via DRPE3DSOPGRunners9App09...
+Getting source from Git repository
+00:03
+Gitaly correlation ID: 01M9YQZAYYJVK9C7E2518KSS9X
+Fetching changes with git depth set to 20...
+Reinitialized existing Git repository in /builds/cb-ops/fincore/fincorebackend/fincore_common_request_service/.git/
+Created fresh repository.
+Checking out 73ab80bf as detached HEAD (ref is feature_fortify_fix)...
+Removing .jfrog/
+Removing build.env
+Removing build_info_491233.json
+Removing target/
+Skipping Git submodules setup
+Downloading artifacts
+00:04
+Downloading artifacts for build_job (2598150)...
+Downloading artifacts from coordinator... ok        correlation_id=01M9YQZHRTBQS652NJT4704S5K id=2598150 status=200 token=eyJraWQiO
+Executing "step_script" stage of the job script
+00:28
+Using effective pull policy of [if-not-present] for container artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1
+Using docker image sha256:f870f1645e13e94b09e946dd2bf52c9e7a1a39b5c85b245ad8e1927e82fb313a for artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9:0.0.1 with digest artifactory.jfrog.sbi:443/dso-base-image/java-maven-images/rhel-jdk-21-maven3.8.9@sha256:26834e2b7839f7d5d440948c8d561124b44bd5305be9669b455ccff74eade7ed ...
+$ jf config add \--url="$JF_URL" \--xray-url="$JF_XRAY_URL" \--user="$JF_USER" \--access-token="$JF_TOKEN" \--interactive=false
+$ ls target
+fincore_common_request_service-73ab80bf-2598150.jar
+$ jf scan target/*.jar --watches=CB-OPS --fail=true
+11:47:39 [Info] JFrog Xray Indexer 3.150.38 is not cached locally. Downloading it now...
+2026/12/16 11:47:43 maxprocs: Leaving GOMAXPROCS=32: CPU quota undefined
+11:47:43 [Info] The downloaded Xray Indexer version is 3.150.38
+11:47:43 [Info] [Thread 0] Indexing file: target/fincore_common_request_service-73ab80bf-2598150.jar
+11:48:00 [Info] 2026/12/16 11:47:43 maxprocs: Leaving GOMAXPROCS=32: CPU quota undefined
+2026-12-16T06:17:51.259Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding org.slf4j:slf4j-api to :logback-classic: dependency again as already in list
+2026-12-16T06:17:51.259Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ch.qos.logback:logback-core to :logback-classic: dependency again as already in list
+2026-12-16T06:17:51.631Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ch.qos.logback:logback-core to :log4j-to-slf4j:2.25.5 dependency again as already in list
+2026-12-16T06:17:57.997Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ch.qos.logback:logback-core to commons-logging:commons-logging:1.3.6 dependency again as already in list
+2026-12-16T06:17:58.804Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ${project.groupId}:netty-transport to :netty-handler: dependency again as already in list
+2026-12-16T06:17:58.902Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ${project.groupId}:netty-transport to :netty-codec-base: dependency again as already in list
+2026-12-16T06:17:59.097Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ${project.groupId}:netty-transport to :netty-resolver-dns: dependency again as already in list
+2026-12-16T06:17:59.105Z [jfxia] [WARN ] [] [maven_extractor:103           ] [UnnamedContext                  ] skipping adding ${project.groupId}:netty-transport to :netty-codec-dns: dependency again as already in list
+11:48:01 [Info] Waiting for scan to complete on JFrog Xray...
+Security Violations
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE             | SEVERITY   | DIRECT                    | DIRECT       | AFFECTED                  | AFFECTED     | FIXED           | TYPE  |
+|                 |            | PACKAGE                   | PACKAGE      | COMPONENT                 | COMPONENT    | VERSIONS        |       |
+|                 |            |                           | VERSION      | NAME                      | VERSION      |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150713 | 💀Critical | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147429 | 💀Critical | io.netty:netty-handler    | 4.2.17.Final | io.netty:netty-handler    | 4.2.17.Final | [4.1.140.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.20.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59414  | 💀Critical | org.springframework.boot: | 4.1.1        | org.springframework.boot: | 4.1.1        | [4.0.10]        | Maven |
+|                 |            | spring-boot-security      |              | spring-boot-security      |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-110879 | 💀Critical | com.fasterxml.jackson.cor | 2.21.7       | com.fasterxml.jackson.cor | 2.21.7       | [2.18.12]       | Maven |
+|                 |            | e:jackson-databind        |              | e:jackson-databind        |              | [2.21.8]        |       |
+|                 |            |                           |              |                           |              | [2.22.4]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-110879 | 💀Critical | tools.jackson.core:jackso | 3.1.7        | tools.jackson.core:jackso | 3.1.7        | [3.1.8]         | Maven |
+|                 |            | n-databind                |              | n-databind                |              | [3.2.4]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150714 | 🔥High     | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147424 | 🔥High     | io.netty:netty-buffer     | 4.2.17.Final | io.netty:netty-buffer     | 4.2.17.Final | [4.1.140.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.20.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147407 | 🔥High     | io.netty:netty-handler    | 4.2.17.Final | io.netty:netty-handler    | 4.2.17.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147409 | 🔥High     | io.netty:netty-buffer     | 4.2.17.Final | io.netty:netty-buffer     | 4.2.17.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-133442 | 🔥High     | org.hibernate.orm:hiberna | 7.4.5.Final  | org.hibernate.orm:hiberna | 7.4.5.Final  | [7.2.26.Final]  | Maven |
+|                 |            | te-core                   |              | te-core                   |              | [7.4.17.Final]  |       |
+|                 |            |                           |              |                           |              | [8.0.0.CR2]     |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142441 | 🔥High     | io.netty:netty-handler    | 4.2.17.Final | io.netty:netty-handler    | 4.2.17.Final | [4.1.139.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.19.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142444 | 🔥High     | io.netty:netty-codec-base | 4.2.17.Final | io.netty:netty-codec-base | 4.2.17.Final | [4.2.19.Final]  | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142440 | 🔥High     | io.netty:netty-codec-dns  | 4.2.17.Final | io.netty:netty-codec-dns  | 4.2.17.Final | [4.1.139.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.19.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🔥High     | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-29]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59378  | 🔥High     | org.springframework.boot: | 4.1.1        | org.springframework.boot: | 4.1.1        | [3.4.19]        | Maven |
+|                 |            | spring-boot-actuator      |              | spring-boot-actuator      |              | [3.5.18]        |       |
+|                 |            |                           |              |                           |              | [4.0.10]        |       |
+|                 |            |                           |              |                           |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59333  | 🔥High     | org.springframework.secur | 7.1.1        | org.springframework.secur | 7.1.1        | [7.1.3]         | Maven |
+|                 |            | ity:spring-security-core  |              | ity:spring-security-core  |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59374  | 🔥High     | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-beans                   |              | g-beans                   |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🔥High     | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-27]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🔥High     | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-27]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🔥High     | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-25]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🔥High     | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-25]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142548 | 🎃Medium   | com.fasterxml.jackson.cor | 2.21.7       | com.fasterxml.jackson.cor | 2.21.7       | [2.18.13]       | Maven |
+|                 |            | e:jackson-databind        |              | e:jackson-databind        |              | [2.21.9]        |       |
+|                 |            |                           |              |                           |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142546 | 🎃Medium   | com.fasterxml.jackson.cor | 2.21.7       | com.fasterxml.jackson.cor | 2.21.7       | [2.21.10]       | Maven |
+|                 |            | e:jackson-databind        |              | e:jackson-databind        |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142546 | 🎃Medium   | tools.jackson.core:jackso | 3.1.7        | tools.jackson.core:jackso | 3.1.7        | [3.1.10]        | Maven |
+|                 |            | n-databind                |              | n-databind                |              | [3.3.1]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150521 | 🎃Medium   | com.fasterxml.jackson.cor | 2.21.7       | com.fasterxml.jackson.cor | 2.21.7       | [2.18.13]       | Maven |
+|                 |            | e:jackson-databind        |              | e:jackson-databind        |              | [2.21.10]       |       |
+|                 |            |                           |              |                           |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150521 | 🎃Medium   | tools.jackson.core:jackso | 3.1.7        | tools.jackson.core:jackso | 3.1.7        | [3.1.10]        | Maven |
+|                 |            | n-databind                |              | n-databind                |              | [3.3.1]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142547 | 🎃Medium   | tools.jackson.core:jackso | 3.1.7        | tools.jackson.core:jackso | 3.1.7        | [3.1.10]        | Maven |
+|                 |            | n-core                    |              | n-core                    |              | [3.3.1]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142547 | 🎃Medium   | com.fasterxml.jackson.cor | 2.21.7       | com.fasterxml.jackson.cor | 2.21.7       | [2.21.10]       | Maven |
+|                 |            | e:jackson-core            |              | e:jackson-core            |              | [2.23.1]        |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150716 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-150715 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.6.0-2]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147405 | 🎃Medium   | io.netty:netty-handler    | 4.2.17.Final | io.netty:netty-handler    | 4.2.17.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147416 | 🎃Medium   | io.netty:netty-buffer     | 4.2.17.Final | io.netty:netty-buffer     | 4.2.17.Final | [4.1.140.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.20.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147413 | 🎃Medium   | io.netty:netty-buffer     | 4.2.17.Final | io.netty:netty-buffer     | 4.2.17.Final | [4.1.140.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.20.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147417 | 🎃Medium   | io.netty:netty-resolver-d | 4.2.17.Final | io.netty:netty-resolver-d | 4.2.17.Final | [4.1.140.Final] | Maven |
+|                 |            | ns                        |              | ns                        |              | [4.2.20.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-142446 | 🎃Medium   | io.netty:netty-handler    | 4.2.17.Final | io.netty:netty-handler    | 4.2.17.Final | [4.1.139.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.19.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.6.0-1]       | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-29]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59431  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-expression              |              | g-expression              |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59430  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-expression              |              | g-expression              |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59432  | 🎃Medium   | org.springframework.kafka | 4.1.1        | org.springframework.kafka | 4.1.1        | [4.0.9]         | Maven |
+|                 |            | :spring-kafka             |              | :spring-kafka             |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59419  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-web                     |              | g-web                     |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59413  | 🎃Medium   | org.springframework.boot: | 4.1.1        | org.springframework.boot: | 4.1.1        | [4.0.10]        | Maven |
+|                 |            | spring-boot-actuator      |              | spring-boot-actuator      |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59391  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-messaging               |              | g-messaging               |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59406  | 🎃Medium   | org.springframework.kafka | 4.1.1        | org.springframework.kafka | 4.1.1        | [4.0.9]         | Maven |
+|                 |            | :spring-kafka             |              | :spring-kafka             |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59398  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-web                     |              | g-web                     |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59399  | 🎃Medium   | org.springframework.kafka | 4.1.1        | org.springframework.kafka | 4.1.1        | [4.0.9]         | Maven |
+|                 |            | :spring-kafka             |              | :spring-kafka             |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59409  | 🎃Medium   | org.springframework.boot: | 4.1.1        | org.springframework.boot: | 4.1.1        | [4.0.10]        | Maven |
+|                 |            | spring-boot-actuator      |              | spring-boot-actuator      |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59389  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-web                     |              | g-web                     |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59394  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-webmvc                  |              | g-webmvc                  |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59373  | 🎃Medium   | org.springframework.boot: | 4.1.1        | org.springframework.boot: | 4.1.1        | [4.0.10]        | Maven |
+|                 |            | spring-boot-data-redis    |              | spring-boot-data-redis    |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59273  | 🎃Medium   | org.springframework.secur | 7.1.1        | org.springframework.secur | 7.1.1        | [7.0.9]         | Maven |
+|                 |            | ity:spring-security-web   |              | ity:spring-security-web   |              | [7.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59418  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-core                    |              | g-core                    |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59392  | 🎃Medium   | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-messaging               |              | g-messaging               |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-27]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-26]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59171  | 🎃Medium   | org.json:json             | 20240303     | org.json:json             | 20240303     | [20260719]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-25]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 🎃Medium   | com.github.luben:zstd-jni | 1.5.7-14     | com.github.luben:zstd-jni | 1.5.7-14     | [1.5.7-17]      | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-147404 | 👻Low      | io.netty:netty-handler    | 4.2.17.Final | io.netty:netty-handler    | 4.2.17.Final | [4.1.142.Final] | Maven |
+|                 |            |                           |              |                           |              | [4.2.22.Final]  |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59429  | 👻Low      | org.springframework:sprin | 7.0.9        | org.springframework:sprin | 7.0.9        | [7.0.11]        | Maven |
+|                 |            | g-web                     |              | g-web                     |              |                 |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59401  | 👻Low      | org.springframework.kafka | 4.1.1        | org.springframework.kafka | 4.1.1        | [4.0.9]         | Maven |
+|                 |            | :spring-kafka             |              | :spring-kafka             |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59329  | 👻Low      | org.springframework.secur | 7.1.1        | org.springframework.secur | 7.1.1        | [7.0.9]         | Maven |
+|                 |            | ity:spring-security-core  |              | ity:spring-security-core  |              | [7.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+| CVE-2026-59372  | 👻Low      | org.springframework.boot: | 4.1.1        | org.springframework.boot: | 4.1.1        | [4.0.10]        | Maven |
+|                 |            | spring-boot-actuator      |              | spring-boot-actuator      |              | [4.1.3]         |       |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+|                 | 👻Low      | at.yawk.lz4:lz4-java      | 1.11.4       | at.yawk.lz4:lz4-java      | 1.11.4       | [1.12.1]        | Maven |
++-----------------+------------+---------------------------+--------------+---------------------------+--------------+-----------------+-------+
+License Compliance Violations
++---------------------------------------------+
+| No license compliance violations were found |
++---------------------------------------------+
+Operational Risk Violations
++-------------------------------------------+
+| No operational risk violations were found |
++-------------------------------------------+
+11:48:06 [Info] Trace ID for JFrog Platform logs: 4b1c6db172b7d719
+11:48:06 [Error] One or more of the detected violations are configured to fail the build that including them
+Cleaning up project directory and file based variables
+00:01
+ERROR: Job failed: exit code 3
