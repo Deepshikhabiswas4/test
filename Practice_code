@@ -1,32 +1,55 @@
-private OutputDirectories resolveOutputDirectories(
-        FileSystem hdfs, String reportId, String safeDate) {
+private void submitWrite(
+        List<Future<?>> pending,
+        FileSystem hdfs,
+        org.apache.hadoop.fs.Path dir,
+        String fileName,
+        StringBuilder content,
+        String branch,
+        StringBuilder errorSb,
+        StreamStats stats) {
+
+    if (content == null || fileName == null) {
+        return;
+    }
+
+    // Step 1: Validate the complete filename
+    pathValidator.validateFileName(fileName);
 
     try {
-        String reportSegment = reportId.toLowerCase();
+        // Step 2: Validate the output directory
+        pathValidator.validateDirectoryPath(
+                hdfs, basePath, dir);
 
-        // Construct paths using the centralized validator
-        org.apache.hadoop.fs.Path asciiDir =
-                pathValidator.resolveDirectory(
-                        hdfs,
-                        basePath,
-                        safeDate,
-                        "tb_ascii_files",
-                        reportSegment
-                );
+        // Step 3: Construct the final HDFS file path
+        org.apache.hadoop.fs.Path target =
+                new org.apache.hadoop.fs.Path(dir, fileName);
 
-        org.apache.hadoop.fs.Path reportDir =
-                pathValidator.resolveDirectory(
-                        hdfs,
-                        basePath,
-                        safeDate,
-                        "tb_ascii_report_files",
-                        reportSegment
-                );
+        // Step 4: Validate the complete file path
+        target = pathValidator.validateFilePath(
+                hdfs, basePath, target);
 
-        return new OutputDirectories(asciiDir, reportDir);
+        // Step 5: Convert content to bytes
+        final byte[] bytes =
+                content.toString().getBytes(StandardCharsets.UTF_8);
+
+        final org.apache.hadoop.fs.Path safeTarget = target;
+
+        // Step 6: Submit only the validated path to the writer
+        pending.add(
+                hdfsWriters.submit(() ->
+                        writeHdfsFile(
+                                hdfs,
+                                safeTarget,
+                                bytes,
+                                branch,
+                                errorSb,
+                                stats
+                        )
+                )
+        );
 
     } catch (IOException ex) {
         throw new PathValidationException(
-                "Unable to resolve TB ASCII output directories", ex);
+                "Unable to validate TB ASCII output file path", ex);
     }
 }
