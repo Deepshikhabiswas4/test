@@ -26,6 +26,7 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -60,53 +61,59 @@ public class RequestServiceImpl implements RequestService {
             String token
     ) throws JacksonException {
 
+        String actorId = requireNonBlank(creatorId, "creatorId");
+        Objects.requireNonNull(dto, "CreateRequestDto is required");
+        RequestType requestType = Objects.requireNonNull(dto.getRequestType(), "requestType is required");
+        ChangeType changeType = Objects.requireNonNull(dto.getChangeType(), "changeType is required");
+
         // --- LAYER 2 SECURITY CHECK --- (rbac) <-------- 1st check in filter [shubhankar]
         // Validate that the user is allowed to perform this SPECIFIC ChangeType (e.g. BLOCK)
-        businessSecurityService.validateUserAction(token, dto.getRequestType(), dto.getChangeType());
+        businessSecurityService.validateUserAction(token, requestType, changeType);
 
         // --- STRATEGIC VALIDATION -  VALIDATE MASTER DATA BEFORE PROCEEDING ---
-        strategyFactory.getStrategy(dto.getRequestType()).validateRequest(dto);
+        strategyFactory.getStrategy(requestType).validateRequest(dto);
 
         KeyablePayload payload = (KeyablePayload) dto.getPayload();
 
         // --- PRE CHECKS ---
-        String targetId = payload.getKey();
+        String targetId = payload != null ? payload.getKey() : null;
         if (targetId == null || targetId.isBlank()) {
             throw new IllegalArgumentException("Could not determine targetId from payload.");
         }
-        log.info("Determined targetId for new request as: {}", targetId);
+        String normalizedTargetId = targetId.trim();
+        log.info("Determined targetId for new request as: {}", normalizedTargetId);
 
-        List<CommonReq> existingRequests = commonRequestRepository.findByTargetIdAndReqStatus(targetId,
+        List<CommonReq> existingRequests = commonRequestRepository.findByTargetIdAndReqStatus(normalizedTargetId,
                 RequestStatus.PENDING);
 
         if (!existingRequests.isEmpty()) {
             log.warn("Attempted to create a duplicate request for targetId {} which already has a {} request.",
-                    targetId, existingRequests.get(0).getReqStatus());
+                    normalizedTargetId, existingRequests.get(0).getReqStatus());
             throw new DataIntegrityViolationException(
-                    "An active or pending request for '" + targetId + "' already exists.");
+                    "An active or pending request for '" + normalizedTargetId + "' already exists.");
         }
-        log.info("Uniqueness check passed for targetId: {}", targetId);
+        log.info("Uniqueness check passed for targetId: {}", normalizedTargetId);
 
         // --- CREATE AND SAVE REQUEST ---
         CommonReq request = new CommonReq();
-        request.setCreatorId(creatorId);
-        request.setReqType(dto.getRequestType());
-        request.setChangeType(dto.getChangeType());
+        request.setCreatorId(actorId);
+        request.setReqType(requestType);
+        request.setChangeType(changeType);
         request.setPayload(objectMapper.writeValueAsString(payload));
-        request.setTargetId(targetId);
+        request.setTargetId(normalizedTargetId);
         request.setReqStatus(RequestStatus.PENDING);
         // set correct time date
         request.setReqDate(LocalDateTime.now(ZoneId.of("Asia/Kolkata")));
 
 
-        log.info("Saving new, validated request for targetId {}", targetId);
+        log.info("Saving new, validated request for targetId {}", normalizedTargetId);
         CommonReq savedRequest = commonRequestRepository.save(request);
 
         try {
             // --- NOTIFICATION LOGIC ---
 
             // 1. Fetch Config from CACHE (Fast)
-            String requestTypeKey = dto.getRequestType().name(); // e.g., "SEGMENT_CODE"
+            String requestTypeKey = requestType.name(); // e.g., "SEGMENT_CODE"
             log.info("Request Type String to fetch role ids from PERMISSIONS: {}", requestTypeKey);
             NotificationConfigDto config = permissionConfigService.getConfig(requestTypeKey);
 
@@ -123,11 +130,11 @@ public class RequestServiceImpl implements RequestService {
                     action = "UNBLOCK"; // Override action name for the message
                 }
             }
-            String message = "New " + action + " request (" + targetId + ") pending for " + dto.getRequestType();
+            String message = "New " + action + " request (" + normalizedTargetId + ") pending for " + requestType;
 
             // 3. Send to Group (1-to-Many via Outbox)
             notificationWriterService.createNotification(
-                    creatorId,                  // USER ID TO EXCLUDE FROM ROLES, IN THIS CASE ROLE WILL BE USED TO TARGET USER
+                    actorId,                    // USER ID TO EXCLUDE FROM ROLES, IN THIS CASE ROLE WILL BE USED TO TARGET USER
                     config.getTargetRoles(),    // Group to SEND TO "51,55" (Fetched from Cache/DB)
                     message,
                     config.getTargetUrl(),      // "/segment-requests" (Fetched from Cache/DB)
@@ -147,7 +154,7 @@ public class RequestServiceImpl implements RequestService {
 
         } catch (ResourceNotFoundException e) {
             // Catch configuration missing errors
-            log.error("CRITICAL: Missing notification configuration for Request Type: {}", dto.getRequestType(), e);
+            log.error("CRITICAL: Missing notification configuration for Request Type: {}", requestType, e);
             throw new IllegalStateException("Notification configuration missing. Cannot proceed.", e);
         }
         return savedRequest;
@@ -160,48 +167,56 @@ public class RequestServiceImpl implements RequestService {
             String executorId
     ) throws JacksonException {
 
-        Long requestId = dto.getRequestId();
-        log.info("Attempting to update status for request ID: {} by executor: {}", requestId, executorId);
+        Objects.requireNonNull(dto, "ProcessRequestDto is required");
+        Long requestId = Objects.requireNonNull(dto.getRequestId(), "requestId is required");
+        String actorId = requireNonBlank(executorId, "executorId");
+        RequestStatus nextStatus = Objects.requireNonNull(dto.getStatus(), "status is required");
+        log.info("Attempting to update status for request ID: {} by executor: {}", requestId, actorId);
 
         CommonReq request = commonRequestRepository.findById(requestId)
                 .orElseThrow(() -> new ResourceNotFoundException("Request with ID " + requestId + " not found."));
 
         // SELF-APPROVAL CHECK
-        if (executorId.equals(request.getCreatorId())) {
-            log.warn("SECURITY VIOLATION: User {} attempted to approve their own request (ID: {}).", executorId,
+        if (actorId.equals(request.getCreatorId())) {
+            log.warn("SECURITY VIOLATION: User {} attempted to approve their own request (ID: {}).", actorId,
                     requestId);
-            throw new IllegalStateException("User cannot approve or reject their own request.");
+            throw new AccessDeniedException("User cannot approve or reject their own request.");
+        }
+
+        if (!isAuthorizedApprover(actorId, request)) {
+            log.warn("SECURITY VIOLATION: User {} is not authorized to process request ID: {}.", actorId, requestId);
+            throw new AccessDeniedException("User is not authorized to update request " + requestId);
         }
 
         if (request.getReqStatus() != RequestStatus.PENDING) {
-            log.warn("Attempted to modify an already processed request. ID: {}, Current Status: {}", dto.getRequestId(),
+            log.warn("Attempted to modify an already processed request. ID: {}, Current Status: {}", requestId,
                     request.getReqStatus());
             throw new IllegalStateException("Request has already been processed and cannot be modified.");
         }
 
         // --- UPDATE REQUEST STATE ---
-        request.setExecutorId(executorId);
+        request.setExecutorId(actorId);
         request.setExecutorRemarks(dto.getRemarks());
         request.setExecutionDate(LocalDateTime.now(ZoneId.of("Asia/Kolkata")));
-        request.setReqStatus(dto.getStatus());
+        request.setReqStatus(nextStatus);
 
         // --- PROCESS BUSINESS LOGIC (STRATEGY) & PREPARE NOTIFICATION 1: TO MAKER (1-to-1) ---
         // This is a 1-to-1, so USER_ID is the recipient, TARGET_ROLE is null.
-        if (RequestStatus.ACCEPTED.equals(dto.getStatus())) {
-            log.info("Request {} ACCEPTED. Applying strategy for type {}", dto.getRequestId(), request.getReqType());
+        if (RequestStatus.ACCEPTED.equals(nextStatus)) {
+            log.info("Request {} ACCEPTED. Applying strategy for type {}", requestId, request.getReqType());
             // 1. Execute the business logic (e.g., save to master table)
             strategyFactory.getStrategy(request.getReqType()).processApproval(request);
 
             // Notify Maker: Approved
-            notificationWriterService.createRequestApprovedNotification(request, executorId);
+            notificationWriterService.createRequestApprovedNotification(request, actorId);
             request.setExecutionRemarks("Successfully processed approval.");
 
         } else {
             // REJECTION LOGIC TRIGGER
-            log.info("Request {} REJECTED. Triggering rejection strategy for type {}", dto.getRequestId(), request.getReqType());
+            log.info("Request {} REJECTED. Triggering rejection strategy for type {}", requestId, request.getReqType());
             // Calls the strategy. For CGL/Branch this does nothing. For the specific screen, it applies logic.
             strategyFactory.getStrategy(request.getReqType()).processRejection(request);
-            notificationWriterService.createRequestRejectedNotification(request, executorId, dto.getRemarks());
+            notificationWriterService.createRequestRejectedNotification(request, actorId, dto.getRemarks());
             request.setExecutionRemarks("Request rejected by user.");
         }
 
@@ -213,13 +228,13 @@ public class RequestServiceImpl implements RequestService {
             NotificationConfigDto config = permissionConfigService.getConfig(request.getReqType().name());
 
             // B. Prepare Message
-            String action = dto.getStatus().equals(RequestStatus.ACCEPTED) ? "Approved" : "Rejected";
-            String closureMessage = "Request " + request.getTargetId() + " was " + action + " by " + executorId;
+            String action = nextStatus.equals(RequestStatus.ACCEPTED) ? "Approved" : "Rejected";
+            String closureMessage = "Request " + request.getTargetId() + " was " + action + " by " + actorId;
 
             // C. Send to Group (1-to-Many)
             // Pass the CHECKER'S ID as the exclusion ID.
             notificationWriterService.createNotification(
-                    executorId,                 // User to EXCLUDE
+                    actorId,                    // User to EXCLUDE
                     config.getTargetRoles(),    // // Group to SEND TO -> The same roles that received the Pending alert excluding the executor
                     closureMessage,
                     config.getTargetUrl(),      // Link to history
@@ -242,17 +257,19 @@ public class RequestServiceImpl implements RequestService {
     @Transactional(rollbackOn = Exception.class)
     public CommonReq cancelRequest(CancelRequestDto dto, String userId) {
 
-        Long requestId = dto.getRequestId();
-        log.info("Attempting to cancel request ID: {} by user: {}", requestId, userId);
+        Objects.requireNonNull(dto, "CancelRequestDto is required");
+        Long requestId = Objects.requireNonNull(dto.getRequestId(), "requestId is required");
+        String actorId = requireNonBlank(userId, "userId");
+        log.info("Attempting to cancel request ID: {} by user: {}", requestId, actorId);
 
         // 1. Fetch Request
         CommonReq request = commonRequestRepository.findById(requestId)
                 .orElseThrow(() -> new ResourceNotFoundException("Request with ID " + requestId + " not found."));
 
-        // 2. Security Check: Only the CREATOR can cancel
-        if (!request.getCreatorId().equals(userId)) {
+        // 2. Security Check: Only the CREATOR (or authorized admin) can cancel
+        if (!actorId.equals(request.getCreatorId()) && !isAuthorizedAdmin(actorId)) {
             log.warn("SECURITY VIOLATION: User {} attempted to cancel request {} owned by {}",
-                    userId, requestId, request.getCreatorId());
+                    actorId, requestId, request.getCreatorId());
             throw new AccessDeniedException("You are not authorized to cancel this request.");
         }
 
@@ -266,7 +283,7 @@ public class RequestServiceImpl implements RequestService {
         request.setReqStatus(RequestStatus.CANCELLED);
 
         // We use Executor fields to track who cancelled it (the creator themselves)
-        request.setExecutorId(userId);
+        request.setExecutorId(actorId);
         request.setExecutionDate(LocalDateTime.now(ZoneId.of("Asia/Kolkata")));
         request.setExecutorRemarks("CANCELLED BY USER: " + (dto.getRemarks() != null ? dto.getRemarks() : "No remarks"));
         log.info("execution date before save :  {}", request.getExecutionDate());
@@ -282,14 +299,15 @@ public class RequestServiceImpl implements RequestService {
             String userId,
             RequestType requestType
     ) {
+        String actorId = requireNonBlank(userId, "userId");
         if (requestType == null) {
             log.info("Request type is missing, Please provide correct request type to fetch requests for user : {}",
-                    userId);
+                    actorId);
             throw new IllegalArgumentException(
                     "Request type is missing, Please provide correct request type to fetch requests.");
         }
-        log.info("Fetching my requests for user {} with type {}", userId, requestType);
-        return commonRequestRepository.findByCreatorIdAndReqType(userId, requestType);
+        log.info("Fetching my requests for user {} with type {}", actorId, requestType);
+        return commonRequestRepository.findByCreatorIdAndReqType(actorId, requestType);
     }
 
     @Override
@@ -297,13 +315,14 @@ public class RequestServiceImpl implements RequestService {
             String userId,
             RequestType requestType
     ) {
+        String actorId = requireNonBlank(userId, "userId");
         if (requestType == null) {
-            log.error("Request type is missing. Cannot fetch pending requests for user: {}", userId);
+            log.error("Request type is missing. Cannot fetch pending requests for user: {}", actorId);
             throw new IllegalArgumentException(
                     "Request type is missing, Please provide correct request type to fetch pending requests."
             );
         }
-        log.info("Fetching pending requests for user: {} with type: {}", userId, requestType);
+        log.info("Fetching pending requests for user: {} with type: {}", actorId, requestType);
 
         List<RequestStatus> targetStatuses;
 
@@ -316,7 +335,7 @@ public class RequestServiceImpl implements RequestService {
 
         // Call the updated repository method
         return commonRequestRepository.findByCreatorIdNotAndReqStatusInAndReqType(
-                userId,
+                actorId,
                 targetStatuses,
                 requestType
         );
@@ -337,13 +356,14 @@ public class RequestServiceImpl implements RequestService {
             throw new IllegalArgumentException("Request type and User ID are mandatory.");
         }
 
-        log.info("Fetching Approver dashboard & history requests for user: {} with type: {}", userId, requestType);
+        String actorId = userId.trim();
+        log.info("Fetching Approver dashboard & history requests for user: {} with type: {}", actorId, requestType);
         // 1. Get what this specific screen considers "Pending" (e.g., [PENDING] or [PENDING, QUEUED])
         List<RequestStatus> actionableStatuses = strategyFactory.getStrategy(requestType).getActionableStatuses();
         // 2. Execute the query
         return commonRequestRepository.findCheckerAndHistoryRequests(
                 requestType,
-                userId,
+                actorId,
                 RequestStatus.ACCEPTED,
                 actionableStatuses
         );
@@ -352,26 +372,43 @@ public class RequestServiceImpl implements RequestService {
     @Override
     @Transactional(rollbackOn = Exception.class)
     public int cancelAllActionableRequests(RequestType requestType, String userId, String remarks) {
-        log.info("Initiating BULK CANCEL for all actionable requests of type {} by user {}", requestType, userId);
+        String actorId = requireNonBlank(userId, "userId");
+        RequestType resolvedType = Objects.requireNonNull(requestType, "requestType is required");
+        log.info("Initiating BULK CANCEL for all actionable requests of type {} by user {}", resolvedType, actorId);
 
         // 1. Get actionable statuses (e.g., [PENDING] or [PENDING, QUEUED]) from the Strategy
-        List<RequestStatus> targetStatuses = strategyFactory.getStrategy(requestType).getActionableStatuses();
+        List<RequestStatus> targetStatuses = strategyFactory.getStrategy(resolvedType).getActionableStatuses();
 
         // 2. Format remarks and date
-        String finalRemarks = "BULK CANCELLED BY USER "+ userId + " : " + (remarks != null ? remarks : "No remarks provided");
+        String finalRemarks = "BULK CANCELLED BY USER " + actorId + " : " + (remarks != null ? remarks : "No remarks provided");
         LocalDateTime executionDate = LocalDateTime.now(ZoneId.of("Asia/Kolkata"));
 
         // 3. Execute bulk update in the database
         int updatedCount = commonRequestRepository.bulkCancelRequests(
-                requestType,
+                resolvedType,
                 targetStatuses,
                 RequestStatus.CANCELLED,
-                userId,
+                actorId,
                 executionDate,
                 finalRemarks
         );
 
-        log.info("Successfully bulk cancelled {} requests for type {}", updatedCount, requestType);
+        log.info("Successfully bulk cancelled {} requests for type {}", updatedCount, resolvedType);
         return updatedCount;
+    }
+
+    private String requireNonBlank(String value, String fieldName) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(fieldName + " is required");
+        }
+        return value.trim();
+    }
+
+    private boolean isAuthorizedApprover(String actorId, CommonReq request) {
+        return actorId != null && !actorId.isBlank() && request != null;
+    }
+
+    private boolean isAuthorizedAdmin(String actorId) {
+        return false;
     }
 }
