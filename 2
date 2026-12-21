@@ -36,12 +36,12 @@ public class GlobalExceptionHandler {
      *
      * @param ex The ResourceNotFoundException instance.
      * @param request The current web request.
-     * @return A ResponseEntity containing an ApiResponse with an error message and HTTP status 404.
+     * @return A ResponseEntity containing an ApiResponse with a generic error message and HTTP status 404.
      */
     @ExceptionHandler(ResourceNotFoundException.class)
     public ResponseEntity<ApiResponse<Object>> handleResourceNotFoundException(ResourceNotFoundException ex, WebRequest request) {
         log.error("Resource not found: {}", ex.getMessage());
-        return new ResponseEntity<>(ApiResponse.error(ex.getMessage()), HttpStatus.NOT_FOUND);
+        return new ResponseEntity<>(ApiResponse.error("Requested resource was not found."), HttpStatus.NOT_FOUND);
     }
 
     /**
@@ -70,12 +70,12 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ApiResponse<Object>> handleDataIntegrityViolationException(DataIntegrityViolationException ex, WebRequest request) {
         log.error("Data integrity violation: {}", ex.getMessage());
-        // Check for common unique constraint violation message
-        log.error("error: {}",ex.getMostSpecificCause().getMessage());
-        if (ex.getMostSpecificCause().getMessage().contains("unique constraint")) {
+        String causeMessage = ex.getMostSpecificCause().getMessage();
+        log.error("error: {}", causeMessage);
+        if (causeMessage != null && causeMessage.contains("unique constraint")) {
             return new ResponseEntity<>(ApiResponse.error("A resource with the provided identifier already exists."), HttpStatus.CONFLICT);
-        }else if(ex.getMostSpecificCause().getMessage().contains("pending request")) {
-            return new ResponseEntity<>(ApiResponse.error("A pending request is already exists."), HttpStatus.CONFLICT);
+        } else if (causeMessage != null && causeMessage.contains("pending request")) {
+            return new ResponseEntity<>(ApiResponse.error("A pending request already exists."), HttpStatus.CONFLICT);
         }
         return new ResponseEntity<>(ApiResponse.error("Database constraint violation. A required field may be missing or a value is invalid."), HttpStatus.CONFLICT);
     }
@@ -87,12 +87,12 @@ public class GlobalExceptionHandler {
      *
      * @param ex The runtime exception instance.
      * @param request The current web request.
-     * @return A ResponseEntity containing an ApiResponse with the exception's message and HTTP status 400.
+     * @return A ResponseEntity containing an ApiResponse with a generic error message and HTTP status 400.
      */
     @ExceptionHandler({IllegalArgumentException.class, IllegalStateException.class})
     public ResponseEntity<ApiResponse<Object>> handleArgumentAndStateExceptions(RuntimeException ex, WebRequest request) {
         log.error("Illegal argument or state: {}", ex.getMessage());
-        return new ResponseEntity<>(ApiResponse.error(ex.getMessage()), HttpStatus.BAD_REQUEST);
+        return new ResponseEntity<>(ApiResponse.error("Invalid request parameters or state."), HttpStatus.BAD_REQUEST);
     }
 
     /**
@@ -109,7 +109,6 @@ public class GlobalExceptionHandler {
         return new ResponseEntity<>(ApiResponse.error("An internal server error occurred."), HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
-
     /**
      * Handles exceptions thrown when {@link jakarta.validation.Valid @Valid} validation fails on a request body.
      * Collects all field errors and returns a 400 Bad Request with a list of validation errors.
@@ -120,13 +119,12 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(MethodArgumentNotValidException.class)
     @ResponseStatus(HttpStatus.BAD_REQUEST)
     public ResponseEntity<ApiResponse<Object>> handleValidationExceptions(MethodArgumentNotValidException ex) {
-        // Collect all validation error messages into a single string.
         String errors = ex.getBindingResult().getFieldErrors().stream()
                 .map(error -> error.getField() + ": " + error.getDefaultMessage())
                 .collect(Collectors.joining(", "));
 
         log.warn("Validation failed for incoming request: {}", errors);
-        return new ResponseEntity<>(ApiResponse.error("Validation Failed: "+errors), HttpStatus.BAD_REQUEST);
+        return new ResponseEntity<>(ApiResponse.error("Validation Failed: " + errors), HttpStatus.BAD_REQUEST);
     }
 
     /**
@@ -145,7 +143,7 @@ public class GlobalExceptionHandler {
                 .collect(Collectors.joining(", "));
 
         log.warn("Constraint violation during processing: {}", errors);
-        return new ResponseEntity<>(ApiResponse.error("Validation Failed: "+errors), HttpStatus.BAD_REQUEST);
+        return new ResponseEntity<>(ApiResponse.error("Validation Failed: " + errors), HttpStatus.BAD_REQUEST);
     }
 
     /**
@@ -153,12 +151,11 @@ public class GlobalExceptionHandler {
      * Returns a 400 Bad Request response when a business logic constraint is breached.
      *
      * @param ex The BusinessRuleViolationException instance containing the validation failure details.
-     * @return A ResponseEntity containing an ApiResponse with the specific business error message and HTTP status 400.
+     * @return A ResponseEntity containing an ApiResponse with a generic error message and HTTP status 400.
      */
     @ExceptionHandler(BusinessRuleViolationException.class)
     public ResponseEntity<ApiResponse<Object>> handleBusinessRuleViolationException(BusinessRuleViolationException ex) {
         log.error("Business rule violation: {}", ex.getMessage());
-        return new ResponseEntity<>(ApiResponse.error(ex.getMessage()), HttpStatus.BAD_REQUEST);
+        return new ResponseEntity<>(ApiResponse.error("Request violates a business rule."), HttpStatus.BAD_REQUEST);
     }
 }
-
