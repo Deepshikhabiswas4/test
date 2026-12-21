@@ -1,143 +1,176 @@
-package com.tcs.fincore.CommonRequestService.controller;
+package com.tcs.fincore.CommonRequestService.dto;
 
-import tools.jackson.core.JacksonException;
-import com.fincore.commonutilities.jwt.JwtUtil;
-import com.tcs.fincore.CommonRequestService.dto.*;
-import com.tcs.fincore.CommonRequestService.model.CommonReq;
-import com.tcs.fincore.CommonRequestService.service.RequestService;
+import com.fasterxml.jackson.annotation.JsonSubTypes;
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import com.tcs.fincore.CommonRequestService.dto.payload.Payload;
+import com.tcs.fincore.CommonRequestService.model.enums.ChangeType;
+import com.tcs.fincore.CommonRequestService.model.enums.RequestType;
+
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.HttpStatus;
-import org.springframework.web.bind.WebDataBinder;
-import org.springframework.web.bind.annotation.*;
-
-import java.util.List;
+import jakarta.validation.constraints.NotNull;
+import lombok.Getter;
+import lombok.Setter;
 
 /**
- * RequestController :-
- * <p>
- * This controller handles API requests related to creating, retrieving, and processing common requests within the FinCore Application.
- * It provides endpoints for users to manage their requests, view pending items, and for approvers to update request statuses.
+ * Data Transfer Object (DTO) for creating a new administrative request within
+ * the system.
+ * This class uses Jackson annotations to handle polymorphic deserialization of
+ * the {@link Payload} field,
+ * dynamically determining the concrete payload type based on the value of the
+ * {@code requestType} field.
  *
- * @author Shubhankar [v1018405]
- * @version 1.0
- * @since 2025-10-01
+ * It is used as the input model for REST API endpoints that create requests
+ * (e.g., POST /requests).
  */
-@RestController
-@RequiredArgsConstructor
-@Slf4j
-@RequestMapping("/api")
-public class RequestController {
+@Getter
+@Setter
+public class CreateRequestDto {
 
-    private final RequestService requestService;
-    private final JwtUtil jwtUtil;
+        /**
+         * Specifies the type of entity being requested for change (e.g., SEGMENT,
+         * BRANCH, CURRENCY).
+         * Jackson automatically maps the incoming JSON string value to the
+         * corresponding {@link RequestType} enum constant.
+         * This field is also used by {@link JsonTypeInfo} to select the correct
+         * concrete payload DTO class.
+         */
+        @NotNull(message = "Request Type cannot be null.")
+        private RequestType requestType;
 
-    @InitBinder("createRequestDto")
-    public void initCreateRequestBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestType", "changeType", "payload");
-    }
+        /**
+         * Specifies the nature of the change requested (e.g., CREATE, UPDATE, DELETE).
+         */
+        @NotNull(message = "Change Type cannot be null.")
+        private ChangeType changeType;
 
-    @InitBinder("filterDto")
-    public void initFilterBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestType");
-    }
+        /**
+         * The identifier of the target entity the request pertains to. This is optional
+         * and may be null
+         * (e.g., when creating a new entity where the ID is not yet known).
+         */
+        private String targetId;
 
-    @InitBinder("processRequestDto")
-    public void initProcessRequestBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestId", "status", "remarks");
-    }
+        /**
+         * The specific details and data required for the request.
+         * The actual class implementing {@link Payload} is determined at runtime based
+         * on the value of {@code requestType}.
+         * The {@link Valid @Valid} annotation ensures that nested validation
+         * constraints within the specific payload DTO are checked.
+         */
+        @NotNull(message = "Payload cannot be null.")
+        @Valid // Triggers validation of the nested payload object
+        @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, // Use the logical name to determine the subtype
+                include = JsonTypeInfo.As.EXTERNAL_PROPERTY, // The property defining the type is a sibling
+                // field
+                property = "requestType" // The sibling field that determines the payload type
+        )
+        @JsonSubTypes({
+                @JsonSubTypes.Type(value = SegmentPayloadDto.class, name = "SEGMENT_CODE"),
+                @JsonSubTypes.Type(value = CglPayloadDto.class, name = "CGL_CODE"),
+                @JsonSubTypes.Type(value = BranchRequestPayloadDTO.class, name = "BRANCH"),
+                @JsonSubTypes.Type(value = CircleRequestPayloadDTO.class, name = "CIRCLE"),
+                @JsonSubTypes.Type(value = StateReqPayloadDto.class, name = "STATE"),
+                @JsonSubTypes.Type(value = CurrencyMasterDto.class, name = "CURRENCY"),
+                @JsonSubTypes.Type(value = CalenderConfigPayloadDto.class, name = "CALENDER"),
+                @JsonSubTypes.Type(value = CurrencyRateChangeDto.class, name = "CURRENCY_RATE_CHANGE"),
+                @JsonSubTypes.Type(value = FIleTypeDTO.class, name = "FILE_TYPE_MASTER"),
+                @JsonSubTypes.Type(value = MainDataParamPayload.class, name = "MAIN_DATA_PARAMETERS"),
+                @JsonSubTypes.Type(value = LhoTransferPayloadDto.class, name = "YEAR_END_PROFIT_TRANSFER")
+        })
+        private Payload payload;
+}
 
-    @InitBinder("cancelRequestDto")
-    public void initCancelRequestBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestId", "remarks");
-    }
 
-    @InitBinder("bulkCancelDto")
-    public void initBulkCancelBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestType", "remarks");
-    }
 
-    @PostMapping("/create-request")
-    @ResponseStatus(HttpStatus.CREATED)
-    public CommonReq createRequest(
-            @Valid @RequestBody CreateRequestDto createRequestDto,
-            @RequestHeader("Authorization") String token
-    ) throws JacksonException {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info("Received request creation call from user: {}", userId);
-        return requestService.createRequest(createRequestDto, userId, token);
-    }
+package com.tcs.fincore.CommonRequestService.dto;
 
-    // tab2 master screen
-    @PostMapping("/my-requests")
-    public List<CommonReq> getMyRequests(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody MyRequestFilterDto filterDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info(
-                "Received request for fetch data for the user: {} and request type: {}", userId,
-                filterDto.getRequestType()
-        );
-        return requestService.getMyRequests(userId, filterDto.getRequestType());
-    }
+import com.tcs.fincore.CommonRequestService.model.enums.RequestType;
+import lombok.Data;
 
-    // accept
-    @PostMapping("/pending-requests")
-    public List<CommonReq> getPendingRequests(
-            @RequestHeader("Authorization") String authorizationHeader,
-            @Valid @RequestBody MyRequestFilterDto filterDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(authorizationHeader);
-        log.info("Received request for pending data for the request type: {}", filterDto.getRequestType());
-        return requestService.getPendingRequests(userId, filterDto.getRequestType());
-    }
+/**
+ * Dto for the payload of /my-requests endpoint
+ * Allows filtering of requests by their type
+ */
+@Data
+public class MyRequestFilterDto {
+    /**
+     * The type of request to filter by.
+     * This field is optional, If null, requests of all types will be returned.
+     */
+    private RequestType requestType;
+}
 
-    @GetMapping("/all-requests")
-    public List<CommonReq> getAllRequests(@RequestHeader("Authorization") String authorizationHeader) {
-        return requestService.getAllRequests();
-    }
 
-    @PatchMapping("/update-request")
-    public CommonReq updateRequestStatus(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody ProcessRequestDto processRequestDto
-    ) throws JacksonException {
-        String executorId = jwtUtil.getUserIdFromToken(token);
-        return requestService.updateRequestStatus(processRequestDto, executorId).get();
-    }
+package com.tcs.fincore.CommonRequestService.dto;
 
-    @PatchMapping("/cancel-request")
-    public CommonReq cancelRequest(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody CancelRequestDto cancelRequestDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info("Received cancellation request for request ID: {} from user: {}", cancelRequestDto.getRequestId(), userId);
-        return requestService.cancelRequest(cancelRequestDto, userId);
-    }
+import com.tcs.fincore.CommonRequestService.model.enums.RequestStatus;
+import jakarta.validation.constraints.Size;
+import jakarta.validation.constraints.NotNull;
+import lombok.Data;
 
-    @PostMapping("/active-requests")
-    public List<CommonReq> getActiveApproverAndHistoryRequests(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody MyRequestFilterDto filterDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info("REST request to get all active requests for type: {} and user {}", filterDto.getRequestType(), userId);
-        return requestService.getActiveApproverAndHistoryRequests(userId, filterDto.getRequestType());
-    }
+/**
+ * Data Transfer Object (DTO) used for processing an existing request within the system.
+ * This class encapsulates the necessary information to update the status and add remarks
+ * for a specific request ID.
+ */
+@Data
+public class ProcessRequestDto {
 
-    @PostMapping("/bulk-cancel")
-    public ApiResponse<String> bulkCancelRequests(
-            @Valid @RequestBody BulkCancelRequestDto bulkCancelDto,
-            @RequestHeader("Authorization") String token
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        int cancelledCount = requestService.cancelAllActionableRequests(
-                bulkCancelDto.getRequestType(), userId, bulkCancelDto.getRemarks());
+    /**
+     * The unique identifier for the request being processed.
+     * This field is mandatory and must not be null.
+     */
+    @NotNull(message = "Request Id cannot be null")
+    private Long requestId;
 
-        String resultMessage = "Successfully cancelled " + cancelledCount + " requests for " + bulkCancelDto.getRequestType();
-        return ApiResponse.success(resultMessage);
-    }
+    /**
+     * The new status to be assigned to the request.
+     * This field uses the {@link RequestStatus} enum and is mandatory.
+     */
+    @NotNull(message = "Status cannot be null")
+    private RequestStatus status;
+
+    /**
+     * Optional remarks or comments regarding the status update.
+     * This field is constrained to a maximum of 500 characters.
+     */
+    @Size(max = 500, message = "Remarks cannot exceed 500 characters")
+    private String remarks;
+}
+
+package com.tcs.fincore.CommonRequestService.dto;
+
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
+import lombok.Data;
+
+
+/**
+ * Data Transfer Object (DTO) used for cancel a pending request within the system.
+ * This class encapsulates the necessary information to cancel the status and add cancellation remarks
+ * for a specific request ID.
+ */
+@Data
+public class CancelRequestDto {
+
+    @NotNull(message = "Request Id cannot be null")
+    private Long requestId;
+
+    @Size(max = 500, message = "Remarks cannot exceed 500 characters")
+    private String remarks;
+
+}
+
+
+package com.tcs.fincore.CommonRequestService.dto;
+
+import com.tcs.fincore.CommonRequestService.model.enums.RequestType;
+import lombok.Getter;
+import lombok.Setter;
+
+@Getter
+@Setter
+public class BulkCancelRequestDto {
+    private RequestType requestType;
+    private String remarks; // This will be null if not provided in JSON
 }
