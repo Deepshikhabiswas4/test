@@ -1,195 +1,164 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xmlns="http://maven.apache.org/POM/4.0.0"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
-    <modelVersion>4.0.0</modelVersion>
+package com.tcs.fincore.CommonRequestService.exception;
 
-    <parent>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.3</version>
-        <relativePath/> <!-- lookup parent from repository -->
-    </parent>
+import tools.jackson.core.JacksonException;
+import com.tcs.fincore.CommonRequestService.dto.ApiResponse;
 
-    <groupId>com.tcs.fincore</groupId>
-    <artifactId>CommonRequestService</artifactId>
-    <version>0.0.1</version>
-    <name>common-request-service</name>
-    <description>Service to handle all type of common requests</description>
-    <packaging>jar</packaging>
+import lombok.extern.slf4j.Slf4j;
 
-    <properties>
-        <java.version>21</java.version>
-        <lombok.version>1.18.38</lombok.version>
-        <tomcat.version>11.0.26</tomcat.version>
-        <spring-framework.version>7.0.11</spring-framework.version>
-        <jackson-bom.version>3.1.10</jackson-bom.version>
-        <jackson-2-bom.version>2.21.10</jackson-2-bom.version>
-        <netty.version>4.2.22.Final</netty.version>
-        <hibernate.version>7.4.17.Final</hibernate.version>
-        <snappy-java.version>1.1.10.10</snappy-java.version>
-        <lz4-java.version>1.11.4</lz4-java.version>
-        <zstd-jni.version>1.6.0-2</zstd-jni.version>
-    </properties>
+import java.util.stream.Collectors;
 
-    <dependencyManagement>
-        <dependencies>
-            <dependency>
-                <groupId>org.xerial.snappy</groupId>
-                <artifactId>snappy-java</artifactId>
-                <version>${snappy-java.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>at.yawk.lz4</groupId>
-                <artifactId>lz4-java</artifactId>
-                <version>${lz4-java.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.github.luben</groupId>
-                <artifactId>zstd-jni</artifactId>
-                <version>${zstd-jni.version}</version>
-            </dependency>
-        </dependencies>
-    </dependencyManagement>
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ControllerAdvice;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.context.request.WebRequest;
 
-    <dependencies>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-actuator</artifactId>
-        </dependency>
+import jakarta.validation.ConstraintViolationException;
 
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
-        </dependency>
+/**
+ * Global exception handler for the CommonRequestService.
+ * This class uses the {@link ControllerAdvice @ControllerAdvice} annotation to
+ * provide centralized exception handling across all controllers. It logs errors
+ * and returns consistent {@link ApiResponse} objects with appropriate HTTP
+ * status codes for various exception types.
+ */
+@ControllerAdvice
+@Slf4j
+public class GlobalExceptionHandler {
 
-        <dependency>
-            <groupId>org.projectlombok</groupId>
-            <artifactId>lombok</artifactId>
-            <version>${lombok.version}</version>
-            <optional>true</optional>
-        </dependency>
-        <!-- <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-tomcat</artifactId>
-        </dependency> -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-data-jpa</artifactId>
-        </dependency>
+    /**
+     * Handles {@link ResourceNotFoundException}.
+     * Returns an HTTP 404 Not Found response.
+     *
+     * @param ex The ResourceNotFoundException instance.
+     * @param request The current web request.
+     * @return A ResponseEntity containing an ApiResponse with an error message and HTTP status 404.
+     */
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<ApiResponse<Object>> handleResourceNotFoundException(ResourceNotFoundException ex, WebRequest request) {
+        log.error("Resource not found: {}", ex.getMessage());
+        return new ResponseEntity<>(ApiResponse.error(ex.getMessage()), HttpStatus.NOT_FOUND);
+    }
 
-        <!-- health metrics -->
-        <dependency>
-            <groupId>io.micrometer</groupId>
-            <artifactId>micrometer-registry-prometheus</artifactId>
-        </dependency>
+    /**
+     * Handles exceptions related to processing JSON payloads, such as malformed JSON or invalid data types.
+     * Catches {@link JacksonException} and {@link HttpMessageNotReadableException}.
+     * Returns an HTTP 400 Bad Request response.
+     *
+     * @param ex The exception instance.
+     * @param request The current web request.
+     * @return A ResponseEntity containing an ApiResponse with an error message and HTTP status 400.
+     */
+    @ExceptionHandler({JacksonException.class, HttpMessageNotReadableException.class})
+    public ResponseEntity<ApiResponse<Object>> handleJacksonException(Exception ex, WebRequest request) {
+        log.error("Error processing JSON payload: {}", ex.getMessage());
+        return new ResponseEntity<>(ApiResponse.error("Invalid request payload format. Please check the JSON structure and data types."), HttpStatus.BAD_REQUEST);
+    }
 
-        <dependency>
-            <groupId>com.oracle.database.jdbc</groupId>
-            <artifactId>ojdbc11</artifactId>
-            <scope>runtime</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.json</groupId>
-            <artifactId>json</artifactId>
-            <version>20260719</version>
-        </dependency>
+    /**
+     * Handles {@link DataIntegrityViolationException}, typically thrown when database constraints are violated.
+     * Checks for specific messages related to unique constraints or pending requests and returns a 409 Conflict status.
+     *
+     * @param ex The DataIntegrityViolationException instance.
+     * @param request The current web request.
+     * @return A ResponseEntity containing an ApiResponse with a specific or generic conflict error message and HTTP status 409.
+     */
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ResponseEntity<ApiResponse<Object>> handleDataIntegrityViolationException(DataIntegrityViolationException ex, WebRequest request) {
+        log.error("Data integrity violation: {}", ex.getMessage());
+        // Check for common unique constraint violation message
+        log.error("error: {}",ex.getMostSpecificCause().getMessage());
+        if (ex.getMostSpecificCause().getMessage().contains("unique constraint")) {
+            return new ResponseEntity<>(ApiResponse.error("A resource with the provided identifier already exists."), HttpStatus.CONFLICT);
+        }else if(ex.getMostSpecificCause().getMessage().contains("pending request")) {
+            return new ResponseEntity<>(ApiResponse.error("A pending request is already exists."), HttpStatus.CONFLICT);
+        }
+        return new ResponseEntity<>(ApiResponse.error("Database constraint violation. A required field may be missing or a value is invalid."), HttpStatus.CONFLICT);
+    }
 
-        <dependency>
-            <groupId>io.jsonwebtoken</groupId>
-            <artifactId>jjwt-api</artifactId>
-            <version>0.12.6</version>
-        </dependency>
-        <dependency>
-            <groupId>io.jsonwebtoken</groupId>
-            <artifactId>jjwt-impl</artifactId>
-            <version>0.12.6</version>
-        </dependency>
+    /**
+     * Handles general argument and state-related exceptions.
+     * Catches {@link IllegalArgumentException} and {@link IllegalStateException}.
+     * Returns an HTTP 400 Bad Request response.
+     *
+     * @param ex The runtime exception instance.
+     * @param request The current web request.
+     * @return A ResponseEntity containing an ApiResponse with the exception's message and HTTP status 400.
+     */
+    @ExceptionHandler({IllegalArgumentException.class, IllegalStateException.class})
+    public ResponseEntity<ApiResponse<Object>> handleArgumentAndStateExceptions(RuntimeException ex, WebRequest request) {
+        log.error("Illegal argument or state: {}", ex.getMessage());
+        return new ResponseEntity<>(ApiResponse.error(ex.getMessage()), HttpStatus.BAD_REQUEST);
+    }
 
-        <dependency>
-            <groupId>io.jsonwebtoken</groupId>
-            <artifactId>jjwt-jackson</artifactId>
-            <version>0.12.6</version>
-        </dependency>
-        <dependency>
-            <groupId>org.jetbrains</groupId>
-            <artifactId>annotations</artifactId>
-            <version>25.0.0</version>
-            <scope>compile</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-validation</artifactId>
-        </dependency>
+    /**
+     * A catch-all handler for any other unhandled exceptions.
+     * Ensures that unexpected errors are logged and a generic HTTP 500 Internal Server Error response is returned.
+     *
+     * @param ex The exception instance.
+     * @param request The current web request.
+     * @return A ResponseEntity containing a generic internal server error ApiResponse and HTTP status 500.
+     */
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<ApiResponse<Object>> handleGlobalException(Exception ex, WebRequest request) {
+        log.error("An unexpected error occurred: {}", ex.getMessage(), ex);
+        return new ResponseEntity<>(ApiResponse.error("An internal server error occurred."), HttpStatus.INTERNAL_SERVER_ERROR);
+    }
 
-        <dependency>
-            <groupId>com.fincore</groupId>
-            <artifactId>common-utilities</artifactId>
-            <version>2.0.0</version>
-        </dependency>
 
-        <!-- <dependency>
-            <groupId>org.springframework.data</groupId>
-            <artifactId>spring-data-redis</artifactId>
-        </dependency> -->
+    /**
+     * Handles exceptions thrown when {@link jakarta.validation.Valid @Valid} validation fails on a request body.
+     * Collects all field errors and returns a 400 Bad Request with a list of validation errors.
+     *
+     * @param ex The MethodArgumentNotValidException instance.
+     * @return A ResponseEntity containing an ApiResponse with detailed validation errors and HTTP status 400.
+     */
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public ResponseEntity<ApiResponse<Object>> handleValidationExceptions(MethodArgumentNotValidException ex) {
+        // Collect all validation error messages into a single string.
+        String errors = ex.getBindingResult().getFieldErrors().stream()
+                .map(error -> error.getField() + ": " + error.getDefaultMessage())
+                .collect(Collectors.joining(", "));
 
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-data-redis</artifactId>
-        </dependency>
+        log.warn("Validation failed for incoming request: {}", errors);
+        return new ResponseEntity<>(ApiResponse.error("Validation Failed: "+errors), HttpStatus.BAD_REQUEST);
+    }
 
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-cache</artifactId>
-        </dependency>
+    /**
+     * Handles exceptions thrown by the Jakarta Validator, for example,
+     * when validation is manually triggered or constraints on service methods are violated.
+     * Returns a 400 Bad Request with a list of constraint violations.
+     *
+     * @param ex The ConstraintViolationException instance.
+     * @return A ResponseEntity containing an ApiResponse with detailed constraint violations and HTTP status 400.
+     */
+    @ExceptionHandler(ConstraintViolationException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public ResponseEntity<ApiResponse<Object>> handleConstraintViolationException(ConstraintViolationException ex) {
+        String errors = ex.getConstraintViolations().stream()
+                .map(cv -> cv.getPropertyPath() + ": " + cv.getMessage())
+                .collect(Collectors.joining(", "));
 
-        <dependency>
-            <groupId>net.logstash.logback</groupId>
-            <artifactId>logstash-logback-encoder</artifactId>
-            <version>7.4</version>
-        </dependency>
+        log.warn("Constraint violation during processing: {}", errors);
+        return new ResponseEntity<>(ApiResponse.error("Validation Failed: "+errors), HttpStatus.BAD_REQUEST);
+    }
 
-        <dependency>
-            <groupId>org.springdoc</groupId>
-            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-            <version>2.3.0</version>
-        </dependency>
-        <!-- <dependency>
-            <groupId>org.apache.kafka</groupId>
-            <artifactId>kafka-clients</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.kafka</groupId>
-            <artifactId>spring-kafka</artifactId>
-        </dependency> -->
+    /**
+     * Handles {@link BusinessRuleViolationException}.
+     * Returns a 400 Bad Request response when a business logic constraint is breached.
+     *
+     * @param ex The BusinessRuleViolationException instance containing the validation failure details.
+     * @return A ResponseEntity containing an ApiResponse with the specific business error message and HTTP status 400.
+     */
+    @ExceptionHandler(BusinessRuleViolationException.class)
+    public ResponseEntity<ApiResponse<Object>> handleBusinessRuleViolationException(BusinessRuleViolationException ex) {
+        log.error("Business rule violation: {}", ex.getMessage());
+        return new ResponseEntity<>(ApiResponse.error(ex.getMessage()), HttpStatus.BAD_REQUEST);
+    }
+}
 
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-kafka</artifactId>
-        </dependency>
-    </dependencies>
-
-    <build>
-        <finalName>${project.artifactId}</finalName>
-        <plugins>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <configuration>
-                    <annotationProcessorPaths>
-                        <path>
-                            <groupId>org.projectlombok</groupId>
-                            <artifactId>lombok</artifactId>
-                            <version>${lombok.version}</version>
-                        </path>
-                    </annotationProcessorPaths>
-                </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.springframework.boot</groupId>
-                <artifactId>spring-boot-maven-plugin</artifactId>
-            </plugin>
-        </plugins>
-    </build>
-
-</project>
