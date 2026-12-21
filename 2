@@ -13,6 +13,7 @@ import com.tcs.fincore.CommonRequestService.repository.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 @Component
 @RequiredArgsConstructor
@@ -31,6 +32,7 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
     }
 
     @Override
+    @Transactional
     public void processApproval(CommonReq request) throws JacksonException {
         switch (request.getChangeType()) {
             case ADD -> handleCreate(request);
@@ -41,8 +43,6 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
         }
     }
 
-
-    // CREATE  (New report OR New version)
     private void handleCreate(CommonReq request) throws JacksonException {
 
         ReportTemplateDto payload = objectMapper.readValue(request.getPayload(), ReportTemplateDto.class);
@@ -56,12 +56,10 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
 
         Optional<ReportTemplate> activeOpt = reportTemplateRepository.findFirstByReportIdAndStatus(reportId, "ACTIVE");
 
-        // Same version already exists
         if (activeOpt.isPresent() && incomingVersion == activeOpt.get().getVersionNo()) {
             throw new IllegalStateException("Active version already exists for reportId " + reportId);
         }
 
-        // Deactivate old version (if any)
         if (activeOpt.isPresent()) {
             ReportTemplate old = activeOpt.get();
             old.setStatus("INACTIVE");
@@ -70,7 +68,6 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
             reportTemplateRepository.save(old);
         }
 
-        // Create new template row
         ReportTemplate template = new ReportTemplate();
         template.setReportId(reportId);
         template.setTemplateName((String) meta.getReportMeta().get("reportName"));
@@ -88,29 +85,26 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
         saveVariants(payload, savedTemplate, request, now);
     }
 
-
-    // UPDATE (Same version only, reportId can change)
     private void handleUpdate(CommonReq request) throws JacksonException {
 
         if (request.getTargetId() == null || request.getTargetId().isBlank()) {
             throw new IllegalArgumentException("TargetId required for UPDATE");
         }
 
-        ReportTemplate template = reportTemplateRepository.findById(request.getTargetId()).orElseThrow(() -> new ResourceNotFoundException("Template not found"));
+        ReportTemplate template = reportTemplateRepository.findById(request.getTargetId())
+                .orElseThrow(() -> new ResourceNotFoundException("Template not found"));
 
         ReportTemplateDto payload = objectMapper.readValue(request.getPayload(), ReportTemplateDto.class);
 
         ReportTemplateDto.TemplateMeta meta = payload.getTemplate();
         int incomingVersion = Integer.parseInt(meta.getTemplateMeta().getVersion());
 
-        // Version change not allowed in UPDATE
         if (incomingVersion != template.getVersionNo()) {
             throw new IllegalStateException("Version change not allowed in UPDATE. Use CREATE for new version.");
         }
 
         LocalDateTime now = LocalDateTime.now();
 
-        // Allow reportId change
         template.setReportId((String) meta.getReportMeta().get("reportId"));
         template.setTemplateName((String) meta.getReportMeta().get("reportName"));
         template.setDescription(meta.getTemplateMeta().getDescription());
@@ -120,20 +114,18 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
 
         ReportTemplate savedTemplate = reportTemplateRepository.save(template);
 
-        // Refresh variants completely
-        deleteVariants(savedTemplate.getTemplateId());
+        deleteVariants(savedTemplate);
         saveVariants(payload, savedTemplate, request, now);
     }
 
-
-    // DELETE (Soft delete)
     private void handleDelete(CommonReq request) {
 
         if (request.getTargetId() == null || request.getTargetId().isBlank()) {
             throw new IllegalArgumentException("TargetId required for DELETE");
         }
 
-        ReportTemplate template = reportTemplateRepository.findById(request.getTargetId()).orElseThrow(() -> new ResourceNotFoundException("Template not found"));
+        ReportTemplate template = reportTemplateRepository.findById(request.getTargetId())
+                .orElseThrow(() -> new ResourceNotFoundException("Template not found"));
 
         template.setStatus("INACTIVE");
         template.setUpdatedAt(LocalDateTime.now());
@@ -142,8 +134,6 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
         reportTemplateRepository.save(template);
     }
 
-
-    // VARIANT HANDLING
     private void saveVariants(ReportTemplateDto payload, ReportTemplate template, CommonReq request, LocalDateTime now) {
 
         for (ReportTemplateVariantDto dto : payload.getVariants()) {
@@ -165,27 +155,56 @@ public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
 
             if (dto.getParams() != null) {
                 for (ReportTemplateVariantParamDto p : dto.getParams()) {
-                    reportTemplateVariantParamDefRepository.save(ReportTemplateVariantParamDef.builder().variantId(variantId).paramName(p.getParamName()).label(p.getLabel()).paramType(p.getParamType()).required(p.isRequired() ? "Y" : "N").multiVal(p.isMultiValued() ? "Y" : "N").uiHint(p.getUiHint()).validation(p.getValidation()).createdAt(now).build());
+                    reportTemplateVariantParamDefRepository.save(
+                            ReportTemplateVariantParamDef.builder()
+                                    .variantId(variantId)
+                                    .paramName(p.getParamName())
+                                    .label(p.getLabel())
+                                    .paramType(p.getParamType())
+                                    .required(p.isRequired() ? "Y" : "N")
+                                    .multiVal(p.isMultiValued() ? "Y" : "N")
+                                    .uiHint(p.getUiHint())
+                                    .validation(p.getValidation())
+                                    .createdAt(now)
+                                    .build());
                 }
             }
 
             if (dto.getFilterRules() != null) {
                 for (ReportTemplateFilterRuleDto r : dto.getFilterRules()) {
-                    reportTemplateFilterRuleRepository.save(ReportTemplateFilterRule.builder().variantId(variantId).dbColumn(r.getDbColumn()).operator(r.getOperator()).paramName(r.getParamName()).scopeType(r.getScopeType()).scopeValue(r.getScopeValue()).createdAt(now).build());
+                    reportTemplateFilterRuleRepository.save(
+                            ReportTemplateFilterRule.builder()
+                                    .variantId(variantId)
+                                    .dbColumn(r.getDbColumn())
+                                    .operator(r.getOperator())
+                                    .paramName(r.getParamName())
+                                    .scopeType(r.getScopeType())
+                                    .scopeValue(r.getScopeValue())
+                                    .createdAt(now)
+                                    .build());
                 }
             }
         }
     }
 
-    private void deleteVariants(String templateId) {
-        reportTemplateVariantRepository.findByTemplateId(templateId).forEach(v -> {
-            reportTemplateVariantParamDefRepository.deleteByVariantId(v.getVariantId());
-            reportTemplateFilterRuleRepository.deleteByVariantId(v.getVariantId());
-            reportTemplateVariantRepository.delete(v);
-        });
+    private void deleteVariants(ReportTemplate template) {
+        if (template == null || template.getTemplateId() == null || template.getTemplateId().isBlank()) {
+            throw new IllegalArgumentException("Valid templateId is required to delete variants");
+        }
+
+        String templateId = template.getTemplateId();
+        List<ReportTemplateVariant> variants = reportTemplateVariantRepository.findByTemplateId(templateId);
+        for (ReportTemplateVariant variant : variants) {
+            Long variantId = variant.getVariantId();
+            if (variantId == null) {
+                continue;
+            }
+            reportTemplateVariantParamDefRepository.deleteByVariantId(variantId);
+            reportTemplateFilterRuleRepository.deleteByVariantId(variantId);
+            reportTemplateVariantRepository.delete(variant);
+        }
     }
 
-    // UTIL
     private String serialize(Object obj) {
         try {
             return objectMapper.writeValueAsString(obj);
