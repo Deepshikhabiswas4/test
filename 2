@@ -1,12 +1,46 @@
-                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .headers(headers -> headers
-                        .contentSecurityPolicy(csp -> csp
-                                .policyDirectives(
-                                        "default-src 'self'; "
-                                                + "script-src 'self' 'unsafe-inline'; "
-                                                + "style-src 'self' 'unsafe-inline'; "
-                                                + "img-src 'self' data:; "
-                                                + "frame-ancestors 'none'; "
-                                                + "object-src 'none'")))
-                .authorizeHttpRequests(authz -> authz
-                
+@Bean
+public CacheManager cacheManager(RedisConnectionFactory connectionFactory) {
+    // Restrict polymorphic typing to allow-listed packages instead of Object.class
+    PolymorphicTypeValidator typeValidator = BasicPolymorphicTypeValidator.builder()
+            .allowIfSubType("com.tcs.fincore.CommonRequestService.dto.")
+            .allowIfSubType("java.util.")
+            .allowIfSubType("java.time.")
+            .build();
+
+    GenericJacksonJsonRedisSerializer serializer = GenericJacksonJsonRedisSerializer.builder(JsonMapper::builder)
+            .enableDefaultTyping(typeValidator)
+            .build();
+
+    RedisCacheConfiguration cacheConfig = RedisCacheConfiguration.defaultCacheConfig()
+            .entryTtl(Duration.ofHours(12))
+            .disableCachingNullValues()
+            .serializeKeysWith(RedisSerializationContext.SerializationPair.fromSerializer(new StringRedisSerializer()))
+            .serializeValuesWith(RedisSerializationContext.SerializationPair.fromSerializer(serializer));
+    return RedisCacheManager.builder(connectionFactory)
+            .cacheDefaults(cacheConfig)
+            .build();
+}
+
+@Bean
+public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory connectionFactory) {
+    RedisTemplate<String, Object> template = new RedisTemplate<>();
+    template.setConnectionFactory(connectionFactory);
+
+    // Restrict polymorphic typing to allow-listed packages instead of Object.class
+    PolymorphicTypeValidator typeValidator = BasicPolymorphicTypeValidator.builder()
+            .allowIfSubType("com.tcs.fincore.CommonRequestService.dto.")
+            .allowIfSubType("java.util.")
+            .allowIfSubType("java.time.")
+            .build();
+
+    GenericJacksonJsonRedisSerializer serializer = GenericJacksonJsonRedisSerializer.builder(JsonMapper::builder)
+            .enableDefaultTyping(typeValidator)
+            .build();
+
+    template.setValueSerializer(serializer);
+    template.setKeySerializer(new StringRedisSerializer()); // Ensure keys are always strings
+    template.setHashKeySerializer(new StringRedisSerializer());
+    template.setHashValueSerializer(serializer);
+
+    return template;
+}
