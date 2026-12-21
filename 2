@@ -9,6 +9,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.WebDataBinder;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -32,15 +33,31 @@ public class RequestController {
     private final RequestService requestService;
     private final JwtUtil jwtUtil;
 
+    @InitBinder("createRequestDto")
+    public void initCreateRequestBinder(WebDataBinder binder) {
+        binder.setAllowedFields("requestType", "changeType", "payload");
+    }
 
-    /**
-     * Creates a new request initiated by a user (maker).
-     *
-     * @param createRequestDto The data transfer object containing the details of the new request.
-     * @param token            The authorization token used to identify the user making the request.
-     * @return The created CommonReq entity.
-     * @throws JacksonException If there is an issue processing the request data.
-     */
+    @InitBinder("filterDto")
+    public void initFilterBinder(WebDataBinder binder) {
+        binder.setAllowedFields("requestType");
+    }
+
+    @InitBinder("processRequestDto")
+    public void initProcessRequestBinder(WebDataBinder binder) {
+        binder.setAllowedFields("requestId", "status", "remarks");
+    }
+
+    @InitBinder("cancelRequestDto")
+    public void initCancelRequestBinder(WebDataBinder binder) {
+        binder.setAllowedFields("requestId", "remarks");
+    }
+
+    @InitBinder("bulkCancelDto")
+    public void initBulkCancelBinder(WebDataBinder binder) {
+        binder.setAllowedFields("requestType", "remarks");
+    }
+
     @PostMapping("/create-request")
     @ResponseStatus(HttpStatus.CREATED)
     public CommonReq createRequest(
@@ -52,18 +69,11 @@ public class RequestController {
         return requestService.createRequest(createRequestDto, userId, token);
     }
 
-    /**
-     * Fetches requests created by the current user (maker). Requests can be filtered by `requestType`.
-     *
-     * @param token     The authorization token of the user.
-     * @param filterDto An object that may contain a `requestType` for filtering (e.g., `{"requestType": "SEGMENT_CODE"}`).
-     * @return A list of CommonReq entities matching the criteria.
-     */
     // tab2 master screen
     @PostMapping("/my-requests")
     public List<CommonReq> getMyRequests(
             @RequestHeader("Authorization") String token,
-            @RequestBody MyRequestFilterDto filterDto
+            @Valid @RequestBody MyRequestFilterDto filterDto
     ) {
         String userId = jwtUtil.getUserIdFromToken(token);
         log.info(
@@ -73,64 +83,31 @@ public class RequestController {
         return requestService.getMyRequests(userId, filterDto.getRequestType());
     }
 
-    /**
-     * Retrieves a list of requests that are pending approval for the current user (excluding the own requests).
-     *
-     * @param authorizationHeader The authorization token of the user.
-     * @param filterDto           An object that contain a `requestType` for filtering pending requests.
-     * @return A list of pending CommonReq entities excluding the own requests.
-     */
     // accept
     @PostMapping("/pending-requests")
     public List<CommonReq> getPendingRequests(
             @RequestHeader("Authorization") String authorizationHeader,
-            @RequestBody MyRequestFilterDto filterDto
+            @Valid @RequestBody MyRequestFilterDto filterDto
     ) {
         String userId = jwtUtil.getUserIdFromToken(authorizationHeader);
         log.info("Received request for pending data for the request type: {}", filterDto.getRequestType());
         return requestService.getPendingRequests(userId, filterDto.getRequestType());
     }
 
-    /**
-     * Retrieves all requests present in the system (intended for admin/supervisory roles).
-     *
-     * @param authorizationHeader The authorization token.
-     * @return A list of all CommonReq entities.
-     */
     @GetMapping("/all-requests")
     public List<CommonReq> getAllRequests(@RequestHeader("Authorization") String authorizationHeader) {
         return requestService.getAllRequests();
     }
 
-
-    /**
-     * Updates the status of a request (Accepts/Rejects) by a checker (approver role).
-     *
-     * @param token             The authorization token of the executor (checker).
-     * @param processRequestDto The DTO containing the request ID, new status, and any remarks.
-     * @return The updated CommonReq entity.
-     * @throws JacksonException If there is an issue processing the request data.
-     */
     @PatchMapping("/update-request")
     public CommonReq updateRequestStatus(
             @RequestHeader("Authorization") String token,
-            @RequestBody ProcessRequestDto processRequestDto
+            @Valid @RequestBody ProcessRequestDto processRequestDto
     ) throws JacksonException {
         String executorId = jwtUtil.getUserIdFromToken(token);
-        // The service layer throws a ResourceNotFoundException if the optional is
-        // empty,
-        // which is caught by the GlobalExceptionHandler.
         return requestService.updateRequestStatus(processRequestDto, executorId).get();
     }
 
-
-    /**
-     * Cancels a pending request initiated by the user.
-     *
-     * @param token            The authorization token of the user (must be the creator).
-     * @param cancelRequestDto The DTO containing the request ID and optional remarks.
-     * @return The updated CommonReq entity with status CANCELLED.
-     */
     @PatchMapping("/cancel-request")
     public CommonReq cancelRequest(
             @RequestHeader("Authorization") String token,
@@ -141,48 +118,26 @@ public class RequestController {
         return requestService.cancelRequest(cancelRequestDto, userId);
     }
 
-    /**
-     * Fetch all active requests (excluding REJECTED, CANCELLED AND OWN PENDING, QUEUED) for a specific screen/type.
-     * Works for approver screen.
-     */
     @PostMapping("/active-requests")
-    public List<CommonReq> getActiveApproverAndHistoryRequests(@RequestHeader("Authorization") String token,
-                                             @RequestBody MyRequestFilterDto filterDto)
-    {
+    public List<CommonReq> getActiveApproverAndHistoryRequests(
+            @RequestHeader("Authorization") String token,
+            @Valid @RequestBody MyRequestFilterDto filterDto
+    ) {
         String userId = jwtUtil.getUserIdFromToken(token);
         log.info("REST request to get all active requests for type: {} and user {}", filterDto.getRequestType(), userId);
-        return requestService.getActiveApproverAndHistoryRequests(userId ,filterDto.getRequestType());
+        return requestService.getActiveApproverAndHistoryRequests(userId, filterDto.getRequestType());
     }
-
-
-    /**
-     * API to bulk cancel all pending/queued requests for a specific screen.
-     * Accessible only by authorized users.
-     */
-//    @PostMapping("/bulk-cancel")
-//    public Object bulkCancelRequests(
-//            @RequestBody MyRequestFilterDto filterDto,
-//            @RequestParam(required = false) String remarks,
-//            @RequestHeader("Authorization") String token) { // Or extract userId from context
-//        // Extract userId from your token utility
-//        String userId = jwtUtil.getUserIdFromToken(token);
-//        // Execute bulk cancel
-//        int cancelledCount = requestService.cancelAllActionableRequests(filterDto.getRequestType(), userId, remarks);
-//        return "Successfully cancelled " + cancelledCount + " requests for " + filterDto.getRequestType();
-//    }
 
     @PostMapping("/bulk-cancel")
     public ApiResponse<String> bulkCancelRequests(
-            @RequestBody BulkCancelRequestDto bulkCancelDto,
-            @RequestHeader("Authorization") String token) {
-
+            @Valid @RequestBody BulkCancelRequestDto bulkCancelDto,
+            @RequestHeader("Authorization") String token
+    ) {
         String userId = jwtUtil.getUserIdFromToken(token);
         int cancelledCount = requestService.cancelAllActionableRequests(
                 bulkCancelDto.getRequestType(), userId, bulkCancelDto.getRemarks());
 
         String resultMessage = "Successfully cancelled " + cancelledCount + " requests for " + bulkCancelDto.getRequestType();
-
         return ApiResponse.success(resultMessage);
     }
-
 }
