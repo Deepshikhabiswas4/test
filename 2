@@ -1,143 +1,202 @@
-package com.tcs.fincore.CommonRequestService.controller;
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
 
-import tools.jackson.core.JacksonException;
-import com.fincore.commonutilities.jwt.JwtUtil;
-import com.tcs.fincore.CommonRequestService.dto.*;
-import com.tcs.fincore.CommonRequestService.model.CommonReq;
-import com.tcs.fincore.CommonRequestService.service.RequestService;
-import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.HttpStatus;
-import org.springframework.web.bind.WebDataBinder;
-import org.springframework.web.bind.annotation.*;
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.1.3</version>
+        <relativePath/> <!-- lookup parent from repository -->
+    </parent>
 
-import java.util.List;
+    <groupId>com.tcs.fincore</groupId>
+    <artifactId>CommonRequestService</artifactId>
+    <version>0.0.1</version>
+    <name>common-request-service</name>
+    <description>Service to handle all type of common requests</description>
+    <packaging>jar</packaging>
 
-/**
- * RequestController :-
- * <p>
- * This controller handles API requests related to creating, retrieving, and processing common requests within the FinCore Application.
- * It provides endpoints for users to manage their requests, view pending items, and for approvers to update request statuses.
- *
- * @author Shubhankar [v1018405]
- * @version 1.0
- * @since 2025-10-01
- */
-@RestController
-@RequiredArgsConstructor
-@Slf4j
-@RequestMapping("/api")
-public class RequestController {
+    <properties>
+        <java.version>21</java.version>
+        <lombok.version>1.18.38</lombok.version>
+        <tomcat.version>11.0.26</tomcat.version>
+        <spring-framework.version>7.0.11</spring-framework.version>
+        <jackson-bom.version>3.1.10</jackson-bom.version>
+        <jackson-2-bom.version>2.21.10</jackson-2-bom.version>
+        <netty.version>4.2.22.Final</netty.version>
+        <hibernate.version>7.4.17.Final</hibernate.version>
+        <snappy-java.version>1.1.10.10</snappy-java.version>
+        <lz4-java.version>1.11.4</lz4-java.version>
+        <zstd-jni.version>1.6.0-2</zstd-jni.version>
+    </properties>
 
-    private final RequestService requestService;
-    private final JwtUtil jwtUtil;
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.xerial.snappy</groupId>
+                <artifactId>snappy-java</artifactId>
+                <version>${snappy-java.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>${lz4-java.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.github.luben</groupId>
+                <artifactId>zstd-jni</artifactId>
+                <version>${zstd-jni.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
-    @InitBinder("createRequestDto")
-    public void initCreateRequestBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestType", "changeType", "targetId", "payload");
-    }
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
 
-    @InitBinder("filterDto")
-    public void initFilterBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestType");
-    }
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
 
-    @InitBinder("processRequestDto")
-    public void initProcessRequestBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestId", "status", "remarks");
-    }
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <version>${lombok.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <!-- <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-tomcat</artifactId>
+        </dependency> -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
 
-    @InitBinder("cancelRequestDto")
-    public void initCancelRequestBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestId", "remarks");
-    }
+        <!-- health metrics -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
 
-    @InitBinder("bulkCancelDto")
-    public void initBulkCancelBinder(WebDataBinder binder) {
-        binder.setAllowedFields("requestType", "remarks");
-    }
+        <dependency>
+            <groupId>com.oracle.database.jdbc</groupId>
+            <artifactId>ojdbc11</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.json</groupId>
+            <artifactId>json</artifactId>
+            <version>20260719</version>
+        </dependency>
 
-    @PostMapping("/create-request")
-    @ResponseStatus(HttpStatus.CREATED)
-    public CommonReq createRequest(
-            @Valid @RequestBody CreateRequestDto createRequestDto,
-            @RequestHeader("Authorization") String token
-    ) throws JacksonException {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info("Received request creation call from user: {}", userId);
-        return requestService.createRequest(createRequestDto, userId, token);
-    }
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+            <version>0.12.6</version>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <version>0.12.6</version>
+        </dependency>
 
-    // tab2 master screen
-    @PostMapping("/my-requests")
-    public List<CommonReq> getMyRequests(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody MyRequestFilterDto filterDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info(
-                "Received request for fetch data for the user: {} and request type: {}", userId,
-                filterDto.getRequestType()
-        );
-        return requestService.getMyRequests(userId, filterDto.getRequestType());
-    }
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <version>0.12.6</version>
+        </dependency>
+        <dependency>
+            <groupId>org.jetbrains</groupId>
+            <artifactId>annotations</artifactId>
+            <version>25.0.0</version>
+            <scope>compile</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
 
-    // accept
-    @PostMapping("/pending-requests")
-    public List<CommonReq> getPendingRequests(
-            @RequestHeader("Authorization") String authorizationHeader,
-            @Valid @RequestBody MyRequestFilterDto filterDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(authorizationHeader);
-        log.info("Received request for pending data for the request type: {}", filterDto.getRequestType());
-        return requestService.getPendingRequests(userId, filterDto.getRequestType());
-    }
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-devtools</artifactId>
+            <scope>runtime</scope>
+            <optional>true</optional>
+        </dependency>
 
-    @GetMapping("/all-requests")
-    public List<CommonReq> getAllRequests(@RequestHeader("Authorization") String authorizationHeader) {
-        return requestService.getAllRequests();
-    }
+        <dependency>
+            <groupId>com.fincore</groupId>
+            <artifactId>common-utilities</artifactId>
+            <version>2.0.0</version>
+        </dependency>
 
-    @PatchMapping("/update-request")
-    public CommonReq updateRequestStatus(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody ProcessRequestDto processRequestDto
-    ) throws JacksonException {
-        String executorId = jwtUtil.getUserIdFromToken(token);
-        return requestService.updateRequestStatus(processRequestDto, executorId).get();
-    }
+        <!-- <dependency>
+            <groupId>org.springframework.data</groupId>
+            <artifactId>spring-data-redis</artifactId>
+        </dependency> -->
 
-    @PatchMapping("/cancel-request")
-    public CommonReq cancelRequest(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody CancelRequestDto cancelRequestDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info("Received cancellation request for request ID: {} from user: {}", cancelRequestDto.getRequestId(), userId);
-        return requestService.cancelRequest(cancelRequestDto, userId);
-    }
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
 
-    @PostMapping("/active-requests")
-    public List<CommonReq> getActiveApproverAndHistoryRequests(
-            @RequestHeader("Authorization") String token,
-            @Valid @RequestBody MyRequestFilterDto filterDto
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        log.info("REST request to get all active requests for type: {} and user {}", filterDto.getRequestType(), userId);
-        return requestService.getActiveApproverAndHistoryRequests(userId, filterDto.getRequestType());
-    }
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-cache</artifactId>
+        </dependency>
 
-    @PostMapping("/bulk-cancel")
-    public ApiResponse<String> bulkCancelRequests(
-            @Valid @RequestBody BulkCancelRequestDto bulkCancelDto,
-            @RequestHeader("Authorization") String token
-    ) {
-        String userId = jwtUtil.getUserIdFromToken(token);
-        int cancelledCount = requestService.cancelAllActionableRequests(
-                bulkCancelDto.getRequestType(), userId, bulkCancelDto.getRemarks());
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+            <version>7.4</version>
+        </dependency>
 
-        String resultMessage = "Successfully cancelled " + cancelledCount + " requests for " + bulkCancelDto.getRequestType();
-        return ApiResponse.success(resultMessage);
-    }
-}
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+            <version>2.3.0</version>
+        </dependency>
+        <!-- <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency> -->
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>${project.artifactId}</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                            <version>${lombok.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>
