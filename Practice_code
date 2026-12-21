@@ -1,256 +1,66 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
-    <modelVersion>4.0.0</modelVersion>
+package com.tcs.fincore.AsciiGenerationService.controller;
 
-    <parent>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-parent</artifactId>
-        <!-- 4.1.1 -> 4.2.0: brings Spring Framework 7.1.0, Hibernate 7.4.15, Kafka 4.4.0,
-             Logback 1.6.6, commons-codec 1.22.1, json-smart 2.6.1 via dependency management -->
-        <version>4.2.0</version>
-        <relativePath/>
-    </parent>
+import com.tcs.fincore.AsciiGenerationService.dto.NormalAsciiPayload;
+import com.tcs.fincore.AsciiGenerationService.exception.BatchInitiationException;
+import com.tcs.fincore.AsciiGenerationService.exception.ConfigNotFoundException;
+import com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import jakarta.validation.Valid;
+import java.util.Map;
 
-    <groupId>com.tcs.fincore</groupId>
-    <artifactId>AsciiGenerationService</artifactId>
-    <version>0.0.1-SNAPSHOT</version>
-    <name>ascii-generation-service</name>
-    <description>Ascii Generation Service</description>
+@RestController
+@RequestMapping("/api/ascii")
+public class AsciiController {
 
-    <properties>
-        <java.version>21</java.version>
-        <hadoop.version>3.5.0</hadoop.version>
-        <logstash-logback.version>9.0</logstash-logback.version>
+    @Autowired
+    private AsciiGenerationService service;
 
-        <!-- Overrides: newer than what Spring Boot 4.2.0 manages -->
-        <tomcat.version>11.0.29</tomcat.version>
-        <netty.version>4.2.22.Final</netty.version>
-        <jackson-bom.version>3.3.1</jackson-bom.version>
-        <jackson-2-bom.version>2.23.1</jackson-2-bom.version>
-        <lz4-java.version>1.13.0</lz4-java.version>
-        <zstd-jni.version>1.6.0-2</zstd-jni.version>
-        <commons-codec.version>1.23.0</commons-codec.version>
-        <hibernate.version>7.4.17.Final</hibernate.version>
-        <guava.version>33.8.0-jre</guava.version>
-        <dnsjava.version>3.7.1</dnsjava.version>
-        <kerby.version>2.1.2</kerby.version>
+    @PostMapping("/generate")
+    public ResponseEntity<String> generate(@Valid @RequestBody NormalAsciiPayload request) {
+        if (request == null) {
+            return ResponseEntity.badRequest().body("Error: request body is missing");
+        }
+        if (request.getId() == null || request.getId().isBlank()) {
+            return ResponseEntity.badRequest().body("Error: 'Id' is missing");
+        }
+        if (request.getReportDate() == null || request.getReportDate().isBlank()) {
+            return ResponseEntity.badRequest().body("Error: 'Date' is missing");
+        }
 
-        <!-- Same as Spring Boot 4.2.0 default (kept explicit for the patched Jetty) -->
-        <jetty.version>12.1.15</jetty.version>
+        Long id;
+        try {
+            id = Long.valueOf(request.getId());
+        } catch (NumberFormatException ex) {
+            return ResponseEntity.badRequest().body("Error: 'Id' must be numeric");
+        }
 
-        <!-- Unchanged (no newer release found / not flagged by scan) -->
-        <bouncycastle.version>1.86</bouncycastle.version>
-        <jline.version>4.4.8</jline.version>
-        <commons-config2.version>2.15.1</commons-config2.version>
-        <snappy-java.version>1.1.10.12</snappy-java.version>
-    </properties>
+        try {
+            String status = service.initiateBatch(id, request.getReportDate());
+            return ResponseEntity.accepted().body("Success: " + status);
+        } catch (ConfigNotFoundException ex) {
+            return ResponseEntity.badRequest().body("Error: " + ex.getMessage());
+        } catch (BatchInitiationException ex) {
+            return ResponseEntity.internalServerError().body("Error: " + ex.getMessage());
+        }
+    }
 
-    <dependencyManagement>
-        <dependencies>
-            <!-- Bouncy Castle -->
-            <dependency>
-                <groupId>org.bouncycastle</groupId>
-                <artifactId>bcprov-jdk18on</artifactId>
-                <version>${bouncycastle.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.bouncycastle</groupId>
-                <artifactId>bcpkix-jdk18on</artifactId>
-                <version>${bouncycastle.version}</version>
-            </dependency>
+    @GetMapping("/status/{batchId}")
+    public ResponseEntity<Map<String, Object>> getStatus(@PathVariable String batchId) {
+        Map<String, Object> status = service.getBatchStatus(batchId);
+        if (status == null) {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok(status);
+    }
 
-            <!-- Patched Commons Configuration -->
-            <dependency>
-                <groupId>org.apache.commons</groupId>
-                <artifactId>commons-configuration2</artifactId>
-                <version>${commons-config2.version}</version>
-            </dependency>
-
-            <dependency>
-                <groupId>org.jline</groupId>
-                <artifactId>jline</artifactId>
-                <version>${jline.version}</version>
-            </dependency>
-
-            <!-- Patched LZ4 Java Version -->
-            <dependency>
-                <groupId>at.yawk.lz4</groupId>
-                <artifactId>lz4-java</artifactId>
-                <version>${lz4-java.version}</version>
-            </dependency>
-
-            <!-- Patched Snappy Java Version -->
-            <dependency>
-                <groupId>org.xerial.snappy</groupId>
-                <artifactId>snappy-java</artifactId>
-                <version>${snappy-java.version}</version>
-            </dependency>
-
-            <!-- Patched Zstd JNI Version -->
-            <dependency>
-                <groupId>com.github.luben</groupId>
-                <artifactId>zstd-jni</artifactId>
-                <version>${zstd-jni.version}</version>
-            </dependency>
-
-            <!-- Patched Guava -->
-            <dependency>
-                <groupId>com.google.guava</groupId>
-                <artifactId>guava</artifactId>
-                <version>${guava.version}</version>
-            </dependency>
-
-            <!-- Updated Hadoop Shaded Guava -->
-            <dependency>
-                <groupId>org.apache.hadoop.thirdparty</groupId>
-                <artifactId>hadoop-shaded-guava</artifactId>
-                <version>1.6.0</version>
-            </dependency>
-
-            <!-- Patched dnsjava -->
-            <dependency>
-                <groupId>dnsjava</groupId>
-                <artifactId>dnsjava</artifactId>
-                <version>${dnsjava.version}</version>
-            </dependency>
-
-            <!-- Patched Apache Kerby (pulled in by Hadoop): BOM keeps all kerb* modules aligned -->
-            <dependency>
-                <groupId>org.apache.kerby</groupId>
-                <artifactId>kerby-bom</artifactId>
-                <version>${kerby.version}</version>
-                <type>pom</type>
-                <scope>import</scope>
-            </dependency>
-        </dependencies>
-    </dependencyManagement>
-
-    <dependencies>
-
-        <!-- Spring Boot Core Starters -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-web</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-data-jpa</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-actuator</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-validation</artifactId>
-        </dependency>
-
-        <!-- Messaging & Utilities -->
-        <dependency>
-            <groupId>org.springframework.kafka</groupId>
-            <artifactId>spring-kafka</artifactId>
-        </dependency>
-
-        <!-- Database Driver -->
-        <dependency>
-            <groupId>com.oracle.database.jdbc</groupId>
-            <artifactId>ojdbc11</artifactId>
-        </dependency>
-
-        <!-- Hadoop Client with Logging Exclusions -->
-        <dependency>
-            <groupId>org.apache.hadoop</groupId>
-            <artifactId>hadoop-client</artifactId>
-            <version>${hadoop.version}</version>
-            <exclusions>
-                <exclusion>
-                    <groupId>org.slf4j</groupId>
-                    <artifactId>slf4j-reload4j</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>org.slf4j</groupId>
-                    <artifactId>slf4j-log4j12</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>log4j</groupId>
-                    <artifactId>log4j</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>ch.qos.logback</groupId>
-                    <artifactId>logback-classic</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>com.fasterxml.jackson.module</groupId>
-                    <artifactId>jackson-module-jaxb-annotations</artifactId>
-                </exclusion>
-            </exclusions>
-        </dependency>
-
-        <dependency>
-            <groupId>net.logstash.logback</groupId>
-            <artifactId>logstash-logback-encoder</artifactId>
-            <version>${logstash-logback.version}</version>
-        </dependency>
-
-        <!-- Developer Tools & Boilerplate Reduction -->
-        <dependency>
-            <groupId>org.projectlombok</groupId>
-            <artifactId>lombok</artifactId>
-            <optional>true</optional>
-        </dependency>
-
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-devtools</artifactId>
-            <scope>runtime</scope>
-            <optional>true</optional>
-        </dependency>
-
-        <!-- Testing -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-test</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <!-- Kafka Starter -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-kafka</artifactId>
-        </dependency>
-    </dependencies>
-
-    <build>
-        <plugins>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <configuration>
-                    <annotationProcessorPaths>
-                        <path>
-                            <groupId>org.projectlombok</groupId>
-                            <artifactId>lombok</artifactId>
-                        </path>
-                    </annotationProcessorPaths>
-                </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.springframework.boot</groupId>
-                <artifactId>spring-boot-maven-plugin</artifactId>
-                <configuration>
-                    <excludes>
-                        <exclude>
-                            <groupId>org.projectlombok</groupId>
-                            <artifactId>lombok</artifactId>
-                        </exclude>
-                    </excludes>
-                </configuration>
-            </plugin>
-        </plugins>
-    </build>
-</project>package com.tcs.fincore.AsciiGenerationService.service;
+}package com.tcs.fincore.AsciiGenerationService.service;
 
 import com.tcs.fincore.AsciiGenerationService.dto.FileJob;
 import com.tcs.fincore.AsciiGenerationService.dto.ReportGenerationResponseDTO;
@@ -304,6 +114,15 @@ public class AsciiGenerationService {
     private static final Map<String, Pattern> INPUT_REGEX_CACHE = new ConcurrentHashMap<>();
     private static final Map<String, BatchStats> BATCH_TRACKER = new ConcurrentHashMap<>();
     private static final Map<String, Map<String, Object>> ASCII_STATUS_TRACKER = new ConcurrentHashMap<>();
+
+    private static final Pattern SAFE_PATH_SEGMENT = Pattern.compile("[A-Za-z0-9_-]{1,64}");
+
+    private String validatePathSegment(String value,String fieldName){
+        if(value == null || !SAFE_PATH_SEGMENT.matcher(value).matcher()){
+            throw new IllegalArgumentException("Invalid "+fieldName);
+        }
+        return value;
+    }
 
     private final ThreadPoolExecutor submissionService = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(3), new ThreadPoolExecutor.AbortPolicy());
 
@@ -412,8 +231,8 @@ public class AsciiGenerationService {
             FileSystem fs = hdfsService.getFs();
             AsciiConfig config = loadConfig(job.getConfigId());
             Path inputPath = job.getFilePath();
-            String date = job.getDate();
-            String reportId = config.getReportId();
+            String date = validatePathSegment(job.getDate(),"date");
+            String reportId = validatePathSegment(config.getReportId(),"reportId");
             Path outputDir = new Path(basePath + "/" + date + "/ascii_files/" + reportId + "/");
 
             if (!fs.exists(outputDir)) {
@@ -423,17 +242,27 @@ public class AsciiGenerationService {
 
             HeaderInfo header = parseHeaderEfficiently(fs, inputPath);
             String branchCode = String.format("%5s", header.branchCode).replace(' ', '0');
+            branchCode = validatePathSegment(branchCode,"branchCode");
+            String safeReportDate = validatePathSegment(header.reportDate,"reportDate");
 //            Path outputFile = new Path(outputDir, branchCode + "." + config.getOutputFileName() + "." + header.reportDate + "." + config.getFileType());
 
+            String outputFileName = validatePathSegment(config.getOutputFileName(),"outputFileName");
             String fileType = config.getFileType();
-            StringBuilder fileNameBuilder = new StringBuilder().append(branchCode).append(".").append(config.getOutputFileName()).append(".").append(header.reportDate);
+            StringBuilder fileNameBuilder = new StringBuilder().append(branchCode).append(".").append(OutputFileName).append(".").append(safeReportDate);
 
 
             if (fileType != null && !fileType.isEmpty()) {
+                fileType=validatePathSegment(fileType,"fileType");
                 fileNameBuilder.append(".").append(fileType);
             }
             log.info("Filename : {}", fileNameBuilder.toString());
             Path outputFile = new Path(outputDir, fileNameBuilder.toString());
+
+            Path qualifiedOutputDir=fs.makeQualified(outputDir);
+            Path qualifiedOutputFile=fs.makeQualified(outputFile);
+            if(!qualifiedOutputDir.equals(qualifiedOutputFile.getParent())){
+                throw new SecurityException("Invalid output file path");
+            }
 
             int outputRecords;
             if (AsciiOutputLayout.PFORM_BID_AMOUNT_SERIES.matches(config.getOutputLayout())) {
@@ -864,66 +693,4 @@ public class AsciiGenerationService {
         private String branchCode;
         private String reportDate;
     }
-}package com.tcs.fincore.AsciiGenerationService.controller;
-
-import com.tcs.fincore.AsciiGenerationService.dto.NormalAsciiPayload;
-import com.tcs.fincore.AsciiGenerationService.exception.BatchInitiationException;
-import com.tcs.fincore.AsciiGenerationService.exception.ConfigNotFoundException;
-import com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
-import jakarta.validation.Valid;
-import java.util.Map;
-
-@RestController
-@RequestMapping("/api/ascii")
-public class AsciiController {
-
-    @Autowired
-    private AsciiGenerationService service;
-
-    @PostMapping("/generate")
-    public ResponseEntity<String> generate(@Valid @RequestBody NormalAsciiPayload request) {
-        if (request == null) {
-            return ResponseEntity.badRequest().body("Error: request body is missing");
-        }
-        if (request.getId() == null || request.getId().isBlank()) {
-            return ResponseEntity.badRequest().body("Error: 'Id' is missing");
-        }
-        if (request.getReportDate() == null || request.getReportDate().isBlank()) {
-            return ResponseEntity.badRequest().body("Error: 'Date' is missing");
-        }
-
-        Long id;
-        try {
-            id = Long.valueOf(request.getId());
-        } catch (NumberFormatException ex) {
-            return ResponseEntity.badRequest().body("Error: 'Id' must be numeric");
-        }
-
-        try {
-            String status = service.initiateBatch(id, request.getReportDate());
-            return ResponseEntity.accepted().body("Success: " + status);
-        } catch (ConfigNotFoundException ex) {
-            return ResponseEntity.badRequest().body("Error: " + ex.getMessage());
-        } catch (BatchInitiationException ex) {
-            return ResponseEntity.internalServerError().body("Error: " + ex.getMessage());
-        }
-    }
-
-    @GetMapping("/status/{batchId}")
-    public ResponseEntity<Map<String, Object>> getStatus(@PathVariable String batchId) {
-        Map<String, Object> status = service.getBatchStatus(batchId);
-        if (status == null) {
-            return ResponseEntity.notFound().build();
-        }
-        return ResponseEntity.ok(status);
-    }
-
 }
