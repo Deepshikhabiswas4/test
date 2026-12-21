@@ -1,317 +1,188 @@
-package com.tcs.fincore.CommonRequestService.service;
+package com.tcs.fincore.CommonRequestService.controller;
 
-import tools.jackson.databind.ObjectMapper;
 import tools.jackson.core.JacksonException;
-import com.tcs.fincore.CommonRequestService.dto.CancelRequestDto;
-import com.tcs.fincore.CommonRequestService.dto.CreateRequestDto;
-import com.tcs.fincore.CommonRequestService.dto.NotificationConfigDto;
-import com.tcs.fincore.CommonRequestService.dto.ProcessRequestDto;
-import com.tcs.fincore.CommonRequestService.dto.payload.KeyablePayload;
-import com.tcs.fincore.CommonRequestService.exception.ResourceNotFoundException;
-import com.tcs.fincore.CommonRequestService.model.CGLMaster;
+import com.fincore.commonutilities.jwt.JwtUtil;
+import com.tcs.fincore.CommonRequestService.dto.*;
 import com.tcs.fincore.CommonRequestService.model.CommonReq;
-import com.tcs.fincore.CommonRequestService.model.enums.ChangeType;
-import com.tcs.fincore.CommonRequestService.model.enums.RequestStatus;
-import com.tcs.fincore.CommonRequestService.model.enums.RequestType;
-import com.tcs.fincore.CommonRequestService.repository.CommonRequestRepository;
-import com.tcs.fincore.CommonRequestService.service.strategy.RequestStrategyFactory;
-import jakarta.transaction.Transactional;
+import com.tcs.fincore.CommonRequestService.service.RequestService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.DataAccessException;
-import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.security.access.AccessDeniedException;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.core.GrantedAuthority;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.stereotype.Service;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.*;
 
-import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.List;
-import java.util.Objects;
-import java.util.Optional;
 
-@Service
+/**
+ * RequestController :-
+ * <p>
+ * This controller handles API requests related to creating, retrieving, and processing common requests within the FinCore Application.
+ * It provides endpoints for users to manage their requests, view pending items, and for approvers to update request statuses.
+ *
+ * @author Shubhankar [v1018405]
+ * @version 1.0
+ * @since 2025-10-01
+ */
+@RestController
 @RequiredArgsConstructor
 @Slf4j
-public class RequestServiceImpl implements RequestService {
+@RequestMapping("/api")
+public class RequestController {
 
-    private static final String EVENT_SOURCE = "CommonRequestService";
-    private final CommonRequestRepository commonRequestRepository;
-    private final RequestStrategyFactory strategyFactory;
-    private final ObjectMapper objectMapper;
-    private final NotificationWriterService notificationWriterService;
-    private final PermissionConfigService permissionConfigService;
-    private final BusinessSecurityService businessSecurityService;
+    private final RequestService requestService;
+    private final JwtUtil jwtUtil;
 
-    @Override
-    @Transactional(rollbackOn = Exception.class)
+
+    /**
+     * Creates a new request initiated by a user (maker).
+     *
+     * @param createRequestDto The data transfer object containing the details of the new request.
+     * @param token            The authorization token used to identify the user making the request.
+     * @return The created CommonReq entity.
+     * @throws JacksonException If there is an issue processing the request data.
+     */
+    @PostMapping("/create-request")
+    @ResponseStatus(HttpStatus.CREATED)
     public CommonReq createRequest(
-            CreateRequestDto dto,
-            String creatorId,
-            String token
+            @Valid @RequestBody CreateRequestDto createRequestDto,
+            @RequestHeader("Authorization") String token
     ) throws JacksonException {
-
-        String actorId = requireNonBlank(creatorId, "creatorId");
-        Objects.requireNonNull(dto, "CreateRequestDto is required");
-        RequestType requestType = Objects.requireNonNull(dto.getRequestType(), "requestType is required");
-        ChangeType changeType = Objects.requireNonNull(dto.getChangeType(), "changeType is required");
-
-        businessSecurityService.validateUserAction(token, requestType, changeType);
-        strategyFactory.getStrategy(requestType).validateRequest(dto);
-
-        KeyablePayload payload = (KeyablePayload) dto.getPayload();
-        String targetId = payload != null ? payload.getKey() : null;
-        String normalizedTargetId = requireNonBlank(targetId, "targetId");
-        log.info("Determined targetId for new request as: {}", normalizedTargetId);
-
-        List<CommonReq> existingRequests = commonRequestRepository.findByTargetIdAndReqStatus(
-                normalizedTargetId, RequestStatus.PENDING);
-
-        if (!existingRequests.isEmpty()) {
-            log.warn("Attempted to create a duplicate request for targetId {} which already has a {} request.",
-                    normalizedTargetId, existingRequests.get(0).getReqStatus());
-            throw new DataIntegrityViolationException(
-                    "An active or pending request for '" + normalizedTargetId + "' already exists.");
-        }
-
-        CommonReq request = new CommonReq();
-        request.setCreatorId(actorId);
-        request.setReqType(requestType);
-        request.setChangeType(changeType);
-        request.setPayload(objectMapper.writeValueAsString(payload));
-        request.setTargetId(normalizedTargetId);
-        request.setReqStatus(RequestStatus.PENDING);
-        request.setReqDate(LocalDateTime.now(ZoneId.of("Asia/Kolkata")));
-
-        CommonReq savedRequest = commonRequestRepository.save(request);
-
-        try {
-            String requestTypeKey = requestType.name();
-            NotificationConfigDto config = permissionConfigService.getConfig(requestTypeKey);
-
-            String action = request.getChangeType().name();
-            if (request.getChangeType() == ChangeType.BLOCK || request.getChangeType() == ChangeType.UNBLOCK) {
-                CGLMaster payload2 = objectMapper.readValue(request.getPayload(), CGLMaster.class);
-                if (payload2.getStatus() == 0) {
-                    action = "BLOCK";
-                } else if (payload2.getStatus() == 1) {
-                    action = "UNBLOCK";
-                }
-            }
-            String message = "New " + action + " request (" + normalizedTargetId + ") pending for " + requestType;
-
-            notificationWriterService.createNotification(
-                    actorId,
-                    config.getTargetRoles(),
-                    message,
-                    config.getTargetUrl(),
-                    savedRequest.getId().toString(),
-                    EVENT_SOURCE
-            );
-        } catch (JacksonException e) {
-            log.error("CRITICAL: Failed to parse payload to determine BLOCK/UNBLOCK status for Request ID: {}", savedRequest.getId(), e);
-            throw new IllegalArgumentException("Invalid payload structure for Notification processing", e);
-        } catch (DataAccessException e) {
-            log.error("CRITICAL: Database error while creating 'pending' notification for Request ID: {}.", savedRequest.getId(), e);
-            throw new IllegalStateException("Database transaction failed during notification creation.", e);
-        } catch (ResourceNotFoundException e) {
-            log.error("CRITICAL: Missing notification configuration for Request Type: {}", requestType, e);
-            throw new IllegalStateException("Notification configuration missing. Cannot proceed.", e);
-        }
-        return savedRequest;
+        String userId = jwtUtil.getUserIdFromToken(token);
+        log.info("Received request creation call from user: {}", userId);
+        return requestService.createRequest(createRequestDto, userId, token);
     }
 
-    @Override
-    @Transactional(rollbackOn = Exception.class)
-    public Optional<CommonReq> updateRequestStatus(
-            ProcessRequestDto dto,
-            String executorId
+    /**
+     * Fetches requests created by the current user (maker). Requests can be filtered by `requestType`.
+     *
+     * @param token     The authorization token of the user.
+     * @param filterDto An object that may contain a `requestType` for filtering (e.g., `{"requestType": "SEGMENT_CODE"}`).
+     * @return A list of CommonReq entities matching the criteria.
+     */
+    // tab2 master screen
+    @PostMapping("/my-requests")
+    public List<CommonReq> getMyRequests(
+            @RequestHeader("Authorization") String token,
+            @RequestBody MyRequestFilterDto filterDto
+    ) {
+        String userId = jwtUtil.getUserIdFromToken(token);
+        log.info(
+                "Received request for fetch data for the user: {} and request type: {}", userId,
+                filterDto.getRequestType()
+        );
+        return requestService.getMyRequests(userId, filterDto.getRequestType());
+    }
+
+    /**
+     * Retrieves a list of requests that are pending approval for the current user (excluding the own requests).
+     *
+     * @param authorizationHeader The authorization token of the user.
+     * @param filterDto           An object that contain a `requestType` for filtering pending requests.
+     * @return A list of pending CommonReq entities excluding the own requests.
+     */
+    // accept
+    @PostMapping("/pending-requests")
+    public List<CommonReq> getPendingRequests(
+            @RequestHeader("Authorization") String authorizationHeader,
+            @RequestBody MyRequestFilterDto filterDto
+    ) {
+        String userId = jwtUtil.getUserIdFromToken(authorizationHeader);
+        log.info("Received request for pending data for the request type: {}", filterDto.getRequestType());
+        return requestService.getPendingRequests(userId, filterDto.getRequestType());
+    }
+
+    /**
+     * Retrieves all requests present in the system (intended for admin/supervisory roles).
+     *
+     * @param authorizationHeader The authorization token.
+     * @return A list of all CommonReq entities.
+     */
+    @GetMapping("/all-requests")
+    public List<CommonReq> getAllRequests(@RequestHeader("Authorization") String authorizationHeader) {
+        return requestService.getAllRequests();
+    }
+
+
+    /**
+     * Updates the status of a request (Accepts/Rejects) by a checker (approver role).
+     *
+     * @param token             The authorization token of the executor (checker).
+     * @param processRequestDto The DTO containing the request ID, new status, and any remarks.
+     * @return The updated CommonReq entity.
+     * @throws JacksonException If there is an issue processing the request data.
+     */
+    @PatchMapping("/update-request")
+    public CommonReq updateRequestStatus(
+            @RequestHeader("Authorization") String token,
+            @RequestBody ProcessRequestDto processRequestDto
     ) throws JacksonException {
-
-        Objects.requireNonNull(dto, "ProcessRequestDto is required");
-        Long requestId = requirePositiveId(dto.getRequestId(), "requestId");
-        String actorId = requireNonBlank(executorId, "executorId");
-        RequestStatus nextStatus = Objects.requireNonNull(dto.getStatus(), "status is required");
-
-        requireAuthenticatedChecker();
-
-        CommonReq request = commonRequestRepository.findById(requestId)
-                .orElseThrow(() -> new ResourceNotFoundException("Request with ID " + requestId + " not found."));
-
-        if (actorId.equals(request.getCreatorId())) {
-            log.warn("SECURITY VIOLATION: User {} attempted to approve their own request (ID: {}).", actorId, requestId);
-            throw new AccessDeniedException("User cannot approve or reject their own request.");
-        }
-
-        if (request.getReqStatus() != RequestStatus.PENDING) {
-            throw new IllegalStateException("Request has already been processed and cannot be modified.");
-        }
-
-        request.setExecutorId(actorId);
-        request.setExecutorRemarks(dto.getRemarks());
-        request.setExecutionDate(LocalDateTime.now(ZoneId.of("Asia/Kolkata")));
-        request.setReqStatus(nextStatus);
-
-        if (RequestStatus.ACCEPTED.equals(nextStatus)) {
-            strategyFactory.getStrategy(request.getReqType()).processApproval(request);
-            notificationWriterService.createRequestApprovedNotification(request, actorId);
-            request.setExecutionRemarks("Successfully processed approval.");
-        } else {
-            strategyFactory.getStrategy(request.getReqType()).processRejection(request);
-            notificationWriterService.createRequestRejectedNotification(request, actorId, dto.getRemarks());
-            request.setExecutionRemarks("Request rejected by user.");
-        }
-
-        try {
-            NotificationConfigDto config = permissionConfigService.getConfig(request.getReqType().name());
-            String action = nextStatus.equals(RequestStatus.ACCEPTED) ? "Approved" : "Rejected";
-            String closureMessage = "Request " + request.getTargetId() + " was " + action + " by " + actorId;
-
-            notificationWriterService.createNotification(
-                    actorId,
-                    config.getTargetRoles(),
-                    closureMessage,
-                    config.getTargetUrl(),
-                    request.getId().toString(),
-                    "CommonRequestService"
-            );
-        } catch (DataAccessException | ResourceNotFoundException e) {
-            log.error("Failed to send closure notification for Request ID: {}. Reason: {}", requestId, e.getMessage());
-        }
-
-        CommonReq updatedRequest = commonRequestRepository.save(request);
-        return Optional.of(updatedRequest);
+        String executorId = jwtUtil.getUserIdFromToken(token);
+        // The service layer throws a ResourceNotFoundException if the optional is
+        // empty,
+        // which is caught by the GlobalExceptionHandler.
+        return requestService.updateRequestStatus(processRequestDto, executorId).get();
     }
 
-    @Override
-    @Transactional(rollbackOn = Exception.class)
-    public CommonReq cancelRequest(CancelRequestDto dto, String userId) {
 
-        Objects.requireNonNull(dto, "CancelRequestDto is required");
-        Long requestId = requirePositiveId(dto.getRequestId(), "requestId");
-        String actorId = requireNonBlank(userId, "userId");
-
-        CommonReq request = commonRequestRepository.findById(requestId)
-                .orElseThrow(() -> new ResourceNotFoundException("Request with ID " + requestId + " not found."));
-
-        if (!actorId.equals(request.getCreatorId()) && !hasAdminAuthority()) {
-            log.warn("SECURITY VIOLATION: User {} attempted to cancel request {} owned by {}",
-                    actorId, requestId, request.getCreatorId());
-            throw new AccessDeniedException("You are not authorized to cancel this request.");
-        }
-
-        if (request.getReqStatus() != RequestStatus.PENDING) {
-            throw new IllegalStateException("Only pending requests can be cancelled. Current status: " + request.getReqStatus());
-        }
-
-        request.setReqStatus(RequestStatus.CANCELLED);
-        request.setExecutorId(actorId);
-        request.setExecutionDate(LocalDateTime.now(ZoneId.of("Asia/Kolkata")));
-        request.setExecutorRemarks("CANCELLED BY USER: " + (dto.getRemarks() != null ? dto.getRemarks() : "No remarks"));
-
-        return commonRequestRepository.save(request);
+    /**
+     * Cancels a pending request initiated by the user.
+     *
+     * @param token            The authorization token of the user (must be the creator).
+     * @param cancelRequestDto The DTO containing the request ID and optional remarks.
+     * @return The updated CommonReq entity with status CANCELLED.
+     */
+    @PatchMapping("/cancel-request")
+    public CommonReq cancelRequest(
+            @RequestHeader("Authorization") String token,
+            @Valid @RequestBody CancelRequestDto cancelRequestDto
+    ) {
+        String userId = jwtUtil.getUserIdFromToken(token);
+        log.info("Received cancellation request for request ID: {} from user: {}", cancelRequestDto.getRequestId(), userId);
+        return requestService.cancelRequest(cancelRequestDto, userId);
     }
 
-    @Override
-    public List<CommonReq> getMyRequests(String userId, RequestType requestType) {
-        String actorId = requireNonBlank(userId, "userId");
-        RequestType resolvedType = Objects.requireNonNull(requestType, "requestType is required");
-        return commonRequestRepository.findByCreatorIdAndReqType(actorId, resolvedType);
+    /**
+     * Fetch all active requests (excluding REJECTED, CANCELLED AND OWN PENDING, QUEUED) for a specific screen/type.
+     * Works for approver screen.
+     */
+    @PostMapping("/active-requests")
+    public List<CommonReq> getActiveApproverAndHistoryRequests(@RequestHeader("Authorization") String token,
+                                             @RequestBody MyRequestFilterDto filterDto)
+    {
+        String userId = jwtUtil.getUserIdFromToken(token);
+        log.info("REST request to get all active requests for type: {} and user {}", filterDto.getRequestType(), userId);
+        return requestService.getActiveApproverAndHistoryRequests(userId ,filterDto.getRequestType());
     }
 
-    @Override
-    public List<CommonReq> getPendingRequests(String userId, RequestType requestType) {
-        String actorId = requireNonBlank(userId, "userId");
-        RequestType resolvedType = Objects.requireNonNull(requestType, "requestType is required");
 
-        List<RequestStatus> targetStatuses = (resolvedType == RequestType.YEAR_END_PROFIT_TRANSFER)
-                ? List.of(RequestStatus.PENDING, RequestStatus.QUEUE)
-                : List.of(RequestStatus.PENDING);
+    /**
+     * API to bulk cancel all pending/queued requests for a specific screen.
+     * Accessible only by authorized users.
+     */
+//    @PostMapping("/bulk-cancel")
+//    public Object bulkCancelRequests(
+//            @RequestBody MyRequestFilterDto filterDto,
+//            @RequestParam(required = false) String remarks,
+//            @RequestHeader("Authorization") String token) { // Or extract userId from context
+//        // Extract userId from your token utility
+//        String userId = jwtUtil.getUserIdFromToken(token);
+//        // Execute bulk cancel
+//        int cancelledCount = requestService.cancelAllActionableRequests(filterDto.getRequestType(), userId, remarks);
+//        return "Successfully cancelled " + cancelledCount + " requests for " + filterDto.getRequestType();
+//    }
 
-        return commonRequestRepository.findByCreatorIdNotAndReqStatusInAndReqType(
-                actorId,
-                targetStatuses,
-                resolvedType
-        );
+    @PostMapping("/bulk-cancel")
+    public ApiResponse<String> bulkCancelRequests(
+            @RequestBody BulkCancelRequestDto bulkCancelDto,
+            @RequestHeader("Authorization") String token) {
+
+        String userId = jwtUtil.getUserIdFromToken(token);
+        int cancelledCount = requestService.cancelAllActionableRequests(
+                bulkCancelDto.getRequestType(), userId, bulkCancelDto.getRemarks());
+
+        String resultMessage = "Successfully cancelled " + cancelledCount + " requests for " + bulkCancelDto.getRequestType();
+
+        return ApiResponse.success(resultMessage);
     }
 
-    @Override
-    public List<CommonReq> getAllRequests() {
-        return commonRequestRepository.findAll();
-    }
-
-    @Override
-    public List<CommonReq> getActiveApproverAndHistoryRequests(String userId, RequestType requestType) {
-        String actorId = requireNonBlank(userId, "userId");
-        RequestType resolvedType = Objects.requireNonNull(requestType, "requestType is required");
-
-        List<RequestStatus> actionableStatuses = strategyFactory.getStrategy(resolvedType).getActionableStatuses();
-        return commonRequestRepository.findCheckerAndHistoryRequests(
-                resolvedType,
-                actorId,
-                RequestStatus.ACCEPTED,
-                actionableStatuses
-        );
-    }
-
-    @Override
-    @Transactional(rollbackOn = Exception.class)
-    public int cancelAllActionableRequests(RequestType requestType, String userId, String remarks) {
-        String actorId = requireNonBlank(userId, "userId");
-        RequestType resolvedType = Objects.requireNonNull(requestType, "requestType is required");
-        requireAuthenticatedChecker();
-
-        List<RequestStatus> targetStatuses = strategyFactory.getStrategy(resolvedType).getActionableStatuses();
-        String finalRemarks = "BULK CANCELLED BY USER " + actorId + " : " + (remarks != null ? remarks : "No remarks provided");
-        LocalDateTime executionDate = LocalDateTime.now(ZoneId.of("Asia/Kolkata"));
-
-        int updatedCount = commonRequestRepository.bulkCancelRequests(
-                resolvedType,
-                targetStatuses,
-                RequestStatus.CANCELLED,
-                actorId,
-                executionDate,
-                finalRemarks
-        );
-
-        log.info("Successfully bulk cancelled {} requests for type {}", updatedCount, resolvedType);
-        return updatedCount;
-    }
-
-    private String requireNonBlank(String value, String fieldName) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException(fieldName + " is required");
-        }
-        return value.trim();
-    }
-
-    private Long requirePositiveId(Long id, String fieldName) {
-        if (id == null || id <= 0) {
-            throw new IllegalArgumentException(fieldName + " must be a positive number");
-        }
-        return id;
-    }
-
-    private void requireAuthenticatedChecker() {
-        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth == null || !auth.isAuthenticated()) {
-            throw new AccessDeniedException("Authentication required");
-        }
-    }
-
-    private boolean hasAdminAuthority() {
-        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth == null || !auth.isAuthenticated()) {
-            return false;
-        }
-        for (GrantedAuthority authority : auth.getAuthorities()) {
-            String role = authority.getAuthority();
-            if ("ROLE_ADMIN".equals(role) || "ADMIN".equals(role)) {
-                return true;
-            }
-        }
-        return false;
-    }
 }
