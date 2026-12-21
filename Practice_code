@@ -1,659 +1,649 @@
-package com.tcs.fincore.AsciiGenerationService.service;
+package com.tcs.fincore.AsciiGenerationService.controller;
 
-import com.tcs.fincore.AsciiGenerationService.dto.FileJob;
-import com.tcs.fincore.AsciiGenerationService.dto.ReportGenerationResponseDTO;
+import com.tcs.fincore.AsciiGenerationService.dto.NormalAsciiPayload;
 import com.tcs.fincore.AsciiGenerationService.exception.BatchInitiationException;
 import com.tcs.fincore.AsciiGenerationService.exception.ConfigNotFoundException;
-import com.tcs.fincore.AsciiGenerationService.exception.FileProcessingException;
-import com.tcs.fincore.AsciiGenerationService.kafka.ReportKafkaProducer;
-import com.tcs.fincore.AsciiGenerationService.model.AsciiConfig;
-import com.tcs.fincore.AsciiGenerationService.repository.AsciiConfigRepository;
-import com.tcs.fincore.AsciiGenerationService.util.Constants;
-import lombok.RequiredArgsConstructor;
+import com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import jakarta.validation.Valid;
+import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
+
+@Slf4j
+@RestController
+@RequestMapping("/api/ascii")
+public class AsciiController {
+
+    @Autowired
+    private AsciiGenerationService service;
+
+    @PostMapping("/generate")
+    public ResponseEntity<String> generate(@Valid @RequestBody NormalAsciiPayload request) {
+        if (request == null) {
+            return ResponseEntity.badRequest().body("Error: request body is missing");
+        }
+        if (request.getId() == null || request.getId().isBlank()) {
+            return ResponseEntity.badRequest().body("Error: 'Id' is missing");
+        }
+        if (request.getReportDate() == null || request.getReportDate().isBlank()) {
+            return ResponseEntity.badRequest().body("Error: 'Date' is missing");
+        }
+
+        Long id;
+        try {
+            id = Long.valueOf(request.getId());
+        } catch (NumberFormatException ex) {
+            return ResponseEntity.badRequest().body("Error: 'Id' must be numeric");
+        }
+
+        try {
+            String status = service.initiateBatch(id, request.getReportDate());
+            return ResponseEntity.accepted().body("Success: " + status);
+        } catch (ConfigNotFoundException ex) {
+            log.warm("ASCII configuration not found", ex);
+            return ResponseEntity.badRequest().body("Error: Configuration not found");
+        } catch (BatchInitiationException ex) {
+            log.error("ASCII batch initiation failed", ex);
+            return ResponseEntity.internalServerError().body("Error: Unable to initiate ASCII batch");
+        }
+    }
+
+    @GetMapping("/status/{batchId}")
+    public ResponseEntity<Map<String, Object>> getStatus(@PathVariable String batchId) {
+        Map<String, Object> status = service.getBatchStatus(batchId);
+        if (status == null) {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok(status);
+    }
+
+}package com.tcs.fincore.AsciiGenerationService.service;
+
+import com.tcs.fincore.AsciiGenerationService.dto.TbAsciiGenerationArtifact;
+import com.tcs.fincore.AsciiGenerationService.exception.PathValidationException;
+import com.tcs.fincore.AsciiGenerationService.exception.TbAsciiGenerationException;
+import com.tcs.fincore.AsciiGenerationService.job.CancellationToken;
+import com.tcs.fincore.AsciiGenerationService.job.JobCancelledException;
+import com.tcs.fincore.AsciiGenerationService.job.JobContext;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
+import oracle.jdbc.OracleConnection;
+import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.FileSystem;
-import org.apache.hadoop.fs.LocatedFileStatus;
-import org.apache.hadoop.fs.Path;
-import org.apache.hadoop.fs.RemoteIterator;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
+import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.Date;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
 import java.time.LocalDate;
-import java.time.ZoneId;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;                                                 
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 @Service
 @Slf4j
-@RequiredArgsConstructor
-public class AsciiGenerationService {
+public class TbAsciiGenerationService {
 
-    //    private final AsciiGenerationService asciiService;
-    private final AsciiConfigRepository configRepo;
-    private final JobQueueManager jobQueueManager;
-    private final HdfsService hdfsService;
-    private final ReportKafkaProducer producer;
+    private static final int MAX_RETRY = 3;
+    private static final int FETCH_SIZE = 5000;
+    private static final String BRANCH_CODE_PATTERN = "[A-Za-z0-9_-]{1,20}";
+    private static final String REPORT_SEGMENT_PATTERN = "[A-Za-z0-9_-]{1,80}";
+    private static final String REPORT_CSV_HEADER = "REPT_HEAD,HEAD_DESC,CGL,CGL_DESCRIPTION,CURRENCY,BALANCE,CURRENCY_RATE,EQUI_INR_BALANCE";
 
-    private static final Map<String, com.google.re2j.Pattern> INPUT_REGEX_CACHE = new ConcurrentHashMap<>();
-    private static final Map<String, BatchStats> BATCH_TRACKER = new ConcurrentHashMap<>();
-    private static final Map<String, Map<String, Object>> ASCII_STATUS_TRACKER = new ConcurrentHashMap<>();
+    private static final DateTimeFormatter RUN_DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss");
+    private static final DateTimeFormatter REPORT_DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy/MM/dd");
 
-    private static final Pattern SAFE_PATH_SEGMENT = Pattern.compile("[A-Za-z0-9_-]{1,64}");
+    @Value("${procedure.ascii.generate}")
+    private String generateAsciiProcedureName;
 
-    private String validatePathSegment(String value,String fieldName){
-        if(value == null || !SAFE_PATH_SEGMENT.matcher(value).matches()){
-            throw new IllegalArgumentException("Invalid "+fieldName);
-        }
-        return value;
-    }
+    @Autowired
+    JdbcTemplate jdbcTemplate;
 
-    private Path validateOutputPath(FileSystem fs, Path outputDir,String fileName)throws IOException{
-        Path qualifiedDir=fs.makeQualified(outputDir);
-        Path outputFile=new.Path(qualifiedDir,fileName);
-        Path qualifiedFile=fs.makeQualified(outputFile);
-        if(!qualifiedDir.equals(qualifiedFile.getParent())){
-            throw new IllegalArgumentException("Invalid output file location");
-        }
-        return qualifiedFile;
-    }
-
-    private final ThreadPoolExecutor submissionService = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(3), new ThreadPoolExecutor.AbortPolicy());
-
-    private static class BatchStats {
-        private final long startTime;
-        private final int totalFiles;
-        private final AtomicInteger remainingFiles;
-        private final AtomicInteger failedFiles = new AtomicInteger(0);
-        private final ReportGenerationResponseDTO eventTemplate;
-
-        BatchStats(int total, ReportGenerationResponseDTO eventTemplate) {
-            this.startTime = System.currentTimeMillis();
-            this.totalFiles = total;
-            this.remainingFiles = new AtomicInteger(total);
-            this.eventTemplate = eventTemplate;
-        }
-    }
+    @Autowired
+    HdfsService hdfsService;
 
     @Value("${app.input.base.path}")
     private String basePath;
 
-    public String initiateBatch(Long configId, String date) {
-        return initiateBatch(configId, date, null);
+    // HDFS file creation is latency-bound (several NameNode round trips per file). ~70k small files
+    // written one after another is the next bottleneck once the DB side is fast, so files are written
+    // by a shared pool while the cursor keeps streaming. CallerRunsPolicy gives natural back-pressure.
+    @Value("${tb.ascii.hdfs-writer-threads:128}")
+    private int hdfsWriterThreads;
+
+    private ExecutorService hdfsWriters;
+
+    // Cumulative per-file HDFS latency, logged after every batch so the slow step (create / write / close) is visible.
+    private final LongAdder hdfsFiles = new LongAdder();
+    private final LongAdder hdfsCreateNs = new LongAdder();
+    private final LongAdder hdfsWriteNs = new LongAdder();
+    private final LongAdder hdfsCloseNs = new LongAdder();
+    private final AtomicLong hdfsMaxFileNs = new AtomicLong();
+
+    @PostConstruct
+    void initHdfsWriters() {
+        int threads = Math.max(1, hdfsWriterThreads);
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                threads, threads, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(threads * 8),
+                runnable -> {
+                    Thread t = new Thread(runnable, "tb-hdfs-writer");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.CallerRunsPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        this.hdfsWriters = pool;
     }
 
-    public String initiateBatch(Long configId, String date, ReportGenerationResponseDTO eventTemplate) {
-        String batchId = UUID.randomUUID().toString();
-        CompletableFuture<Object> future = new CompletableFuture<>();
-        sendBatchEvent(batchId, Constants.STARTED, "Batch trigger accepted", eventTemplate);
-        try {
-            submissionService.submit(() -> {
-                try {
-                    AsciiConfig config = loadConfig(configId);
-                    FileSystem fs = hdfsService.getFs();
-                    String safeDate=validatePathSegment(date,"date");
-                    String reportId = validatePathSegment(config.getReportId(),"reportId");
-                    Path baseDir = new Path(basePath + "/" + safeDate + "/" + reportId);
+    @PreDestroy
+    void shutdownHdfsWriters() {
+        if (hdfsWriters != null) hdfsWriters.shutdown();
+    }
 
-                    log.info("Scanning ASCII input directory. configId={}, reportId={}, date={}, path={}", configId, reportId, date, baseDir);
-                    RemoteIterator<LocatedFileStatus> files = fs.listFiles(baseDir, true);
-                    List<Path> foundFiles = new ArrayList<>(35_000);
+    @Async("tbTaskExecutor")
+    public CompletableFuture<String> processBatch(String reportId,
+                                                  String trackingRunId, // Used for logging
+                                                  List<String> branchCodes,
+                                                  String headerId,
+                                                  String footerId,
+                                                  String fileIdentifier,
+                                                  LocalDate date,
+                                                  AtomicBoolean checkedPathTraversal,
+                                                  EnumSet<TbAsciiGenerationArtifact> artifacts,
+                                                  JobContext jobContext) {
+        jobContext.token().throwIfCancelled();
+        jobContext.progress().batchStarted(reportId, branchCodes.size());
+        validateReportId(reportId);
+        validateBranchCodes(branchCodes);
+        validateFileIdentifier(fileIdentifier);
+        FileSystem hdfs = hdfsService.getFs();
 
-                    while (files.hasNext()) {
-                        LocatedFileStatus status = files.next();
-                        if (status.isFile() && status.getPath().getName().endsWith(".psv")) {
-                            foundFiles.add(status.getPath());
-                        }
-                    }
-
-                    if (foundFiles.isEmpty()) {
-                        log.warn("No PSV input files found. configId={}, reportId={}, date={}, path={}", configId, reportId, date, baseDir);
-                        updateBatchStatus(batchId, Constants.FAILED, 0, 0, 0, "No PSV input files found");
-                        sendBatchEvent(batchId, Constants.FAILED, "No PSV input files found", eventTemplate);
-                        return future.complete(null);
-                    }
-
-//            String batchId = UUID.randomUUID().toString();
-                    BATCH_TRACKER.put(batchId, new BatchStats(foundFiles.size(), eventTemplate));
-                    updateBatchStatus(batchId, Constants.STARTED, foundFiles.size(), 0, foundFiles.size(), "Batch started");
-
-                    for (Path p : foundFiles) {
-                        jobQueueManager.submitFileJob(new FileJob(configId, p, batchId, date));
-//                asciiService.processSingleFile(new FileJob(configId, p, batchId, date));
-                    }
-
-                    log.info("ASCII batch started. batchId={}, configId={}, reportId={}, filesQueued={}", batchId, configId, reportId, foundFiles.size());
-                    return future.complete(null);
-                } catch (IOException | RuntimeException ex) {
-                    log.error("ASCII batch initiation failed. configId={}, date={}", configId, date, ex);
-                    String safeMessage = "Batch initiation failed";
-                    updateBatchStatus(batchId, Constants.FAILED, 0, 0, 0, safeMessage);
-                    sendBatchEvent(batchId, Constants.FAILED, safeMessage, eventTemplate);
-                    return future.complete(null);
-                }
-            });
-        } catch (RejectedExecutionException ex) {
-            updateBatchStatus(batchId, Constants.FAILED, 0, 0, 0, "Submission queue is full");
-            sendBatchEvent(batchId, Constants.FAILED, "Submission queue is full", eventTemplate);
-            throw new BatchInitiationException("Submission queue is full", ex);
+        if (hdfs == null) {
+            throw new TbAsciiGenerationException("HDFS Connection Failed");
         }
-        future.exceptionally((e) -> {
-            log.info("Execption Occurred!");
+
+        String safeDate = date.toString();
+        OutputDirectories dirs = resolveOutputDirectories(reportId, safeDate);
+        ensureOutputDirectories(hdfs, dirs, checkedPathTraversal, artifacts, branchCodes);
+
+        StringBuilder errorSb = new StringBuilder();
+        int retries = 0;
+
+        while (retries < MAX_RETRY) {
+            try {
+                // Pass reportId to be used as the DB execution identifier
+                generateBatchFiles(hdfs, dirs, fileIdentifier, reportId, trackingRunId, branchCodes, date, headerId, footerId, artifacts, errorSb, jobContext);
+                break;
+            } catch (DataAccessException ex) {
+                if (jobContext.token().isCancelled()) {
+                    // the statement was cancelled on purpose: do not retry
+                    throw new JobCancelledException(jobContext.token().reason());
+                }
+                retries++;
+                log.error("TB ASCII database failure. reportId={}, trackingRunId={}, branches={}, retry={}/{}", reportId, trackingRunId, branchCodes.size(), retries, MAX_RETRY, ex);
+                if (retries >= MAX_RETRY) {
+                    throw new TbAsciiGenerationException("DB Connection Failed", ex);
+                }
+                sleepBeforeRetry(retries);
+            }
+        }
+        return CompletableFuture.completedFuture(toErrorSummary(errorSb));
+    }
+
+    private void generateBatchFiles(FileSystem hdfs,
+                                    OutputDirectories dirs,
+                                    String fileIdentifier,
+                                    String reportId,
+                                    String trackingRunId,
+                                    List<String> branchCodes,
+                                    LocalDate date,
+                                    String headerId,
+                                    String footerId,
+                                    EnumSet<TbAsciiGenerationArtifact> artifacts,
+                                    StringBuilder errorSb,
+                                    JobContext jobContext) {
+        jdbcTemplate.execute((Connection conn) -> {
+            OracleConnection oracleConnection = conn.unwrap(OracleConnection.class);
+            java.sql.Array branchArray = null;
+            try {
+                branchArray = oracleConnection.createOracleArray("TYPE_LIST", branchCodes.toArray(new String[0]));
+                String procedureName = generateAsciiProcedureName.trim();
+                String sqlCall = "{call " + procedureName + "(?, ?, ?, ?, ?, ?, ?, ?)}";
+
+                try (CallableStatement cstmt = conn.prepareCall(sqlCall);
+                     CancellationToken.Registration cancelHook = jobContext.token().onCancel(() -> JdbcStatements.cancelQuietly(cstmt))) {
+                    cstmt.setString(1, reportId);
+                    cstmt.setString(2, reportId);
+                    cstmt.setArray(3, branchArray);
+                    cstmt.setDate(4, Date.valueOf(date));
+                    cstmt.setString(5, headerId);
+                    cstmt.setString(6, footerId);
+                    cstmt.registerOutParameter(7, Types.REF_CURSOR);
+                    cstmt.registerOutParameter(8, Types.REF_CURSOR);
+
+                    long t0 = System.nanoTime();
+                    cstmt.execute();
+                    long openMs = (System.nanoTime() - t0) / 1_000_000;
+                    long asciiMs = 0;
+                    long reportMs = 0;
+
+                    if (artifacts.contains(TbAsciiGenerationArtifact.TB_ASCII)) {
+                        long t1 = System.nanoTime();
+                        try (ResultSet asciiRs = (ResultSet) cstmt.getObject(7)) {
+                            writeAsciiFiles(asciiRs, hdfs, dirs.asciiDir(), fileIdentifier, headerId, branchCodes, date, errorSb, reportId, jobContext);
+                        }
+                        asciiMs = (System.nanoTime() - t1) / 1_000_000;
+                    }
+                    if (artifacts.contains(TbAsciiGenerationArtifact.TB_ASCII_REPORT)) {
+                        long t2 = System.nanoTime();
+                        try (ResultSet reportRs = (ResultSet) cstmt.getObject(8)) {
+                            writeReportFiles(reportRs, hdfs, dirs.reportDir(), fileIdentifier, date, errorSb, reportId, branchCodes, jobContext);
+                        }
+                        reportMs = (System.nanoTime() - t2) / 1_000_000;
+                    }
+                    // Where does a batch spend its time? open = procedure call, ascii/report = stream rows + write files
+                    if (log.isDebugEnabled()) {
+                        log.debug("TB batch timing. reportId={}, branches={}, procedureOpenMs={}, asciiStreamAndWriteMs={}, reportStreamAndWriteMs={}",
+                                reportId, branchCodes.size(), openMs, asciiMs, reportMs);
+                        logHdfsStats();
+                    }
+
+                }
+            } catch (SQLException ex) {
+                appendBranchError(errorSb, branchCodes.size(), branchCodes.toString(), "Database cursor failed: " + ex.getMessage());
+                throw ex;
+            } finally {
+                if (branchArray != null) {
+                    branchArray.free();
+                }
+            }
             return null;
         });
-        return "Batch Added: " + batchId;
-//        catch (IOException ex) {
-//            log.error("ASCII batch initiation failed due to HDFS I/O. configId={}, date={}", configId, date, ex);
-//            throw new BatchInitiationException("Unable to scan ASCII input files", ex);
-//        }
     }
 
-    public Map<String, Object> getBatchStatus(String batchId) {
-        return ASCII_STATUS_TRACKER.get(batchId);
+    /** Where does the time go while streaming one cursor? Logged once per cursor per batch. */
+    private static final class StreamStats {
+        final JobContext job;
+        final String reportId;
+        final String artifact;
+        long rows;
+        long fetchNanos;      // time inside rs.next()/getString (database + network)
+        long awaitNanos;      // time the batch waited for HDFS writes to finish
+        final AtomicLong files = new AtomicLong();
+        final AtomicLong writeNanos = new AtomicLong();     // sum of create+write+close per file
+        final AtomicLong maxWriteNanos = new AtomicLong();
+
+        StreamStats(JobContext job, String reportId, String artifact) {
+            this.job = job;
+            this.reportId = reportId;
+            this.artifact = artifact;
+        }
+
+        void recordWrite(long nanos) {
+            job.progress().fileWritten(reportId, artifact);
+            files.incrementAndGet();
+            writeNanos.addAndGet(nanos);
+            maxWriteNanos.accumulateAndGet(nanos, Math::max);
+        }
+
+        void log(org.slf4j.Logger logger, String artifact, String reportId, long totalMs) {
+            long f = Math.max(1, files.get());
+            logger.debug("TB stream stats. artifact={}, reportId={}, rows={}, files={}, totalMs={}, fetchMs={}, awaitWritesMs={}, avgFileWriteMs={}, maxFileWriteMs={}",
+                    artifact, reportId, rows, files.get(), totalMs, fetchNanos / 1_000_000, awaitNanos / 1_000_000,
+                    writeNanos.get() / f / 1_000_000, maxWriteNanos.get() / 1_000_000);
+        }
     }
 
-    public void processSingleFile(FileJob job) {
+    private void writeAsciiFiles(ResultSet rs, FileSystem hdfs, org.apache.hadoop.fs.Path asciiDir, String fileIdentifier,
+                                 String headerId, List<String> branchCodes, LocalDate date, StringBuilder errorSb,
+                                 String reportId, JobContext jobContext) throws SQLException {
+        long startNanos = System.nanoTime();
+        StreamStats stats = new StreamStats(jobContext, reportId, "TB_ASCII");
+        rs.setFetchSize(FETCH_SIZE);
+        ensureDirQuietly(hdfs, asciiDir);
+        String safeDate = DateTimeFormatter.BASIC_ISO_DATE.format(date);
+        String nl = System.lineSeparator();
+        // Set<String> requested = new HashSet<>(branchCodes);
+        List<Future<?>> pending = new ArrayList<>();
+        StringBuilder content = null;
+        String branch = null;
+        int headersSeen = 0;
         try {
-            processSingleFileInternal(job);
-            markFileCompleted(job, true, null);
-        } catch (FileProcessingException | ConfigNotFoundException ex) {
-            log.error("ASCII file processing failed. batchId={}, configId={}, file={}", job.getBatchId(), job.getConfigId(), job.getFilePath(), ex);
-            markFileCompleted(job, false, ex.getMessage());
-        }
-    }
-
-    private void processSingleFileInternal(FileJob job) {
-        try {
-            FileSystem fs = hdfsService.getFs();
-            AsciiConfig config = loadConfig(job.getConfigId());
-            Path inputPath = job.getFilePath();
-            String date = validatePathSegment(job.getDate(),"date");
-            String reportId = validatePathSegment(config.getReportId(),"reportId");
-            Path outputDir = new Path(basePath + "/" + date + "/ascii_files/" + reportId + "/");
-
-            if (!fs.exists(outputDir)) {
-                fs.mkdirs(outputDir);
-                log.info("Created ASCII output directory. path={}", outputDir);
-            }
-
-            HeaderInfo header = parseHeaderEfficiently(fs, inputPath);
-            String branchCode = String.format("%5s", header.branchCode).replace(' ', '0');
-            branchCode = validatePathSegment(branchCode,"branchCode");
-            String safeReportDate = validatePathSegment(header.reportDate,"reportDate");
-//            Path outputFile = new Path(outputDir, branchCode + "." + config.getOutputFileName() + "." + header.reportDate + "." + config.getFileType());
-
-            String outputFileName = validatePathSegment(config.getOutputFileName(),"outputFileName");
-            String fileType = config.getFileType();
-            StringBuilder fileNameBuilder = new StringBuilder().append(branchCode).append(".").append(outputFileName).append(".").append(safeReportDate);
-
-
-            if (fileType != null && !fileType.isEmpty()) {
-                fileType=validatePathSegment(fileType,"fileType");
-                fileNameBuilder.append(".").append(fileType);
-            }
-            log.info("Filename : {}", fileNameBuilder.toString());
-            Path outputFile = validateOutputPath(fs,outputDir,fileNameBuilder.toString());
-
-            int outputRecords;
-            if (AsciiOutputLayout.PFORM_BID_AMOUNT_SERIES.matches(config.getOutputLayout())) {
-                outputRecords = writePformBidAmountSeries(fs, inputPath, outputFile, config, header, branchCode);
-            } else {
-                String headerLine = config.getOutputFirstLine() + branchCode + header.reportDate + "F";
-                List<String> allLines = readAndTransformRecords(fs, inputPath, config);
-
-                allLines.sort(Comparator.comparingInt(this::safeLeadingHead));
-                writeAsciiOutput(fs, outputFile, headerLine, allLines, config.getOutputEndLine(), config.getOutputPerLineHead());
-                outputRecords = allLines.size();
-            }
-            log.info("ASCII file completed. batchId={}, input={}, output={}, records={}", job.getBatchId(), inputPath, outputFile, outputRecords);
-        } catch (IOException | IllegalArgumentException ex) {
-            throw new FileProcessingException("Unable to process ASCII file " + job.getFilePath() + ": " + ex.getMessage(), ex);
-        }
-    }
-
-    private AsciiConfig loadConfig(Long configId) {
-        Optional<AsciiConfig> config = configRepo.findById(configId);
-        return config.orElseThrow(() -> new ConfigNotFoundException(configId));
-    }
-
-    private List<String> readAndTransformRecords(FileSystem fs, Path inputPath, AsciiConfig config) throws IOException {
-        List<String> allLines = new ArrayList<>();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                try {
-                    String processed = transformLine(line, config);
-                    if (processed != null) {
-                        allLines.add(processed);
-                    }
-                } catch (IllegalArgumentException | ArithmeticException ex) {
-                    log.error("Skipping invalid ASCII row. inputFile={}, row={}, reason={}", inputPath, line, ex.getMessage(), ex);
-                }
-            }
-        }
-        return allLines;
-    }
-
-//    private void writeAsciiOutput(FileSystem fs, Path outputFile, String headerLine, List<String> records, String footerLine) throws IOException {
-//        try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(outputFile, true), StandardCharsets.UTF_8))) {
-//            writer.write(headerLine);
-//            writer.newLine();
-//            for (String record : records) {
-//                writer.write(record);
-//                writer.newLine();
-//            }
-//            if (footerLine != null) {
-//                writer.write(footerLine);
-//            }
-//        }
-//    }
-
-    private void writeAsciiOutput(FileSystem fs, Path outputFile, String headerLine, List<String> records, String footerLine, Integer outputPerLineHead) throws IOException {
-        // Default to 1 item per line if config is missing or invalid
-        int itemsPerLine = (outputPerLineHead != null && outputPerLineHead > 0) ? outputPerLineHead : 1;
-
-        try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(outputFile, true), StandardCharsets.UTF_8))) {
-            // Write Header
-            writer.write(headerLine);
-            writer.newLine();
-
-            StringBuilder currentLineBuffer = new StringBuilder();
-            int currentItemCount = 0;
-
-            for (String record : records) {
-                currentLineBuffer.append(record);
-                currentItemCount++;
-
-                // When we reach the configured number of heads per line, flush to file
-                if (currentItemCount == itemsPerLine) {
-                    writer.write(currentLineBuffer.toString());
-                    writer.newLine();
-
-                    // Reset buffer and counter for the next line
-                    currentLineBuffer.setLength(0);
-                    currentItemCount = 0;
-                }
-            }
-
-            // Flush any remaining items that didn't form a complete batch
-            if (currentItemCount > 0) {
-                writer.write(currentLineBuffer.toString());
-                writer.newLine();
-            }
-
-            // Write Footer if present
-            if (footerLine != null && !footerLine.isEmpty()) {
-                writer.write(footerLine);
-            }
-        }
-    }
-
-    private int writePformBidAmountSeries(FileSystem fs, Path inputPath, Path outputFile, AsciiConfig config, HeaderInfo header, String branchCode) throws IOException {
-        PformBidAmountSeries series = readPformBidAmountSeries(fs, inputPath, config);
-        String record = buildPformBidAmountRecord(header.reportDate, branchCode, config.getOutputFirstLine(), series);
-
-        try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(outputFile, true), StandardCharsets.UTF_8))) {
-            writer.write(record);
-        }
-        return 1;
-    }
-
-    private PformBidAmountSeries readPformBidAmountSeries(FileSystem fs, Path inputPath, AsciiConfig config) throws IOException {
-        PformBidAmountSeries series = new PformBidAmountSeries(1500);
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                try {
-                    String[] columns = line.split("\\|", -1);
-                    if (!isValidRow(columns, config)) {
+            while (true) {
+                long t = System.nanoTime();
+                boolean hasRow = rs.next();
+                String line = hasRow ? rs.getString(1) : null;
+                stats.fetchNanos += System.nanoTime() - t;
+                if (!hasRow) break;
+                jobContext.token().throwIfCancelled();
+                stats.rows++;
+                if (line == null) continue;
+                if (line.trim().endsWith("F")) {
+                    // header line == start of the next branch file; flush the previous one
+                    submitWrite(pending, hdfs, asciiDir, branch == null ? null : buildAsciiFileName(branch, fileIdentifier, safeDate), content, branch, errorSb, stats);
+                    String positional = headersSeen < branchCodes.size() ? branchCodes.get(headersSeen) : null;
+                    headersSeen++;
+                    String databaseBranch = branchFromHeader(line, headerId, positional);
+                    branch = findRequestedBranch(databaseBranch,branchCode);
+                    // if (branch == null ||!branch.matches(BRANCH_CODE_PATTERN) || !requested.contains(branch)) {
+                    if(branch == null){
+                        appendBranchError(errorSb, 1, String.valueOf(branch), "Database returned a branch that was not requested");
+                        branch = null;
+                        content = null;
                         continue;
                     }
-
-                    int bidNumber = parseBidNumber(columns, config);
-                    if (!series.isSupportedBidNumber(bidNumber)) {
-                        log.warn("Skipping PFORM row with out-of-range bid number. inputFile={}, bidNumber={}", inputPath, bidNumber);
-                        continue;
-                    }
-
-                    BigDecimal amount = extractSingleConfiguredAmount(columns, config);
-                    amount = RuleParser.applyMathLogic(amount, String.valueOf(bidNumber), getSingleAmountColumnIndex(config), config.getOutputAmtColLogic());
-                    amount = RuleParser.applyDecimalLogic(amount, String.valueOf(bidNumber), getSingleAmountColumnIndex(config), config.getOutputAmtDecimal());
-                    series.put(bidNumber, amount);
-                } catch (IllegalArgumentException | ArithmeticException ex) {
-                    log.error("Skipping invalid PFORM ASCII row. inputFile={}, row={}, reason={}", inputPath, line, ex.getMessage(), ex);
+                    content = new StringBuilder(16 * 1024).append(line);
+                } else if (content != null) {
+                    content.append(nl).append(line);
                 }
             }
+            submitWrite(pending, hdfs, asciiDir, branch == null ? null : buildAsciiFileName(branch, fileIdentifier, safeDate), content, branch, errorSb, stats);
+        } finally {
+            dropPendingWritesIfCancelled(pending, jobContext);
+            awaitWrites(pending, errorSb, stats);
+            stats.log(log, "TB_ASCII", fileIdentifier, (System.nanoTime() - startNanos) / 1_000_000);
         }
-        return series;
     }
 
-    private String buildPformBidAmountRecord(String reportDate, String branchCode, String constantText, PformBidAmountSeries series) {
-        String normalizedDate = reportDate != null && reportDate.length() >= 6 ? reportDate.substring(0, 6) : "";
-        StringBuilder record = new StringBuilder(normalizedDate).append(branchCode).append(constantText == null ? "" : constantText);
-        for (int bidNumber = 1; bidNumber <= series.maxBidNumber(); bidNumber++) {
-            record.append(formatPformAmount(series.getOrZero(bidNumber)));
-        }
-        return record.toString();
-    }
-
-//    private String formatPformAmount(BigDecimal amount) {
-//        BigDecimal rounded = amount == null ? BigDecimal.ZERO : amount.setScale(0, RoundingMode.CEILING);
-//        String digits = rounded.abs().toPlainString();
-//        if (digits.length() > 11) {
-
-    /// /            throw new IllegalArgumentException("PFORM amount exceeds 11 digits after rounding: " + digits);
-//        }
-//        return (rounded.signum() < 0 ? "-" : "+") + String.format("%011d", rounded.abs().longValueExact());
-//    }
-    private String formatPformAmount(BigDecimal amount) {
-        // Handle null and round to whole number
-        BigDecimal rounded = amount == null ? BigDecimal.ZERO : amount.setScale(0, RoundingMode.CEILING);
-
-        // Get absolute value as a plain string (no scientific notation)
-        String digits = rounded.abs().toPlainString();
-
-        // Trim from the left if length > 11
-        if (digits.length() > 11) {
-            digits = digits.substring(digits.length() - 11);
-        }
-
-        // Determine sign based on the ORIGINAL rounded value
-        String sign = (rounded.signum() < 0) ? "-" : "+";
-
-        // Return formatted string (digits is already max 11 chars, but pad if smaller)
-        long value = Long.parseLong(digits);
-        return sign + String.format("%011d", value);
-    }
-
-    private int parseBidNumber(String[] columns, AsciiConfig config) {
-        int idx = config.getInputHeadCol() - 1;
-        if (idx < 0 || idx >= columns.length) {
-            throw new IllegalArgumentException("Configured bid-number column is not present in row");
-        }
-        return Integer.parseInt(columns[idx].trim());
-    }
-
-    private BigDecimal extractSingleConfiguredAmount(String[] columns, AsciiConfig config) {
-        return parseAmount(columns, getSingleAmountColumnIndex(config) - 1);
-    }
-
-    private int getSingleAmountColumnIndex(AsciiConfig config) {
-        String seq = config.getAmountColSeq();
-        if (seq == null || !seq.trim().matches("\\d+")) {
-            throw new IllegalArgumentException("PFORM layout requires AMOUNT_COL_SEQ to contain one numeric amount column");
-        }
-        return Integer.parseInt(seq.trim());
-    }
-
-    private int safeLeadingHead(String record) {
-        if (record == null || record.length() < 5) {
-            return Integer.MAX_VALUE;
-        }
+    private void writeReportFiles(ResultSet rs, FileSystem hdfs, org.apache.hadoop.fs.Path reportDir, String fileIdentifier,
+                                  LocalDate date, StringBuilder errorSb,
+                                  String reportId, List<String> branchCodes, JobContext jobContext) throws SQLException {
+        long startNanos = System.nanoTime();
+        StreamStats stats = new StreamStats(jobContext, reportId, "TB_ASCII_REPORT");
+        rs.setFetchSize(FETCH_SIZE);
+        ensureDirQuietly(hdfs, reportDir);
+        String nl = System.lineSeparator();
+        String safeDate = DateTimeFormatter.BASIC_ISO_DATE.format(date);
+        String reportName = resolveReportName(fileIdentifier);
+        String reportDate = date.format(REPORT_DATE_FORMATTER);
+        List<Future<?>> pending = new ArrayList<>();
+        StringBuilder content = null;
+        String currentBranch = null;
         try {
-            return Integer.parseInt(record.substring(0, 5));
-        } catch (NumberFormatException ex) {
-            return Integer.MAX_VALUE;
+            while (true) {
+                long t = System.nanoTime();
+                boolean hasRow = rs.next();
+                String branchCode = hasRow ? rs.getString("BRANCH_CODE") : null;
+                stats.fetchNanos += System.nanoTime() - t;
+                if (!hasRow) break;
+                jobContext.token().throwIfCancelled();
+                stats.rows++;
+                // if (branchCode == null) {
+                //     appendBranchError(errorSb, 1, "UNKNOWN", "Report row without branch code skipped");
+                //     continue;
+                // }
+                String safeBranch= findRequestedBranch(branchCode,branchCodes);
+                if(safeBranch == null){
+                    appendBranchError(errorSb,1,"UNKNOWN","Invalid or missing branch code returned by database");
+                    continue;
+                }
+                branchCode=safeBranch;
+                if (!branchCode.equals(currentBranch)) {
+                    submitWrite(pending, hdfs, reportDir, currentBranch == null ? null : buildReportFileName(currentBranch, fileIdentifier, safeDate), content, currentBranch, errorSb, stats);
+                    currentBranch = branchCode;
+                    content = new StringBuilder(32 * 1024);
+                    content.append(",,,State Bank of India").append(nl).append(nl)
+                           .append("Report Name,").append(csv(reportName)).append(nl)
+                           .append("Report Date,").append(reportDate).append(nl)
+                           .append("Run Date,").append(LocalDateTime.now().format(RUN_DATE_FORMATTER)).append(nl)
+                           .append("Branch Code,").append(csv(branchCode)).append(nl)
+                           .append(nl)
+                           .append(REPORT_CSV_HEADER);
+                }
+                long t2 = System.nanoTime();
+                content.append(nl).append(toCsvRow(rs));
+                stats.fetchNanos += System.nanoTime() - t2;   // reading the remaining columns also hits the driver
+            }
+            submitWrite(pending, hdfs, reportDir, currentBranch == null ? null : buildReportFileName(currentBranch, fileIdentifier, safeDate), content, currentBranch, errorSb, stats);
+        } finally {
+            dropPendingWritesIfCancelled(pending, jobContext);
+            awaitWrites(pending, errorSb, stats);
+            stats.log(log, "TB_ASCII_REPORT", fileIdentifier, (System.nanoTime() - startNanos) / 1_000_000);
         }
     }
 
-    private void markFileCompleted(FileJob job, boolean success, String reason) {
-        BatchStats stats = BATCH_TRACKER.get(job.getBatchId());
-        if (stats == null) {
-            return;
+    /** Header line format from the SP: p_header_id || branch_code || DDMMYYYY || 'F'. */
+    private String branchFromHeader(String headerLine, String headerId, String positionalFallback) {
+        int prefix = headerId == null ? 0 : headerId.length();
+        int end = headerLine.length() - 9; // 8 date chars + trailing 'F'
+        if (end > prefix && headerLine.startsWith(headerId == null ? "" : headerId)) {
+            return headerLine.substring(prefix, end).trim();
         }
-        if (!success) {
-            stats.failedFiles.incrementAndGet();
+        return positionalFallback;
+    }
+
+    private void submitWrite(List<Future<?>> pending, FileSystem hdfs, org.apache.hadoop.fs.Path dir,
+                             String fileName, StringBuilder content, String branch, StringBuilder errorSb, StreamStats stats) {
+        if (content == null || fileName == null) return;
+        // final byte[] bytes = content.toString().getBytes(StandardCharsets.UTF_8);
+        // final org.apache.hadoop.fs.Path target = new org.apache.hadoop.fs.Path(dir, fileName);
+        // pending.add(hdfsWriters.submit(() -> writeHdfsFile(hdfs, target, bytes, branch, errorSb, stats)));
+         // Validate the complete filename before creating an HDFS path.
+        if (!fileName.matches("[A-Za-z0-9_-]{1,20}\\.[A-Za-z0-9_-]{1,80}\\.[0-9]{8}(_report\\.csv)?")) {
+
+            throw new PathValidationException("Invalid HDFS output filename");
         }
-        int remaining = stats.remainingFiles.decrementAndGet();
-        updateBatchStatus(job.getBatchId(), Constants.GENERATING, stats.totalFiles, stats.failedFiles.get(), remaining, "Batch processing");
-        if (remaining == 0) {
-            int failed = stats.failedFiles.get();
-            String status = failed == 0 ? Constants.COMPLETED : Constants.FAILED;
-            long durationMs = System.currentTimeMillis() - stats.startTime;
-            String remark = String.format("Batch completed. totalFiles=%d, failedFiles=%d, durationMs=%d", stats.totalFiles, failed, durationMs);
-            // if (reason != null && failed == stats.totalFiles) {
-            //     remark = remark + ", lastError=" + reason;
-            // }
-            updateBatchStatus(job.getBatchId(), status, stats.totalFiles, failed, 0, remark);
-            sendBatchEvent(job.getBatchId(), status, remark, stats.eventTemplate);
-            BATCH_TRACKER.remove(job.getBatchId());
-            log.info("ASCII batch completed. batchId={}, status={}, totalFiles={}, failedFiles={}, durationMs={}", job.getBatchId(), status, stats.totalFiles, failed, durationMs);
+
+            // Resolve the configured output directory to its full HDFS path.
+            org.apache.hadoop.fs.Path safeDir = hdfs.makeQualified(dir);
+
+            // Construct the target using the validated filename.
+            org.apache.hadoop.fs.Path target = hdfs.makeQualified(new org.apache.hadoop.fs.Path(safeDir, fileName));
+
+            // Ensure that the target is directly inside the expected directory.
+            if (!safeDir.equals(target.getParent())) {
+                throw new PathValidationException("HDFS output path is outside the expected directory");
+            }
+
+            final byte[] bytes = content.toString().getBytes(StandardCharsets.UTF_8);
+
+            pending.add(hdfsWriters.submit(() -> writeHdfsFile(hdfs,target,bytes,branch,errorSb,stats)));
+    }
+
+    private void writeHdfsFile(FileSystem hdfs, org.apache.hadoop.fs.Path target, byte[] bytes, String branch, StringBuilder errorSb, StreamStats stats) {
+        if (stats.job.token().isCancelled()) {
+            return;                                   // job cancelled while this write was still queued
+        }
+        FSDataOutputStream out = null;
+        long t0 = System.nanoTime();
+        try {
+            out = hdfs.create(target, true);
+            long t1 = System.nanoTime();
+            out.write(bytes);
+            long t2 = System.nanoTime();
+            out.close();
+            out = null;
+            long t3 = System.nanoTime();
+            hdfsFiles.increment();
+            hdfsCreateNs.add(t1 - t0);
+            hdfsWriteNs.add(t2 - t1);
+            hdfsCloseNs.add(t3 - t2);
+            hdfsMaxFileNs.accumulateAndGet(t3 - t0, Math::max);
+            stats.recordWrite(t3 - t0);
+        } catch (IOException ex) {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                    // already failing
+                }
+            }
+            try {
+                hdfs.delete(target, false);
+            } catch (IOException ignored) {
+                // best effort cleanup of a partial file
+            }
+            appendBranchError(errorSb, 1, branch, "HDFS write failed: " + ex.getMessage());
+            log.error("Failed writing TB ASCII file. path={}, branchCode={}", target, branch, ex);
         }
     }
 
-    private void updateBatchStatus(String batchId, String status, int totalFiles, int failedFiles, int remainingFiles, String remark) {
-        Map<String, Object> state = new ConcurrentHashMap<>();
-        state.put("batchId", batchId);
-        state.put("status", status);
-        state.put("totalFiles", totalFiles);
-        state.put("failedFiles", failedFiles);
-        state.put("remainingFiles", remainingFiles);
-        state.put("remark", remark);
-        ASCII_STATUS_TRACKER.put(batchId, state);
+    private void logHdfsStats() {
+        long files = hdfsFiles.sum();
+        if (files == 0) return;
+        log.debug("HDFS write stats (cumulative). files={}, avgCreateMs={}, avgWriteMs={}, avgCloseMs={}, maxFileMs={}",
+                files,
+                hdfsCreateNs.sum() / files / 1_000_000,
+                hdfsWriteNs.sum() / files / 1_000_000,
+                hdfsCloseNs.sum() / files / 1_000_000,
+                hdfsMaxFileNs.get() / 1_000_000);
     }
 
-    private void sendBatchEvent(String batchId, String status, String remark, ReportGenerationResponseDTO template) {
-        if (template == null) {
-            return;
+    private void awaitWrites(List<Future<?>> pending, StringBuilder errorSb, StreamStats stats) {
+        long t = System.nanoTime();
+        try {
+            for (Future<?> future : pending) {
+                try {
+                    future.get();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    appendBranchError(errorSb, 1, "UNKNOWN", "Interrupted while waiting for HDFS writes");
+                    return;
+                } catch (CancellationException ex) {
+                    // write dropped because the job was cancelled
+                } catch (ExecutionException ex) {
+                    appendBranchError(errorSb, 1, "UNKNOWN", "HDFS write task failed: " + ex.getCause());
+                }
+            }
+        } finally {
+            stats.awaitNanos += System.nanoTime() - t;
         }
-        ReportGenerationResponseDTO event = new ReportGenerationResponseDTO();
-        event.setProcessRunId(template.getProcessRunId());
-        event.setStageId(template.getStageId());
-        event.setRunId(template.getRunId());
-        event.setReportType(template.getReportType());
-//        event.setPayload(template.getPayload());
-        event.setReportTriggered(Boolean.TRUE);
-        event.setStartTime(template.getStartTime());
-        if (!Constants.STARTED.equals(status)) {
-            event.setEndTime(Instant.now().toString());
-        }
-        event.setStatus(status);
-        event.setRemarks(remark + "; batchId=" + batchId);
-        producer.sendResponse(event);
     }
 
-    private String transformLine(String line, AsciiConfig config) {
-        String[] columns = line.split("\\|", -1);
-        if (!isValidRow(columns, config)) {
+    private void dropPendingWritesIfCancelled(List<Future<?>> pending, JobContext jobContext) {
+        if (jobContext.token().isCancelled()) {
+            pending.forEach(future -> future.cancel(false));
+        }
+    }
+
+    private void ensureDirQuietly(FileSystem hdfs, org.apache.hadoop.fs.Path dir) {
+        try {
+            if (!hdfs.exists(dir)) hdfs.mkdirs(dir);
+        } catch (IOException ex) {
+            log.error("Unable to ensure TB ASCII output directory. dir={}", dir, ex);
+        }
+    }
+
+    private String resolveReportName(String fileIdentifier) {
+        if (fileIdentifier == null) return "Unknown Trial Balance Report";
+        return switch (fileIdentifier) {
+            case "TBY" -> "YSA Trial Balance Report";
+            case "TBNWSA" -> "NWSA Trial Balance Report";
+            case "TBP" -> "PNL Trial Balance Report";
+            default -> fileIdentifier + " Trial Balance Report";
+        };
+    }
+
+    private String toCsvRow(ResultSet rs) throws SQLException {
+        return csv(rs.getString("REPT_HEAD")) + ','
+                + csv(rs.getString("HEAD_DESC")) + ','
+                + csv(rs.getString("CGL")) + ','
+                + csv(rs.getString("CGL_DESCRIPTION")) + ','
+                + csv(rs.getString("CURRENCY")) + ','
+                + csv(rs.getString("BALANCE")) + ','
+                + csv(rs.getString("CURRENCY_RATE")) + ','
+                + csv(rs.getString("EQUI_INR_BALANCE"));
+    }
+
+    private String csv(String value) {
+        if (value == null) return "";
+        String escaped = value.replace("\"", "\"\"");
+        return (escaped.contains(",") || escaped.contains("\n") || escaped.contains("\r") || escaped.contains("\"")) ? "\"" + escaped + "\"" : escaped;
+    }
+
+    private OutputDirectories resolveOutputDirectories(String reportId, String safeDate) {
+        String reportSegment = reportId.toLowerCase();
+        if (!reportSegment.matches(REPORT_SEGMENT_PATTERN)) {
+            throw new PathValidationException("Invalid report id segment for output path: " + reportSegment);
+        }
+        return new OutputDirectories(
+                new org.apache.hadoop.fs.Path(basePath + "/" + safeDate + "/tb_ascii_files/" + reportSegment),
+                new org.apache.hadoop.fs.Path(basePath + "/" + safeDate + "/tb_ascii_report_files/" + reportSegment)
+        );
+    }
+
+    private void ensureOutputDirectories(FileSystem hdfs, OutputDirectories dirs, AtomicBoolean checkedPathTraversal,
+                                         EnumSet<TbAsciiGenerationArtifact> artifacts, List<String> branchCodes) {
+        if (!checkedPathTraversal.compareAndSet(false, true)) return;
+        try {
+            if (artifacts.contains(TbAsciiGenerationArtifact.TB_ASCII)) ensureDirectory(hdfs, dirs.asciiDir(), "/tb_ascii_files/");
+            if (artifacts.contains(TbAsciiGenerationArtifact.TB_ASCII_REPORT)) ensureDirectory(hdfs, dirs.reportDir(), "/tb_ascii_report_files/");
+        } catch (IOException ex) {
+            log.error("TB ASCII path creation failed. branchCodes={}", branchCodes, ex);
+            throw new PathValidationException("Unable to create TB ASCII output directory", ex);
+        }
+    }
+
+    private void ensureDirectory(FileSystem hdfs, org.apache.hadoop.fs.Path dir, String marker) throws IOException {
+        String normalized = dir.toUri().normalize().getPath();
+        if (normalized == null || !normalized.contains(marker)) {
+            throw new PathValidationException("Path traversal detected for TB ASCII output directory");
+        }
+        if (!hdfs.exists(dir)) hdfs.mkdirs(dir);
+    }
+
+    private void validateReportId(String reportId) { if (reportId == null || !reportId.matches(REPORT_SEGMENT_PATTERN)) throw new PathValidationException("Invalid report id for TB ASCII output file: " + reportId); }
+    private void validateBranchCodes(List<String> branchCodes) { for (String b : branchCodes) if (b == null || !b.matches(BRANCH_CODE_PATTERN)) throw new PathValidationException("Invalid branch code for TB ASCII output file: " + b); }
+    private String buildAsciiFileName(String branchCode, String identifier, String safeDate) { return String.format("%s.%s.%s", branchCode, identifier, safeDate); }
+    private String buildReportFileName(String branchCode, String identifier, String safeDate) { return String.format("%s.%s.%s_report.csv", branchCode, identifier, safeDate); }
+
+    private void appendBranchError(StringBuilder errorSb, int count, String branchCode, String reason) { synchronized (errorSb) { errorSb.append(count).append("|Error processing TB ASCII for branchCode(s): ").append(branchCode).append(", Reason: ").append(reason).append(System.lineSeparator()); } }
+    private String toErrorSummary(StringBuilder errorSb) { String e = errorSb.toString().trim(); if (e.isEmpty()) return null; AtomicInteger errors = new AtomicInteger(); Arrays.stream(e.split("\\R")).forEach(line -> errors.addAndGet(Integer.parseInt(line.split("\\|", 2)[0]))); return errors + System.lineSeparator() + e; }
+    private void sleepBeforeRetry(int retries) { try { Thread.sleep(1000L * (long) Math.pow(2, retries)); } catch (InterruptedException ex) { Thread.currentThread().interrupt(); throw new TbAsciiGenerationException("DB Connection Failed", ex); } }
+
+    private record OutputDirectories(org.apache.hadoop.fs.Path asciiDir, org.apache.hadoop.fs.Path reportDir) {}
+
+    private void validateFileIdentifier(String fileIdentifier){
+        if(fileIdentifier == null || !FileIdentifier.matches("[A-Za-z0-9_-]{1,80}")){
+            throw new PathValidationException("Invalid file identifier for HDFS output");
+        }
+    }
+    private String findRequestedBranch(String databaseBranch,List<String> requestedBranches){
+        if(databaseBranch == null){
             return null;
         }
 
-        List<ProcessingItem> items = extractAmountColumns(columns, config);
-        StringBuilder sb = new StringBuilder();
-        boolean valid = false;
-
-        for (ProcessingItem item : items) {
-            BigDecimal finalAmt = RuleParser.applyMathLogic(item.amount, item.head, item.colIndex, config.getOutputAmtColLogic());
-            finalAmt = RuleParser.applyDecimalLogic(finalAmt, item.head, item.colIndex, config.getOutputAmtDecimal());
-            if (RuleParser.shouldIncludeValue(finalAmt, item.head, item.colIndex, config.getOutputIncludeCondition())) {
-                String amtStr = RuleParser.applyAmountPadding(finalAmt, item.head, item.colIndex, config.getOutputAmtColPad());
-                String signed = RuleParser.applySign(amtStr, finalAmt, item.head, item.colIndex, config.getOutputAmtSign());
-                sb.append(signed);
-                valid = true;
+        for(String requestedBranch: requestedBranches){
+            if(requestedBranch.equals(databaseBranch)){
+                return requestedBranch;
             }
         }
-
-        if (!valid) {
-            return null;
-        }
-        String headPadded = RuleParser.applyHeadPadding(items.get(0).head, config.getOutputHeadColPad());
-        return headPadded + sb;
-    }
-
-    private List<ProcessingItem> extractAmountColumns(String[] cols, AsciiConfig config) {
-        List<ProcessingItem> items = new ArrayList<>();
-        int headIdx = config.getInputHeadCol() - 1;
-        String head = (headIdx < cols.length) ? cols[headIdx].trim() : "";
-        String seq = config.getAmountColSeq();
-
-        if (seq.contains("else")) {
-            String[] parts = seq.split("else");
-            int primary = Integer.parseInt(parts[0].trim());
-            for (String p : parts) {
-                int idx = Integer.parseInt(p.trim()) - 1;
-                BigDecimal val = parseAmount(cols, idx);
-                if (val.compareTo(BigDecimal.ZERO) != 0) {
-                    items.add(new ProcessingItem(head, val, primary));
-                    return items;
-                }
-            }
-            items.add(new ProcessingItem(head, BigDecimal.ZERO, primary));
-        } else if (seq.contains("and")) {
-            for (String p : seq.split("and")) {
-                int idx = Integer.parseInt(p.trim()) - 1;
-                items.add(new ProcessingItem(head, parseAmount(cols, idx), idx + 1));
-            }
-        } else {
-            int idx = Integer.parseInt(seq.trim()) - 1;
-            items.add(new ProcessingItem(head, parseAmount(cols, idx), idx + 1));
-        }
-
-        return items;
-    }
-
-    private BigDecimal parseAmount(String[] cols, int idx) {
-        if (idx >= cols.length) {
-            return BigDecimal.ZERO;
-        }
-        return parseAmount(cols[idx]);
-    }
-
-    private BigDecimal parseAmount(String val) {
-        if (val == null || val.trim().isEmpty()) {
-            return BigDecimal.ZERO;
-        }
-        try {
-            return new BigDecimal(val.trim().replace(",", ""));
-        } catch (NumberFormatException ex) {
-            log.warn("Invalid amount value encountered. value={}", val);
-            return BigDecimal.ZERO;
-        }
-    }
-
-    // private boolean isValidRow(String[] cols, AsciiConfig config) {
-    //     int idx = config.getInputHeadCol() - 1;
-    //     if (cols.length <= idx) {
-    //         return false;
-    //     }
-    //     String head = cols[idx].trim();
-    //     Pattern p = INPUT_REGEX_CACHE.computeIfAbsent(config.getInputHeadRegex(), Pattern::compile);
-    //     return p.matcher(head).lookingAt();
-    // }
-
-    private boolean isValidRow(String[] cols, AsciiConfig config) {
-        
-        int idx = config.getInputHeadCol() - 1;
-        if (idx < 0 || cols.length <= idx) {
-            return false;
-        }
-
-        String head = cols[idx].trim();
-        String regex = config.getInputHeadRegex();
-
-        if (regex == null || regex.isBlank() || regex.length() > 256) {
-            throw new IllegalArgumentException("Invalid input head regex configuration");
-        }
-
-        com.google.re2j.Pattern p = INPUT_REGEX_CACHE.computeIfAbsent(regex,com.google.re2j.Pattern::compile);
-
-        return p.matcher(head).lookingAt();
-    }
-
-    private HeaderInfo parseHeaderEfficiently(FileSystem fs, Path path) throws IOException {
-        HeaderInfo info = new HeaderInfo();
-        info.branchCode = "00000";
-        info.reportDate = "";
-
-        Pattern branchPattern = Pattern.compile("(?i)BRANCH\\s*::\\s*(\\d+)");
-        Pattern datePattern = Pattern.compile("REPORT DATE\\s*::\\s*(\\S+)");
-
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(path), StandardCharsets.UTF_8))) {
-            String line;
-            int count = 0;
-            while ((line = reader.readLine()) != null && count++ < 50) {
-                Matcher branchMatcher = branchPattern.matcher(line);
-                if (branchMatcher.find()) {
-                    info.branchCode = branchMatcher.group(1);
-                }
-                Matcher dateMatcher = datePattern.matcher(line);
-                if (dateMatcher.find()) {
-                    info.reportDate = normalizeDate(dateMatcher.group(1));
-                }
-            }
-        }
-        return info;
-    }
-
-    private String normalizeDate(String d) {
-        try {
-            return LocalDate.parse(d, DateTimeFormatter.ofPattern("yyyy-MM-dd")).format(DateTimeFormatter.ofPattern("yyyyMMdd"));
-        } catch (DateTimeParseException ex) {
-            log.warn("Invalid report date found in ASCII header. value={}", d);
-            return "";
-        }
-    }
-
-    private enum AsciiOutputLayout {
-        STANDARD, PFORM_BID_AMOUNT_SERIES;
-
-        private boolean matches(String configuredLayout) {
-            return name().equalsIgnoreCase(configuredLayout == null ? STANDARD.name() : configuredLayout.trim());
-        }
-    }
-
-    private static class PformBidAmountSeries {
-        private final BigDecimal[] amountsByBidNumber;
-
-        PformBidAmountSeries(int maxBidNumber) {
-            this.amountsByBidNumber = new BigDecimal[maxBidNumber + 1];
-        }
-
-        boolean isSupportedBidNumber(int bidNumber) {
-            return bidNumber > 0 && bidNumber < amountsByBidNumber.length;
-        }
-
-        void put(int bidNumber, BigDecimal amount) {
-            amountsByBidNumber[bidNumber] = amount;
-        }
-
-        BigDecimal getOrZero(int bidNumber) {
-            BigDecimal amount = amountsByBidNumber[bidNumber];
-            return amount == null ? BigDecimal.ZERO : amount;
-        }
-
-        int maxBidNumber() {
-            return amountsByBidNumber.length - 1;
-        }
-    }
-
-    private static class ProcessingItem {
-        private final String head;
-        private final BigDecimal amount;
-        private final int colIndex;
-
-        ProcessingItem(String h, BigDecimal a, int c) {
-            head = h;
-            amount = a;
-            colIndex = c;
-        }
-    }
-
-    private static class HeaderInfo {
-        private String branchCode;
-        private String reportDate;
+        return null;
     }
 }
