@@ -1,6 +1,200 @@
-private static final int MAX_INPUT_LINE_LENGTH = 1024 * 1024; // 1 MB
-private static final int MAX_HEADER_LINE_LENGTH = 8192;      // 8 KB
-private static final int MAX_HEADER_LINES = 50;
-private static final int MAX_INPUT_ROWS = 1_000_000;
-private static final int MAX_OUTPUT_LINE_LENGTH = 1024 * 1024;
-private static final int MAX_OUTPUT_ITEMS_PER_LINE = 10000;
+private String readLimitedLine(
+        BufferedReader reader,
+        int maxLength) throws IOException {
+
+    StringBuilder line = new StringBuilder(
+            Math.min(maxLength, 1024)
+    );
+
+    int character;
+
+    while ((character = reader.read()) != -1) {
+
+        if (character == '\n') {
+            return line.toString();
+        }
+
+        if (character == '\r') {
+            reader.mark(1);
+
+            int nextCharacter = reader.read();
+
+            if (nextCharacter != '\n' && nextCharacter != -1) {
+                reader.reset();
+            }
+
+            return line.toString();
+        }
+
+        if (line.length() >= maxLength) {
+            throw new IOException(
+                    "Input line exceeds the maximum permitted length"
+            );
+        }
+
+        line.append((char) character);
+    }
+
+    return line.length() == 0 ? null : line.toString();
+}
+
+
+
+private List<String> readAndTransformRecords(
+        FileSystem fs,
+        Path inputPath,
+        AsciiConfig config) throws IOException {
+
+    List<String> allLines = new ArrayList<>();
+
+    try (BufferedReader reader = new BufferedReader(
+            new InputStreamReader(
+                    fs.open(inputPath),
+                    StandardCharsets.UTF_8))) {
+
+        String line;
+        int rowCount = 0;
+
+        while ((line = readLimitedLine(
+                reader,
+                MAX_INPUT_LINE_LENGTH)) != null) {
+
+            if (++rowCount > MAX_INPUT_ROWS) {
+                throw new IOException(
+                        "Input file exceeds the maximum permitted row count"
+                );
+            }
+
+            try {
+                String processed = transformLine(line, config);
+
+                if (processed != null) {
+                    allLines.add(processed);
+                }
+
+            } catch (IllegalArgumentException | ArithmeticException ex) {
+
+                log.error(
+                        "Skipping invalid ASCII row. inputFile={}, reason={}",
+                        inputPath,
+                        ex.getMessage(),
+                        ex
+                );
+            }
+        }
+    }
+
+    return allLines;
+}
+
+
+int itemsPerLine = (outputPerLineHead != null && outputPerLineHead > 0)
+        ? outputPerLineHead : 1;
+
+if (itemsPerLine > MAX_OUTPUT_ITEMS_PER_LINE) {
+    throw new IOException(
+            "Configured items per output line exceeds the permitted limit"
+    );
+}
+
+
+
+for (String record : records) {
+
+    if (record == null) {
+        continue;
+    }
+
+    if (record.length() > MAX_OUTPUT_LINE_LENGTH ||
+            currentLineBuffer.length() >
+                    MAX_OUTPUT_LINE_LENGTH - record.length()) {
+
+        throw new IOException(
+                "Generated output line exceeds the maximum permitted length"
+        );
+    }
+
+    currentLineBuffer.append(record);
+    currentItemCount++;
+
+
+
+private PformBidAmountSeries readPformBidAmountSeries(
+        FileSystem fs,
+        Path inputPath,
+        AsciiConfig config) throws IOException {
+
+    PformBidAmountSeries series = new PformBidAmountSeries(1500);
+
+    try (BufferedReader reader = new BufferedReader(
+            new InputStreamReader(
+                    fs.open(inputPath),
+                    StandardCharsets.UTF_8))) {
+
+        String line;
+        int rowCount = 0;
+
+        while ((line = readLimitedLine(
+                reader,
+                MAX_INPUT_LINE_LENGTH)) != null) {
+
+            if (++rowCount > MAX_INPUT_ROWS) {
+                throw new IOException(
+                        "PFORM input file exceeds the maximum permitted row count"
+                );
+            }
+
+            try {
+                String[] columns = line.split("\\|", -1);
+
+                if (!isValidRow(columns, config)) {
+                    continue;
+                }
+
+                int bidNumber = parseBidNumber(columns, config);
+
+                if (!series.isSupportedBidNumber(bidNumber)) {
+                    log.warn(
+                            "Skipping PFORM row with out-of-range bid number. inputFile={}, bidNumber={}",
+                            inputPath,
+                            bidNumber
+                    );
+                    continue;
+                }
+
+                BigDecimal amount = extractSingleConfiguredAmount(
+                        columns,
+                        config
+                );
+
+                amount = RuleParser.applyMathLogic(
+                        amount,
+                        String.valueOf(bidNumber),
+                        getSingleAmountColumnIndex(config),
+                        config.getOutputAmtColLogic()
+                );
+
+                amount = RuleParser.applyDecimalLogic(
+                        amount,
+                        String.valueOf(bidNumber),
+                        getSingleAmountColumnIndex(config),
+                        config.getOutputAmtDecimal()
+                );
+
+                series.put(bidNumber, amount);
+
+            } catch (IllegalArgumentException | ArithmeticException ex) {
+
+                log.error(
+                        "Skipping invalid PFORM ASCII row. inputFile={}, reason={}",
+                        inputPath,
+                        ex.getMessage(),
+                        ex
+                );
+            }
+        }
+    }
+
+    return series;
+}
+    
