@@ -1,29 +1,6 @@
-private static String padLeft(String str, int len, char pad) {
-
-    if (str == null) {
-        throw new IllegalArgumentException("Input string cannot be null");
-    }
-
-    if (len < 0 || len > MAX_PADDING_LENGTH) {
-        throw new IllegalArgumentException("Invalid padding length");
-    }
-
-    int paddingLength = Math.max(0, len - str.length());
-
-    return String.valueOf(pad).repeat(paddingLength) + str;
-}
-
-private static String padRight(String str, int len, char pad) {
-
-    if (str == null) {
-        throw new IllegalArgumentException("Input string cannot be null");
-    }
-
-    if (len < 0 || len > MAX_PADDING_LENGTH) {
-        throw new IllegalArgumentException("Invalid padding length");
-    }
-
-    int paddingLength = Math.max(0, len - str.length());
-
-    return str + String.valueOf(pad).repeat(paddingLength);
-}
+private static final int MAX_INPUT_LINE_LENGTH = 1024 * 1024; // 1 MB
+private static final int MAX_HEADER_LINE_LENGTH = 8192;      // 8 KB
+private static final int MAX_HEADER_LINES = 50;
+private static final int MAX_INPUT_ROWS = 1_000_000;
+private static final int MAX_OUTPUT_LINE_LENGTH = 1024 * 1024;
+private static final int MAX_OUTPUT_ITEMS_PER_LINE = 10000;
