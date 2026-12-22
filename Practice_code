@@ -1,3 +1,4 @@
+high issues 
 Access Control: Database High
 URL: null
 src/main/java/com/tcs/fincore/AsciiGenerationService/service/
@@ -29,8 +30,212 @@ Taint Flags: NUMBER, PRIMARY_KEY, WEB
 225
 
 
+Path Manipulation High
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 254 (Path Manipulation) High
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Dec 22, 2026, 3:21 PM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+42
+Path Manipulation High
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 254 (Path Manipulation) High
+Source: java.io.BufferedReader.readLine()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.parseHe
+aderEfficiently
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+ervice.java:578
+575  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(path), 
+StandardCharsets.UTF_8))) {
+576  String line;
+577  int count = 0;
+578  while ((line = reader.readLine()) != null && count++ < 50) {
+579  Matcher branchMatcher = branchPattern.matcher(line);
+580  if (branchMatcher.find()) {
+581  info.branchCode = branchMatcher.group(1);
+Sink Details
+Sink: org.apache.hadoop.fs.FileSystem.create()
+Enclosing Method: writeAsciiOutput()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:254
+Taint Flags: NO_NEW_LINE, STREAM, VALIDATED_PORTABILITY_FLAW_FILE_SEPARATOR
+251  if(!finalOutputFile.getName().equals(safeOutputFile.getName())){
+252  throw new IllegalArgumentException("invalid output file path");
+253  }
+254  try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(safeOutputFile, true), StandardCharsets.UTF_8))) {
+255  // Write Header
+256  writer.write(headerLine);
+257  writer.newLine();
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 300 (Path Manipulation) High
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: java.io.BufferedReader.readLine()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.parseHe
+aderEfficiently
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+ervice.java:578
+575  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(path), 
+StandardCharsets.UTF_8))) {
+Dec 22, 2026, 3:21 PM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+43
+Path Manipulation High
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 300 (Path Manipulation) High
+576  String line;
+577  int count = 0;
+578  while ((line = reader.readLine()) != null && count++ < 50) {
+579  Matcher branchMatcher = branchPattern.matcher(line);
+580  if (branchMatcher.find()) {
+581  info.branchCode = branchMatcher.group(1);
+Sink Details
+Sink: org.apache.hadoop.fs.FileSystem.create()
+Enclosing Method: writePformBidAmountSeries()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:300
+Taint Flags: NO_NEW_LINE, STREAM, VALIDATED_PORTABILITY_FLAW_FILE_SEPARATOR
+297  throw new IllegalArgumentException("invalid output file path")
+298  }
+299 
+300  try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(safeOutputFile, true), StandardCharsets.UTF_8))) {
+301  writer.write(record);
+302  }
+303  return 1
 
-Hi Team,
+
+
+critical issues
+
+Path Manipulation
+SCA
+5
+5
+WebInspect
+0
+0
+SecurityScope
+0
+0
+Total
+5
+5
+Critical
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 300 (Path Manipulation)
+Critical
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: org.springframework.data.repository.CrudRepository.findById()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.loadCon
+fig
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+ervice.java:222
+219  throw new IllegalArgumentException("Invalid configuration ID");
+220  }
+221 
+222  Optional<AsciiConfig> config = configRepo.findById(configId);
+223  return config.orElseThrow(() -> new ConfigNotFoundException(configId));
+224  }
+225 
+Sink Details
+Sink: org.apache.hadoop.fs.FileSystem.create()
+Enclosing Method: writePformBidAmountSeries()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:300
+Taint Flags: DATABASE, PRIMARY_KEY, XSS
+297  throw new IllegalArgumentException("invalid output file path");
+298  }
+Dec 22, 2026, 3:21 PM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+39
+Dec 22, 2026, 3:21 PM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+40
+Path Manipulation Critical
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 300 (Path Manipulation) Critical
+299 
+300  try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(safeOutputFile, true), StandardCharsets.UTF_8))) {
+301  writer.write(record);
+302  }
+303  return 1;
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 254 (Path Manipulation) Critical
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: org.springframework.data.repository.CrudRepository.findById()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.loadCon
+fig
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+ervice.java:222
+219  throw new IllegalArgumentException("Invalid configuration ID");
+220  }
+221 
+222  Optional<AsciiConfig> config = configRepo.findById(configId);
+223  return config.orElseThrow(() -> new ConfigNotFoundException(configId));
+224  }
+225 
+Sink Details
+Sink: org.apache.hadoop.fs.FileSystem.create()
+Enclosing Method: writeAsciiOutput()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:254
+Taint Flags: DATABASE, PRIMARY_KEY, XSS
+251  if(!finalOutputFile.getName().equals(safeOutputFile.getName())){
+252  throw new IllegalArgumentException("invalid output file path");
+253  }
+254  try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(safeOutputFile, true), StandardCharsets.UTF_8))) {
+255  // Write Header
+256  writer.write(headerLine);
+257  writer.newLine();
+Dec 22, 2026, 3:21 PM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+41
+Path Manipulation Critical
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 176 (Path Manipulation) Critical
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: org.springframework.data.repository.CrudRepository.findById()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.loadCon
+fig
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+ervice.java:222
+219  throw new IllegalArgumentException("Invalid configuration ID");
+220  }
+221 
+222  Optional<AsciiConfig> config = configRepo.findById(configId);
+223  return config.orElseThrow(() -> new ConfigNotFoundException(configId));
+224  }
+225 
+Sink Details
+Sink: org.apache.hadoop.fs.FileSystem.mkdirs()
+Enclosing Method: processSingleFileInternal()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:176
+Taint Flags: DATABASE, PRIMARY_KEY, XSS
+173  outputDir = pathValidator.validateDirectoryPath(fs,basePath,outputDir);
+174 
+175  if (!fs.exists(outputDir)) {
+176  boolean created=fs.mkdirs(outputDir);
+177  if(!created && !fs.exists(outputDir)){
+178  throw new IOException("Unable to create ASCII output directory");
+179  }
+
+use below reference one to solve access control and path manipulation issues 
  
 To resolve the Fortify SCA findings for *Path Manipulation (Critical)* and *Access Control: Database (High)*, please apply the following 4-step pattern across your service implementation classes:
  
@@ -176,6 +381,8 @@ String reportId = sanitizeSegment(data.get("reportName").toString(), "reportId")
  
 Please apply these changes wherever Fortify flags Path Manipulation or Access Control: Database and verify with a Fortify scan before committing.
 
+
+nelow is my code from my service application
 
 
  package com.tcs.fincore.AsciiGenerationService.validation;
@@ -965,3 +1172,8 @@ public class AsciiGenerationService {
         private String reportDate;
     }
 }
+
+please solve these issues
+i think sanitizer util is used for path manipulations issues may be ,i do not know properly 
+plese solve these issues and tell me in which file and after which line the changes were needed
+tell me in detail
