@@ -1,29 +1,73 @@
-public Long validateNumericId(Long rawValue, String fieldName) {
+package com.tcs.fincore.AsciiGenerationService.repository;
 
-    if (rawValue == null || rawValue <= 0) {
-        throw new IllegalArgumentException(
-                "Invalid " + fieldName);
-    }
 
-    String value = String.valueOf(rawValue);
+import com.tcs.fincore.AsciiGenerationService.model.AsciiConfig;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.stereotype.Repository;
 
-    StringBuilder clean = new StringBuilder(value.length());
+@Repository
+public interface AsciiConfigRepository extends JpaRepository<AsciiConfig, Long> {
+}package com.tcs.fincore.AsciiGenerationService.model;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import lombok.Data;
 
-    final String allowedDigits = "0123456789";
+@Entity
+@Table(name = "ASCII_CONFIG")
+@Data
+public class AsciiConfig {
 
-    for (int i = 0; i < value.length(); i++) {
+    @Id
+    @Column(name = "ID")
+    private Long id;
 
-        char c = value.charAt(i);
+    @Column(name = "REPORT_ID")
+    private String reportId;
 
-        int idx = allowedDigits.indexOf(c);
+    @Column(name = "FILE_TYPE")
+    private String fileType;
 
-        if (idx < 0) {
-            throw new IllegalArgumentException(
-                    "Invalid digit in " + fieldName);
-        }
+    @Column(name = "OUTPUT_FILE_NAME")
+    private String outputFileName;
 
-        clean.append(allowedDigits.charAt(idx));
-    }
+    @Column(name = "OUTPUT_FIRST_LINE")
+    private String outputFirstLine;
 
-    return Long.parseLong(clean.toString());
+    @Column(name = "OUTPUT_END_LINE")
+    private String outputEndLine;
+
+    @Column(name = "INPUT_HEAD_COL")
+    private Integer inputHeadCol;
+
+    @Column(name = "INPUT_HEAD_REGEX")
+    private String inputHeadRegex;
+
+    @Column(name = "OUTPUT_HEAD_COL_PAD")
+    private String outputHeadColPad;
+
+    @Column(name = "AMOUNT_COL_SEQ")
+    private String amountColSeq;
+
+    @Column(name = "OUTPUT_AMT_COL_LOGIC")
+    private String outputAmtColLogic;
+
+    @Column(name = "OUTPUT_AMT_DECIMAL")
+    private String outputAmtDecimal;
+
+    @Column(name = "OUTPUT_AMT_COL_PAD")
+    private String outputAmtColPad;
+
+    @Column(name = "OUTPUT_AMT_SIGN")
+    private String outputAmtSign;
+
+    @Column(name = "OUTPUT_PER_LINE_HEAD")
+    private Integer outputPerLineHead;
+
+    @Column(name = "OUTPUT_INCLUDE_CONDITION")
+    private String outputIncludeCondition;
+
+    @Column(name = "OUTPUT_LAYOUT")
+    private String outputLayout;
 }
