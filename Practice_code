@@ -1,67 +1,29 @@
-private void restoreSessionState(Connection conn, String reportId) {
+private static String padLeft(String str, int len, char pad) {
 
-    for (int attempt = 1; attempt <= 2; attempt++) {
-
-        boolean clean = true;
-
-        // Roll back any unfinished transaction.
-        try {
-            conn.rollback();
-        } catch (SQLException ex) {
-            clean = false;
-            log.debug(
-                    "Rollback failed. attempt={}, error={}",
-                    attempt,
-                    ex.getMessage()
-            );
-        }
-
-        // Execute only fixed SQL commands.
-        try (Statement statement = conn.createStatement()) {
-
-            try {
-                statement.execute(
-                        "ALTER SESSION DISABLE PARALLEL DML"
-                );
-            } catch (SQLException ex) {
-                clean = false;
-                log.debug(
-                        "Failed to disable parallel DML. attempt={}, error={}",
-                        attempt,
-                        ex.getMessage()
-                );
-            }
-
-            try {
-                statement.execute(
-                        "ALTER SESSION ENABLE PARALLEL QUERY"
-                );
-            } catch (SQLException ex) {
-                clean = false;
-                log.debug(
-                        "Failed to enable parallel query. attempt={}, error={}",
-                        attempt,
-                        ex.getMessage()
-                );
-            }
-
-        } catch (SQLException ex) {
-            clean = false;
-            log.debug(
-                    "Could not create statement to reset session. attempt={}, error={}",
-                    attempt,
-                    ex.getMessage()
-            );
-        }
-
-        if (clean) {
-            return;
-        }
+    if (str == null) {
+        throw new IllegalArgumentException("Input string cannot be null");
     }
 
-    log.error(
-            "Could not reset the parallel settings of a database session after preparing aggregates. reportId={}. "
-                    + "If later calls fail with ORA-12838, restart the service to drop the pooled connections.",
-            reportId
-    );
+    if (len < 0 || len > MAX_PADDING_LENGTH) {
+        throw new IllegalArgumentException("Invalid padding length");
+    }
+
+    int paddingLength = Math.max(0, len - str.length());
+
+    return String.valueOf(pad).repeat(paddingLength) + str;
+}
+
+private static String padRight(String str, int len, char pad) {
+
+    if (str == null) {
+        throw new IllegalArgumentException("Input string cannot be null");
+    }
+
+    if (len < 0 || len > MAX_PADDING_LENGTH) {
+        throw new IllegalArgumentException("Invalid padding length");
+    }
+
+    int paddingLength = Math.max(0, len - str.length());
+
+    return str + String.valueOf(pad).repeat(paddingLength);
 }
