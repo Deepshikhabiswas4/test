@@ -1,36 +1,111 @@
-private String readLimitedLine(
-        BufferedReader reader,
-        int maxLength) throws IOException {
+private List<String> readAndTransformRecords(
+        FileSystem fs,
+        Path inputPath,
+        AsciiConfig config) throws IOException {
 
-    StringBuilder line = new StringBuilder(
-            Math.min(maxLength, 1024));
+    List<String> allLines = new ArrayList<>();
 
-    int character;
+    try (BufferedReader reader = new BufferedReader(
+            new InputStreamReader(
+                    fs.open(inputPath),
+                    StandardCharsets.UTF_8))) {
 
-    while ((character = reader.read()) != -1) {
+        String line;
+        int rowCount = 0;
 
-        if (character == '\n') {
-            return line.toString();
-        }
+        while ((line = readLimitedLine(
+                reader, MAX_INPUT_LINE_LENGTH)) != null) {
 
-        if (character == '\r') {
-            reader.mark(1);
-            int next = reader.read();
+            rowCount++;
 
-            if (next != '\n' && next != -1) {
-                reader.reset();
+            if (rowCount > MAX_INPUT_ROWS) {
+                throw new IOException(
+                        "Input file exceeds the maximum permitted row count");
             }
 
-            return line.toString();
-        }
+            try {
+                String processed = transformLine(line, config);
 
-        if (line.length() >= maxLength) {
-            throw new IOException(
-                    "Input line exceeds maximum permitted length");
-        }
+                if (processed != null) {
+                    allLines.add(processed);
+                }
 
-        line.append((char) character);
+            } catch (IllegalArgumentException | ArithmeticException ex) {
+                log.error(
+                        "Skipping invalid ASCII row. inputFile={}, reason={}",
+                        inputPath,
+                        ex.getMessage(),
+                        ex);
+            }
+        }
     }
 
-    return line.length() == 0 ? null : line.toString();
+    return allLines;
 }
+
+
+
+
+if (itemsPerLine <= 0 || itemsPerLine > MAX_OUTPUT_ITEMS_PER_LINE) {
+    throw new IOException(
+            "Invalid items per line. Maximum permitted value is "
+                    + MAX_OUTPUT_ITEMS_PER_LINE);
+}
+
+
+
+
+if (record == null) {
+    continue;
+}
+
+if (record.length() > MAX_OUTPUT_LINE_LENGTH
+        || currentLineBuffer.length()
+                > MAX_OUTPUT_LINE_LENGTH - record.length()) {
+
+    throw new IOException(
+            "Generated output line exceeds the maximum permitted length");
+}
+
+currentLineBuffer.append(record);
+
+
+
+
+private List<String> readPformBidAmountSeries(
+        FileSystem fs,
+        Path inputPath) throws IOException {
+
+    List<String> amountSeries = new ArrayList<>();
+
+    try (BufferedReader reader = new BufferedReader(
+            new InputStreamReader(
+                    fs.open(inputPath),
+                    StandardCharsets.UTF_8))) {
+
+        String line;
+        int rowCount = 0;
+
+        while ((line = readLimitedLine(
+                reader, MAX_INPUT_LINE_LENGTH)) != null) {
+
+            rowCount++;
+
+            if (rowCount > MAX_INPUT_ROWS) {
+                throw new IOException(
+                        "Input file exceeds the maximum permitted row count");
+            }
+
+            // Keep your existing amount extraction logic here.
+            // Do not change the business rules for extracting amounts.
+        }
+    }
+
+    return amountSeries;
+}
+
+
+
+while (count < MAX_HEADER_LINES
+        && (line = readLimitedLine(
+                reader, MAX_HEADER_LINE_LENGTH)) != null) {
