@@ -1,14 +1,4 @@
-        } catch (IllegalArgumentException e) {
-            log.warn("Invalid branch code provided: {}", e.getMessage());
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                    .body(Map.of("error", "Invalid branch code"));
-        }
-
-
-
-
-
-        package com.tcs.fincore.CommonMasterService.exception;
+package com.tcs.fincore.CommonMasterService.exception;
 
 import java.sql.SQLException;
 import java.util.Map;
