@@ -1,46 +1,67 @@
-package com.tcs.fincore.CommonMasterService.exception;
+        } catch (IllegalArgumentException e) {
+            log.warn("Invalid branch code provided: {}", e.getMessage());
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body(Map.of("error", "Invalid branch code"));
+        }
+
+
+
+
+
+        package com.tcs.fincore.CommonMasterService.exception;
+
+import java.sql.SQLException;
+import java.util.Map;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 import com.tcs.fincore.CommonMasterService.dto.ApiResponse;
 
-import java.sql.SQLException;
-import java.util.Map;
+import lombok.extern.slf4j.Slf4j;
 
+@Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
     @ExceptionHandler(NoDataFoundException.class)
     public ResponseEntity<ApiResponse<?>> handleNoData(NoDataFoundException e) {
-        return ResponseEntity.ok(ApiResponse.error(e.getMessage()));
+        log.warn("No data found: {}", e.getMessage());
+        return ResponseEntity.ok(ApiResponse.error("Requested record not found"));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ApiResponse<?>> handleValidationErrors(MethodArgumentNotValidException e) {
-        String errorMsg = e.getBindingResult().getFieldError().getDefaultMessage();
+        FieldError fieldError = e.getBindingResult().getFieldError();
+        String errorMsg = (fieldError != null && fieldError.getDefaultMessage() != null)
+                ? fieldError.getDefaultMessage()
+                : "Validation failed";
         return ResponseEntity.badRequest().body(ApiResponse.error(errorMsg));
     }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<?>> handleGeneralException(Exception e) {
+        log.error("Unhandled exception occurred", e);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error("Something went wrong: " + e.getMessage()));
+                .body(ApiResponse.error("Something went wrong. Please try again later."));
     }
 
     @ExceptionHandler(IllegalStateException.class)
-    public ResponseEntity<Map<String, String>> handleIllegalState(IllegalStateException ex) {
+    public ResponseEntity> handleIllegalState(IllegalStateException ex) {
+        log.warn("Illegal state encountered: {}", ex.getMessage());
         return ResponseEntity
                 .status(HttpStatus.BAD_REQUEST)
-                .body(Map.of("error", "Validation Error", "message", ex.getMessage()));
+                .body(Map.of("error", "Validation Error", "message", "Invalid request state"));
     }
 
     @ExceptionHandler(SQLException.class)
     public ResponseEntity<ApiResponse<?>> handleSqlState(SQLException ex) {
+        log.error("Database error occurred (SQLState: {}, ErrorCode: {})", ex.getSQLState(), ex.getErrorCode(), ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error("Something went wrong: " + ex.getMessage()));
+                .body(ApiResponse.error("A database error occurred. Please try again later."));
     }
 }
