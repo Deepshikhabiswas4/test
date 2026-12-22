@@ -1,24 +1,29 @@
-public String validateSegment(String value, String fieldName) {
-
-    if (value == null || value.isBlank() || value.contains("..")) {
-        throw new IllegalArgumentException("Invalid " + fieldName);
-    }
-
-    if (!SAFE_SEGMENT.matcher(value).matches()) {
-        throw new IllegalArgumentException("Invalid characters in " + fieldName);
-    }
-
-    StringBuilder sanitized = new StringBuilder(value.length());
-
-    for (int i = 0; i < value.length(); i++) {
-        char character = value.charAt(i);
-
-        if (!SAFE_SEGMENT.matcher(String.valueOf(character)).matches()) {
-            throw new IllegalArgumentException("Invalid character in " + fieldName);
-        }
-
-        sanitized.append(character);
-    }
-
-    return sanitized.toString();
-}
+Access Control: Database High
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 222 (Access Control: Database) High
+Source Details
+Source: generate(0)
+From: com.tcs.fincore.AsciiGenerationService.controller.AsciiController.generate
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/AsciiControll
+er.java:28
+URL: null
+25  private AsciiGenerationService service;
+26 
+27  @PostMapping("/generate")
+28  public ResponseEntity<String> generate(@Valid @RequestBody NormalAsciiPayload request) {
+29  if (request == null) {
+30  return ResponseEntity.badRequest().body("Error: request body is missing");
+31  }
+Sink Details
+Sink: org.springframework.data.repository.CrudRepository.findById()
+Enclosing Method: loadConfig()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:222
+Taint Flags: NUMBER, PRIMARY_KEY, WEB
+219  throw new IllegalArgumentException("Invalid configuration ID");
+220  }
+221 
+222  Optional<AsciiConfig> config = configRepo.findById(configId);
+223  return config.orElseThrow(() -> new ConfigNotFoundException(configId));
+224  }
+225
