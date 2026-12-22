@@ -1,116 +1,17 @@
-package com.tcs.fincore.CommonMasterService.Controller;
-
-import com.tcs.fincore.CommonMasterService.dto.ApiResponse;
-import com.tcs.fincore.CommonMasterService.dto.BalanceRequestDTO;
-import com.tcs.fincore.CommonMasterService.dto.BalanceResponseDTO;
-import com.tcs.fincore.CommonMasterService.dto.PaginatedResponseDto;
-import com.tcs.fincore.CommonMasterService.service.CommonMasterService;
-import lombok.RequiredArgsConstructor;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.WebDataBinder;
-import org.springframework.web.bind.annotation.InitBinder;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
-
-@RestController
-@RequestMapping("/api/balance-enquiry")
-@RequiredArgsConstructor
-public class BalanceController {
-
-    private final CommonMasterService service;
-
-    @InitBinder
-    public void initBinder(WebDataBinder binder) {
-        binder.setAllowedFields(
-                "branch", "cgl", "currency", "endDate", "startDate",
-                "page", "size", "sortIn"
-        );
-    }
-
-    @PostMapping("/enquires")
-    public ResponseEntity<ApiResponse<PaginatedResponseDto<BalanceResponseDTO>>> getBalance(
-            @RequestBody BalanceRequestDTO request) {
-
-        PaginatedResponseDto<BalanceResponseDTO> result = service.getBalanceDetails(request);
-        return ResponseEntity.ok(ApiResponse.success(result, "Balance records fetched Successfully"));
-    }
-
-    @PostMapping("/export")
-    public ResponseEntity<byte[]> exportBalance(@RequestBody BalanceRequestDTO request) {
-        byte[] bytes = service.exportBalanceToExcel(request);
-        return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=balance_enquiry.xlsx")
-                .contentType(
-                        MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
-                .body(bytes);
-    }
-
-}
-
-
-
-
-
-package com.tcs.fincore.CommonMasterService.Controller;
-
-import com.tcs.fincore.CommonMasterService.dto.*;
-import com.tcs.fincore.CommonMasterService.service.CommonMasterService;
-import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.WebDataBinder;
-import org.springframework.web.bind.annotation.*;
-
-@Slf4j
-@RestController
-@RequestMapping("/api/lho-transfers")
-@RequiredArgsConstructor
-public class LhoTransferController {
-
-    private final CommonMasterService service;
-
-    @InitBinder
-    public void initBinder(WebDataBinder binder) {
-        binder.setAllowedFields(
-                "page", "size", "sortField", "sortOrder", "filters"
-        );
-    }
-
-    @PostMapping("/search")
-    public ResponseEntity<ApiResponse<PaginatedResponseDto<CommonRequestDto>>> searchLhoTransfers(
-            @RequestBody SearchRequest request) {
-        log.info("Received request to search LHO Transfers");
-        PaginatedResponseDto<CommonRequestDto> response = service.searchLhoTransfers(request);
-        return ResponseEntity.ok(ApiResponse.success(response, "LHO Transfers fetched successfully"));
-    }
-
-    /**
-     * GET /api/lho-transfers/{id}
-     * Fetches details for a specific LHO Transfer.
-     */
-    @GetMapping("/{id}")
-    public ResponseEntity<ApiResponse<CommonRequestDto>> getLhoTransferById(@PathVariable Long id) {
-        log.info("Received request to fetch LHO Transfer ID: {}", id);
-        CommonRequestDto response = service.getLhoTransferById(id);
-        return ResponseEntity.ok(ApiResponse.success(response));
-    }
-
-    @GetMapping("/summary/{id}")
-    public ResponseEntity<ApiResponse<Object>> getSummary(@PathVariable Long id) {
-        log.info("API Request: Summary for ID {}", id);
-        Object data = service.getOrGenerateLhoSummary(id);
-        return ResponseEntity.ok(ApiResponse.success(data, "Summary retrieved successfully"));
-    }
-
-    @GetMapping("/year-end-eligibility")
-    public ResponseEntity<ApiResponse<YearEndTransferEligibilityDto>> checkYearEndEligibility() {
-        log.info("Received request to check Year End Profit Transfer eligibility.");
-        YearEndTransferEligibilityDto response = service.checkYearEndProfitTransferEligibility();
-        return ResponseEntity.ok(ApiResponse.success(response, "Eligibility checked successfully"));
-    }
-
-}
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD FAILURE
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  01:25 min
+[INFO] Finished at: 2026-12-22T16:10:10+05:30
+[INFO] ------------------------------------------------------------------------
+[ERROR] Failed to execute goal on project CommonMasterService: Could not collect dependencies for project com.tcs.fincore:CommonMasterService:jar:0.0.1-SNAPSHOT
+[ERROR] Failed to read artifact descriptor for org.apache.tomcat.embed:tomcat-embed-websocket:jar:11.0.29
+[ERROR]         Caused by: The following artifacts could not be resolved: org.apache.tomcat.embed:tomcat-embed-websocket:pom:11.0.29 (absent): Could not transfer artifact org.apache.tomcat.embed:tomcat-embed-websocket:pom:11.0.29 from/to central (https://artifactory.jfrog.sbi:443/artifactory/devsecops-libs-release): status code: 401, reason phrase:  (401)
+[ERROR] 
+[ERROR] -> [Help 1]
+[ERROR] 
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/DependencyResolutionException
