@@ -1,670 +1,171 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Backdrop, Typography, Fade, Box } from "@mui/material";
-import LogoImg from "../assets/Logos/Fincore_transperent.svg";
-
-const LoadingOverlay = ({ loading, messages }) => {
-  const defaultMessages = [
-    "FinCore processing your request...",
-    "Securing transaction tunnel...",
-    "Just a moment...",
-  ];
-
-  const loadingMessages = useMemo(() => {
-    return Array.isArray(messages) && messages.length > 0
-      ? messages
-      : defaultMessages;
-  }, [messages]);
-
-  const [messageIndex, setMessageIndex] = useState(0);
-
-  // Rotate messages safely while loader is active
-  useEffect(() => {
-    let interval;
-    if (loading && loadingMessages.length > 1) {
-      interval = setInterval(() => {
-        setMessageIndex((prev) => (prev + 1) % loadingMessages.length);
-      }, 2500); // 2.5s gives users slightly more time to read rotating phrases smoothly
-    }
-    return () => {
-      clearInterval(interval);
-      if (!loading) setMessageIndex(0); // Reset index on close
-    };
-  }, [loading, loadingMessages]);
-
-  return (
-    <Backdrop
-      open={loading}
-      sx={{
-        color: "#fff",
-        zIndex: (theme) => theme.zIndex.drawer + 10000,
-        flexDirection: "column",
-        display: "flex",
-        justifyContent: "center",
-        alignItems: "center",
-        background:
-          "linear-gradient(to bottom right, rgba(15, 15, 25, 0.85), rgba(5, 5, 10, 0.92))",
-        backdropFilter: "blur(8px)", // Gives a gorgeous premium glass blur effect over the app
-        transition: "all 0.4s ease-in-out",
-      }}
-    >
-      {/* HIGH-END BRAND ANIMATION CONTAINER */}
-      <Box
-        sx={{
-          position: "relative",
-          display: "flex",
-          justifyContent: "center",
-          alignItems: "center",
-          mb: 4,
-        }}
-      >
-        {/* Outer Pulsing Radar Ring */}
-        <Box
-          sx={{
-            position: "absolute",
-            width: 90,
-            height: 90,
-            borderRadius: "50%",
-            border: "2px solid rgba(25, 118, 210, 0.4)",
-            animation: "radar 2s infinite cubic-bezier(0.25, 0, 0, 1)",
-            "@keyframes radar": {
-              "0%": { transform: "scale(0.6)", opacity: 1 },
-              "100%": { transform: "scale(1.4)", opacity: 0 },
-            },
-          }}
-        />
-
-        {/* Inner Glowing Aura */}
-        <Box
-          sx={{
-            position: "absolute",
-            width: 65,
-            height: 65,
-            borderRadius: "50%",
-            backgroundColor: "rgba(25, 118, 210, 0.15)",
-            filter: "blur(8px)",
-            animation: "pulseGlow 2s infinite ease-in-out",
-            "@keyframes pulseGlow": {
-              "0%, 100%": { transform: "scale(0.9)", opacity: 0.5 },
-              "50%": { transform: "scale(1.1)", opacity: 0.9 },
-            },
-          }}
-        />
-
-        {/* FinCore Interactive Logo */}
-        <Box
-          component="img"
-          src={LogoImg}
-          alt="FinCore Loading"
-          sx={{
-            width: 55,
-            height: 55,
-            objectFit: "contain",
-            zIndex: 1,
-            animation: "shimmer Breathing 2.5s infinite ease-in-out",
-            "@keyframes shimmerBreathing": {
-              "0%, 100%": {
-                transform: "scale(0.95)",
-                filter:
-                  "drop-shadow(0 0 8px rgba(25, 118, 210, 0.3)) brightness(1)",
-              },
-              "50%": {
-                transform: "scale(1.05)",
-                filter:
-                  "drop-shadow(0 0 20px rgba(25, 118, 210, 0.7)) brightness(1.2)",
-              },
-            },
-          }}
-        />
-      </Box>
-
-      {/* ROTATING MESSAGES ENGINE */}
-      {/* Min-height container prevents UI content below it from jumping 
-        or vibrating up and down if your loading sentences have varying length layout footprints.
-      */}
-      <Box
-        sx={{
-          minHeight: "40px",
-          display: "flex",
-          justifyContent: "center",
-          alignItems: "center",
-        }}
-      >
-        <Fade in={loading} key={messageIndex} timeout={400}>
-          <Typography
-            variant="body1"
-            sx={{
-              userSelect: "none",
-              fontWeight: 500,
-              letterSpacing: "0.5px",
-              color: "rgba(255, 255, 255, 0.9)",
-              textAlign: "center",
-              px: 3,
-            }}
-          >
-            {loadingMessages[messageIndex]}
-          </Typography>
-        </Fade>
-      </Box>
-    </Backdrop>
-  );
-};
-
-export default LoadingOverlay;
-import React, { useState, useCallback, useEffect, useMemo } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { useSelector } from "react-redux";
-import { Box } from "@mui/material";
-import { LocalizationProvider } from "@mui/x-date-pickers";
-import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
-import dayjs from "dayjs";
-import debounce from "lodash/debounce";
-import LedgerForm from "./components/LedgerForm";
-import LedgerDataGrid from "./components/LedgerDataGrid";
-import useApi from "../../hooks/useApi";
-import useCustomSnackbar from "../../utils/useCustomSnackbar";
-import downloadFile from "../../utils/DownloadUtils";
+import { useLocation } from "react-router-dom";
+import api from "../config/axiosConfig";
+import { resolveConfig } from "../config/EnvironmentConfig";
+import { convertToKebabCase } from "../utils/CommonUtilities";
 
-const DEFAULT_PAGE_SIZE = 20;
-const FOREIGN_CIRCLE_CODE = "021";
-
-const CIRCLE_GROUPS = {
-  ALL: "ALL",
-  DOMESTIC: "DOMESTIC",
-  FOREIGN: "FOREIGN",
-};
-
-const LedgerWiseEnquiry = () => {
-  const { callApi } = useApi();
-  const showSnackBar = useCustomSnackbar();
-  const user = useSelector((state) => state.auth.user);
-  const menu = useSelector((state) => state.menus.selectedMenuItem);
-
-  const MIN_ALLOWED_DATE = dayjs("2026-03-31");
-  const DATE_FORMAT = "DD/MM/YYYY";
-
-  const hasWholeBank = user?.roleAccess === "W";
-  const hasCircle = user?.roleAccess === "C";
-  const isCircleUser = user?.roleAccess === "C";
-
-  const [circles, setCircles] = useState([]);
-  const [initialState, setInitialState] = useState({
-    level: "BRANCH",
-    circle: "ALL",
-    branches: ["ALL"],
-    currencies: ["ALL"], // FIXED: Initialized as Array
-    sourceFlags: [],
-    cgl: "",
-    fromDate: null,
-    toDate: null,
-  });
-  const [currencies, setCurrencies] = useState([]);
-  const [sourceOptions, setSourceOptions] = useState([]);
-  const [etlDate, setEtlDate] = useState(null);
-
-  const [rows, setRows] = useState([]);
-  const [rowCount, setRowCount] = useState(0);
-
+const useApi = () => {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(false);
 
-  const [filtersExpanded, setFiltersExpanded] = useState(true);
+  const activeRequests = useRef(new Set());
+  const latestController = useRef(null); // <-- Track the latest request
+  const location = useLocation();
 
-  const [paginationModel, setPaginationModel] = useState({
-    page: 0,
-    pageSize: DEFAULT_PAGE_SIZE,
-  });
+  const menus = useSelector((state) => state.menus.menus);
+  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
 
-  const [sortModel, setSortModel] = useState([
-    {
-      field: "transactionDate",
-      sort: "desc",
-    },
-  ]);
-
-  const [filterModel, setFilterModel] = useState({
-    items: [],
-  });
-
-  /* INITIAL FILTERS */
-  const initialDetails = useMemo(() => {
-    return {
-      level: hasWholeBank ? "BANK" : isCircleUser ? "CIRCLE" : "BRANCH",
-      circle: hasWholeBank ? "ALL" : user?.circleCode,
-      branches:
-        user?.roleAccess === "B"
-          ? [`${user?.branch}-${user?.branchName}`]
-          : ["ALL"],
-
-      currencies: ["ALL"], // FIXED: Initialized as Array
-      sourceFlags: sourceOptions || [],
-      cgl: "",
-      fromDate: null,
-      toDate: null,
-    };
-  }, [
-    hasWholeBank,
-    isCircleUser,
-    user?.circleCode,
-    user?.roleAccess,
-    user?.branch,
-    user?.branchName,
-    sourceOptions,
-  ]);
-
-  useEffect(() => {
-    setInitialState(initialDetails);
-    setFilters(initialDetails);
-  }, [initialDetails]);
-
-  const [filters, setFilters] = useState(initialState);
-  const [searchQuery, setSearchQuery] = useState(null);
-
-  /* FETCH MASTERS */
-  const fetchMasters = useCallback(async () => {
-    try {
-      const [dateRes, currRes, flagRes] = await Promise.all([
-        callApi("/PS/file/fincore-date", {}, "GET"),
-        callApi("/CM/common-master/currency-code-name-only", null, "GET"),
-        callApi("/CM/common-master/source-flag", null, "GET"),
-      ]);
-
-      /* ETL DATE */
-      if (dateRes?.data?.userDate) {
-        setEtlDate(dayjs(dateRes.data.userDate, "YYYY-MM-DD"));
+  const findMenuItem = useCallback((items, route) => {
+    if (!items?.length) return null;
+    for (const item of items) {
+      if (item.route === route) return item;
+      if (item.children?.length) {
+        if (route.includes("/choose-option/")) {
+          const param = route.split("/choose-option/")[1];
+          if (param === convertToKebabCase(item.title)) return item;
+        }
+        const found = findMenuItem(item.children, route);
+        if (found) return found;
       }
-
-      /* CURRENCIES */
-      const formattedCurrencies =
-        currRes?.data?.map((c) => `${c.currencyCode} - ${c.currencyName}`) ||
-        [];
-
-      const sortedCurrencies = formattedCurrencies.sort((a, b) => {
-        const aCode = a.split(" ")[0];
-        const bCode = b.split(" ")[0];
-
-        // INR always on top
-        if (aCode === "INR") return -1;
-        if (bCode === "INR") return 1;
-
-        // Remaining alphabetical
-        return a.localeCompare(b);
-      });
-
-      setCurrencies(sortedCurrencies);
-
-      /* SOURCE FLAGS */
-      if (flagRes?.data) {
-        setSourceOptions(flagRes.data);
-        setFilters((prev) => ({
-          ...prev,
-          sourceFlags: flagRes.data,
-        }));
-      }
-
-      /* CIRCLES */
-      if (hasWholeBank) {
-        const circleRes = await callApi(
-          "/CM/common-master/circle-codes",
-          null,
-          "GET",
-        );
-        setCircles(circleRes?.data || []);
-      }
-    } catch (error) {
-      console.error(error);
-      showSnackBar(
-        "Failed to load master configuration, Something went wrong Kindly try again after sometime",
-        "error",
-      );
     }
-  }, [callApi, hasWholeBank, showSnackBar]);
+    return null;
+  }, []);
 
-  useEffect(() => {
-    fetchMasters();
-  }, [fetchMasters]);
+  const xRequestType = (() => {
+    const currentMenu = findMenuItem(menus, location.pathname);
+    return currentMenu?.requestType || selectedMenuItem?.requestType || "*";
+  })();
 
-  /* FILTERED SOURCE OPTIONS */
-  const selectedSourceOptions = useMemo(() => {
-    if (!filters?.sourceFlags?.length) {
-      return sourceOptions;
+  const cancelAllRequests = useCallback(() => {
+    activeRequests.current.forEach((controller) => controller.abort());
+    activeRequests.current.clear();
+    latestController.current = null;
+  }, []);
+
+  // NEW: Cancel only the most recent API call
+  const cancelApi = useCallback(() => {
+    if (latestController.current) {
+      latestController.current.abort();
+      activeRequests.current.delete(latestController.current);
+      latestController.current = null;
     }
-    const selectedIds = new Set(filters.sourceFlags.map((f) => f.flagId));
-    return sourceOptions.filter((option) => selectedIds.has(option.flagId));
-  }, [filters.sourceFlags, sourceOptions]);
+  }, []);
 
-  /* BRANCH OPTIONS */
-  const selectedBranchOptions = useMemo(() => {
-    if (!filters.branches?.length || filters.branches.includes("ALL")) {
-      return [];
-    }
-    return filters.branches.map((branch) => ({
-      value: branch.split("-")[0],
-      label: branch,
-    }));
-  }, [filters.branches]);
+  useEffect(() => () => cancelAllRequests(), [cancelAllRequests]);
 
-  /* CIRCLE OPTIONS */
-  const selectedCircleOptions = useMemo(() => {
-    const formattedCircles = circles.map((circle) => ({
-      value: circle.circleCode,
-      label:
-        circle.circleCode === FOREIGN_CIRCLE_CODE
-          ? `${circle.circleCode} - Foreign`
-          : `${circle.circleCode} - ${circle.circleName}`,
-    }));
-
-    if (
-      filters.circle === CIRCLE_GROUPS.ALL ||
-      filters.circle === CIRCLE_GROUPS.DOMESTIC ||
-      filters.circle === CIRCLE_GROUPS.FOREIGN
-    ) {
-      return formattedCircles;
-    }
-
-    return formattedCircles.filter((circle) => circle.value === filters.circle);
-  }, [filters.circle, circles]);
-
-  /* CURRENCY OPTIONS */
-  const selectedCurrencyOptions = useMemo(() => {
-    // FIXED: safely handle arrays
-    if (!filters.currencies?.length || filters.currencies.includes("ALL")) {
-      return currencies.map((currency) => ({
-        value: currency.split(" (")[0],
-        label: currency,
-      }));
-    }
-    return filters.currencies.map((currency) => ({
-      value: currency.split(" (")[0],
-      label: currency,
-    }));
-  }, [filters.currencies, currencies]);
-
-  /* PAYLOAD */
-  const buildPayload = useCallback(() => {
-    if (!searchQuery) return null;
-
-    const gridFilters =
-      filterModel.items
-        ?.filter(
-          (item) =>
-            item.field &&
-            item.operator &&
-            item.value !== undefined &&
-            item.value !== null &&
-            item.value !== "",
-        )
-        .map((item) => ({
-          field: item.field,
-          operator: item.operator,
-          value: item.value,
-        })) || [];
-
-    return {
-      // Main Filters
-      circle: searchQuery.circle,
-      cgl: searchQuery.cgl.split(" - ")[0],
-      cglName: searchQuery.cgl.split(" - ")[1],
-
-      // FIXED: Safely map array to code-only array
-      currencies: searchQuery.currencies?.includes("ALL")
-        ? ["ALL"]
-        : searchQuery.currencies.map((c) => c.split(" (")[0]),
-
-      branches: searchQuery.branches.includes("ALL")
-        ? ["ALL"]
-        : searchQuery.branches.map((b) => b.split("-")[0]),
-
-      sourceFlags: searchQuery.sourceFlags?.map((f) => f.flagId) || [],
-      fromDate: dayjs(searchQuery.fromDate).format("DD/MM/YYYY"),
-      toDate: dayjs(searchQuery.toDate).format("DD/MM/YYYY"),
-
-      // Pagination
-      page: paginationModel.page,
-      size: paginationModel.pageSize,
-
-      // Sorting
-      sortField: sortModel?.[0]?.field || "transactionDate",
-      sortOrder: sortModel?.[0]?.sort || "desc",
-
-      // Grid Filters
-      gridFilters,
-    };
-  }, [searchQuery, paginationModel, sortModel, filterModel]);
-
-  /* FETCH ROWS */
-  const fetchRows = useCallback(async () => {
-    const payload = buildPayload();
-    if (!payload) return;
-    try {
+  const callApi = useCallback(
+    async (
+      url,
+      payload = null,
+      method = "GET",
+      responseType = "json",
+      contentType = "application/json",
+      extraConfig = {},
+      returnDataOnly = true,
+    ) => {
       setLoading(true);
-      console.log(payload);
-      const res = await callApi("/ES/ledger-enquiries/search", payload, "POST");
-      setRows(res?.data?.content || []);
-      setRowCount(res?.data?.page?.totalElements || 0);
-    } catch (error) {
-      console.error(error);
-      showSnackBar(error?.message || "Enquiry failed", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [callApi, buildPayload, showSnackBar]);
+      setError(null);
 
-  /* DEBOUNCED FETCH */
-  const debouncedFetch = useMemo(
-    () =>
-      debounce(() => {
-        fetchRows();
-      }, 300),
-    [fetchRows],
-  );
+      const parts = url.split("/");
+      const service = parts[1];
+      const resolved = resolveConfig(`/${service}`);
+      parts[1] = resolved;
+      const finalUrl = parts.slice(1).join("/");
 
-  useEffect(() => {
-    if (!searchQuery) return;
-    debouncedFetch();
-    return () => {
-      debouncedFetch.cancel();
-    };
-  }, [paginationModel, sortModel, filterModel, searchQuery, debouncedFetch]);
+      const controller = new AbortController();
+      activeRequests.current.add(controller);
+      latestController.current = controller; // <-- Set as the latest request
 
-  const handleSearch = useCallback(() => {
-    const { cgl, fromDate, toDate } = filters;
+      try {
+        const config = {
+          method,
+          url: finalUrl,
+          data: method !== "GET" ? payload : undefined,
+          params: method === "GET" ? payload : undefined,
+          responseType,
+          signal: controller.signal, // Attach the abort signal
+          headers: {
+            "Content-Type": contentType,
+            "X-Request-Type": xRequestType,
+            ...(extraConfig.headers || {}),
+          },
+          ...extraConfig,
+        };
 
-    if (!cgl || !fromDate || !toDate) {
-      showSnackBar("Please fill all required fields", "warning");
-      return;
-    }
+        const response = await api(config);
+        setData(response.data);
+        return returnDataOnly || responseType == "json"
+          ? response.data
+          : response;
+      } catch (err) {
+        // Handle cancelled requests globally
+        const isCancelled =
+          controller.signal.aborted ||
+          err?.code === "ERR_CANCELED" ||
+          err?.name === "CanceledError" ||
+          err?.name === "AbortError";
 
-    if (!fromDate?.isValid?.() || !toDate?.isValid?.()) {
-      showSnackBar("Invalid date selected", "warning");
-      return;
-    }
+        if (isCancelled) {
+          return;
+        }
 
-    if (fromDate.isBefore(MIN_ALLOWED_DATE, "day")) {
-      showSnackBar(
-        `From date cannot be earlier than ${MIN_ALLOWED_DATE.format(
-          DATE_FORMAT,
-        )}`,
-        "warning",
-      );
-      return;
-    }
+        // Existing error handling
+        setError(err);
 
-    if (toDate.isBefore(MIN_ALLOWED_DATE, "day")) {
-      showSnackBar(
-        `To date cannot be earlier than ${MIN_ALLOWED_DATE.format(
-          DATE_FORMAT,
-        )}`,
-        "warning",
-      );
-      return;
-    }
+        // Safely pass cancellation errors back to the component without logging them as standard API errors
+        if (err?.name === "CanceledError" || err?.code === "ERR_CANCELED") {
+          throw err;
+        }
 
-    if (fromDate.isAfter(toDate, "day")) {
-      showSnackBar("From date cannot be greater than To date", "warning");
-      return;
-    }
+        // --- NEW: Handle 429 Locally for Hook Consumers ---
+        if (err?.response?.status === 429) {
+          const retryTime =
+            err.response.headers["retry-after"] ||
+            err.response.headers["x-retry-time"];
 
-    if (toDate.isAfter(fromDate.add(1, "year"), "day")) {
-      showSnackBar("Date range cannot exceed 12 months", "warning");
-      return;
-    }
+          const msg =
+            retryTime && !isNaN(Number(retryTime))
+              ? `Too many requests. Please retry after ${retryTime} seconds.`
+              : "Too many requests. Please try again after sometime.";
 
-    if (etlDate?.isValid?.() && toDate.isAfter(etlDate, "day")) {
-      showSnackBar(
-        `To date cannot exceed ETL date ${etlDate.format(DATE_FORMAT)}`,
-        "warning",
-      );
-      return;
-    }
+          console.error(msg);
 
-    setPaginationModel({
-      page: 0,
-      pageSize: paginationModel.pageSize,
-    });
+          throw err?.response?.data || err?.response;
+        }
 
-    setSortModel([
-      {
-        field: "transactionDate",
-        sort: "desc",
-      },
-    ]);
+        if (err?.response?.status !== 401) {
+          if (responseType == "arraybuffer") {
+            const decoder = new TextDecoder("utf-8");
 
-    setFilterModel({
-      items: [],
-    });
+            const jsonString = decoder.decode(err?.response?.data);
 
-    setLoading(true);
-    setRows([]);
-    setRowCount(0);
+            const jsonObject = JSON.parse(jsonString);
 
-    setSearchQuery({
-      ...filters,
-    });
-    setFiltersExpanded(false);
-  }, [
-    filters,
-    etlDate,
-    MIN_ALLOWED_DATE,
-    DATE_FORMAT,
-    paginationModel.pageSize,
-    showSnackBar,
-  ]);
-
-  /* RESET */
-  const handleReset = useCallback(() => {
-    setFilters(initialState);
-    setSearchQuery(null);
-    setRows(null);
-    setRowCount(0);
-    setFiltersExpanded(true);
-    setPaginationModel({
-      page: 0,
-      pageSize: DEFAULT_PAGE_SIZE,
-    });
-    setSortModel([
-      {
-        field: "transactionDate",
-        sort: "desc",
-      },
-    ]);
-    setFilterModel({
-      items: [],
-    });
-  }, [initialState]);
-
-  /* EXPORT */
-  const handleExcelExport = useCallback(async () => {
-    const payload = { ...buildPayload(), menuId: menu.id };
-    if (!payload) return;
-    try {
-      setExporting(true);
-      console.log(payload);
-      const response = await callApi(
-        "/ES/ledger-enquiries/export-excel",
-        payload,
-        "POST",
-        "arraybuffer",
-      );
-      const fileName = `GL_Account_${searchQuery.cgl.split(" - ")[0]}`;
-      if (response?.byteLength) {
-        downloadFile(response, "excel", fileName);
-      } else {
-        showSnackBar(
-          "Failed to download, Something went wrong Kindly try again",
-          "error",
-        );
-      }
-    } catch (error) {
-      showSnackBar(
-        error?.message ||
-          "Failed to export, Something went wrong Kindly try again",
-        "error",
-      );
-    } finally {
-      setExporting(false);
-    }
-  }, [buildPayload, callApi, searchQuery, showSnackBar, menu.id]);
-
-  return (
-    <LocalizationProvider dateAdapter={AdapterDayjs}>
-      <Box
-        sx={{
-          p: 2.5,
-        }}
-      >
-        <LedgerForm
-          filters={filters}
-          filtersExpanded={filtersExpanded}
-          searchPerformed={!!searchQuery}
-          onToggleFilters={() => setFiltersExpanded((prev) => !prev)}
-          onFilterChange={(field, value) =>
-            setFilters((prev) => ({
-              ...prev,
-              [field]: value,
-            }))
+            throw jsonObject;
           }
-          onReset={handleReset}
-          onFetch={handleSearch}
-          permissions={{
-            hasWholeBank,
-            hasCircle,
-          }}
-          user={user}
-          circles={circles}
-          currencies={currencies}
-          sourceOptions={sourceOptions}
-          FOREIGN_CIRCLE_CODE={FOREIGN_CIRCLE_CODE}
-          CIRCLE_GROUPS={CIRCLE_GROUPS}
-          minLimit={MIN_ALLOWED_DATE}
-          maxLimit={etlDate || dayjs()}
-          fetchLoading={loading}
-        />
 
-        {searchQuery && rows && (
-          <LedgerDataGrid
-            rows={rows}
-            loading={loading}
-            rowCount={rowCount}
-            paginationModel={paginationModel}
-            setPaginationModel={setPaginationModel}
-            sortModel={sortModel}
-            setSortModel={setSortModel}
-            filterModel={filterModel}
-            setFilterModel={setFilterModel}
-            onExcelExport={handleExcelExport}
-            exporting={exporting}
-            selectedCurrency={searchQuery?.currencies || ["ALL"]}
-            selectedCircle={searchQuery?.circle || "ALL"}
-            sourceOptions={selectedSourceOptions}
-            branchOptions={selectedBranchOptions}
-            circleOptions={selectedCircleOptions}
-            currencyOptions={selectedCurrencyOptions}
-            searchPerformed={!!searchQuery}
-            selectedCgl={searchQuery?.cgl || ""}
-          />
-        )}
-      </Box>
-    </LocalizationProvider>
+          console.error(
+            err.response?.data?.message ||
+              err.response?.data?.error ||
+              "An error occurred",
+          );
+        }
+
+        throw err?.response?.data || err?.response;
+      } finally {
+        activeRequests.current.delete(controller);
+        if (latestController.current === controller) {
+          latestController.current = null;
+        }
+        setLoading(false);
+      }
+    },
+    [xRequestType],
   );
+
+  return { data, error, loading, callApi, cancelAllRequests, cancelApi };
 };
 
-export default React.memo(LedgerWiseEnquiry);
+export default useApi;
