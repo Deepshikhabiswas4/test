@@ -1,68 +1,42 @@
-
-package com.tcs.fincore.CommonMasterService.exception;
-
-import java.sql.SQLException;
-
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.validation.FieldError;
-import org.springframework.web.bind.MethodArgumentNotValidException;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.RestControllerAdvice;
-
-import com.tcs.fincore.CommonMasterService.dto.ApiResponse;
-
-import lombok.extern.slf4j.Slf4j;
-
-@Slf4j
-@RestControllerAdvice
-public class GlobalExceptionHandler {
-
-    @ExceptionHandler(NoDataFoundException.class)
-    public ResponseEntity<ApiResponse<?>> handleNoData(NoDataFoundException e) {
-        log.warn("No data found: {}", e.getMessage());
-        return ResponseEntity.ok(ApiResponse.error("Requested record not found"));
-    }
-
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<ApiResponse<?>> handleValidationErrors(
-            MethodArgumentNotValidException e) {
-
-        FieldError fieldError = e.getBindingResult().getFieldError();
-
-        String errorMsg = (fieldError != null && fieldError.getDefaultMessage() != null)
-                ? fieldError.getDefaultMessage()
-                : "Validation failed";
-
-        return ResponseEntity.badRequest()
-                .body(ApiResponse.error(errorMsg));
-    }
-
-    @ExceptionHandler(Exception.class)
-    public ResponseEntity<ApiResponse<?>> handleGeneralException(Exception e) {
-        log.error("Unhandled exception occurred", e);
-
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error(
-                        "Something went wrong. Please try again later."));
-    }
-
-    @ExceptionHandler(IllegalStateException.class)
-    public ResponseEntity<ApiResponse<?>> handleIllegalState(IllegalStateException ex) {
-        log.warn("Illegal state encountered: {}", ex.getMessage());
-
-        return ResponseEntity
-                .status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error("Invalid request state"));
-    }
-
-    @ExceptionHandler(SQLException.class)
-    public ResponseEntity<ApiResponse<?>> handleSqlState(SQLException ex) {
-        log.error("Database error occurred (SQLState: {}, ErrorCode: {})",
-                ex.getSQLState(), ex.getErrorCode(), ex);
-
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error(
-                        "A database error occurred. Please try again later."));
-    }
-}
+src/main/java/com/tcs/fincore/CommonMasterService/service/
+CommonMasterServiceImpl.java, line 696 (Access Control: Database)
+High
+Issue Details
+Kingdom: Security Features
+Scan Engine: SCA (Data Flow)
+Dec 22, 2026, 11:01 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+7
+Dec 22, 2026, 11:01 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+8
+Access Control: Database High
+URL: null
+src/main/java/com/tcs/fincore/CommonMasterService/service/
+CommonMasterServiceImpl.java, line 696 (Access Control: Database) High
+Source Details
+Source: validateGlcc(0)
+From: com.tcs.fincore.CommonMasterService.Controller.CommonMasterController.validat
+eGlcc
+File: src/main/java/com/tcs/fincore/CommonMasterService/Controller/CommonMasterCont
+roller.java:280
+URL: null
+277  */
+278  @PostMapping("/validate-glcc")
+279  public ResponseEntity<ApiResponse<GlccValidationResponse>> validateGlcc(
+280  @RequestBody GlccValidationRequest dto) {
+281 
+282  return ResponseEntity.ok(
+283  ApiResponse.success(
+Sink Details
+Sink: com.tcs.fincore.CommonMasterService.repository.CGLMasterRepository.findByCglNumber()
+Enclosing Method: validateGlcc()
+File: src/main/java/com/tcs/fincore/CommonMasterService/service/CommonMasterServiceImpl.java:696
+Taint Flags: PRIMARY_KEY, WEB, XSS
+693  .findByCurrencyCode(currencyCode);
+694 
+695  CGLMaster cgl = cglMasterRepository
+696  .findByCglNumber(cglNumber);
+697 
+698  if (branch == null) {
+699  errors.add("Invalid Branch");
