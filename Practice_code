@@ -1,71 +1,233 @@
-public String getTrustedReportId(String value) {
-
-    if (value == null) {
-        throw new IllegalArgumentException("Invalid report ID");
-    }
-
-    switch (value) {
-        case "pform_report":
-            return "pform_report";
-
-        case "nwsa_report":
-            return "nwsa_report";
-
-        case "pnl_report":
-            return "pnl_report";
-
-        case "ysa_report":
-            return "ysa_report";
-
-        default:
-            throw new IllegalArgumentException("Unauthorized report ID");
-    }
-}
-
-
-
-
-public String getTrustedOutputFileName(String value) {
-
-    if (value == null) {
-        throw new IllegalArgumentException("Invalid output file name");
-    }
-
-    switch (value) {
-        case "NPF":
-            return "NPF";
-
-        case "INR":
-            return "INR";
-
-        case "PL":
-            return "PL";
-
-        case "YSA":
-            return "YSA";
-
-        default:
-            throw new IllegalArgumentException(
-                    "Unauthorized output file name");
-    }
-}
-
-
-public String getTrustedFileType(String value) {
-
-    if (value == null || value.isEmpty()) {
-        return null;
-    }
-
-    switch (value) {
-        case "CWP":
-            return "CWP";
-
-        case "WK":
-            return "WK";
-
-        default:
-            throw new IllegalArgumentException(
-                    "Unauthorized file type");
-    }
-}
+SQL Injection
+SCA
+1
+1
+WebInspect
+0
+0
+SecurityScope
+Total
+0
+0
+1
+1
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+448 (SQL Injection)
+Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Semantic)
+Dec 22, 2026, 11:17 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+35
+SQL Injection
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+448 (SQL Injection)
+Low
+Sink Details
+Sink: execute()
+Enclosing Method: restoreSessionState()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:448
+Taint Flags: 
+445  };
+446  for (int attempt = 1; attempt <= 2; attempt++) {
+447  boolean clean = true;
+448  try (Statement statement = conn.createStatement()) {
+449  for (String sql : steps) {
+450  try {
+451  statement.execute(sql)Denial of Service: StringBuilder
+SCA
+2
+2
+WebInspect
+0
+0
+SecurityScope
+Total
+0
+0
+2
+2
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/RuleParser.java, line 216 
+(Denial of Service: StringBuilder)
+Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: java.io.BufferedReader.readLine()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.readAnd
+TransformRecords
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+Dec 22, 2026, 11:17 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+13
+Dec 22, 2026, 11:17 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+14
+Denial of Service: StringBuilder Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/RuleParser.java, line 216 
+(Denial of Service: StringBuilder) Low
+ervice.java:230
+227  List<String> allLines = new ArrayList<>();
+228  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), 
+StandardCharsets.UTF_8))) {
+229  String line;
+230  while ((line = reader.readLine()) != null) {
+231  try {
+232  String processed = transformLine(line, config);
+233  if (processed != null) {
+Sink Details
+Sink: java.lang.StringBuilder.append()
+Enclosing Method: padLeft()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/RuleParser.java:216
+Taint Flags: NO_NEW_LINE, STREAM
+213  private static String padLeft(String str, int len, char pad) {
+214  StringBuilder sb = new StringBuilder();
+215  while (sb.length() + str.length() < len) sb.append(pad);
+216  return sb.append(str).toString();
+217  }
+218  private static String padRight(String str, int len, char pad) {
+219  StringBuilder sb = new StringBuilder(str);
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 258 (Denial of Service: StringBuilder) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: java.io.BufferedReader.readLine()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.readAnd
+TransformRecords
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+ervice.java:230
+227  List<String> allLines = new ArrayList<>();
+228  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), 
+StandardCharsets.UTF_8))) {
+229  String line;
+230  while ((line = reader.readLine()) != null) {
+Denial of Service: StringBuilder
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 258 (Denial of Service: StringBuilder)
+Low
+231  try {
+232  String processed = transformLine(line, config);
+233  if (processed != null) {
+Sink Details
+Sink: java.lang.StringBuilder.append()
+Enclosing Method: writeAsciiOutput()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:258
+Taint Flags: NO_NEW_LINE, STREAM
+255  int currentItemCount = 0;
+256 
+257  for (String record : records) {
+258  currentLineBuffer.append(record);
+259  currentItemCount++;
+260 
+261  // When we reach the configured number of heads per line, flush to filDenial of Service
+SCA
+3
+3
+WebInspect
+0
+0
+SecurityScope
+0
+0
+Total
+3
+3
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 303 (Denial of Service)
+Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: readLine()
+Enclosing Method: readPformBidAmountSeries()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:303
+Taint Flags: 
+300  PformBidAmountSeries series = new PformBidAmountSeries(1500);
+301  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), StandardCharsets.UTF_8))) {
+302  String line;
+303  while ((line = reader.readLine()) != null) {
+304  try {
+305  String[] columns = line.split("\\|", -1);
+306  if (!isValidRow(columns, config)) {
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 230 (Denial of Service)
+Issue Details
+Low
+Kingdom: Input Validation and Representation
+Dec 22, 2026, 11:17 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+10
+Dec 22, 2026, 11:17 AM
+© Copyright [2008-2026] Micro Focus or one of its affiliates.
+11
+Denial of Service Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 230 (Denial of Service) Low
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: readLine()
+Enclosing Method: readAndTransformRecords()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:230
+Taint Flags: 
+227  List<String> allLines = new ArrayList<>();
+228  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), StandardCharsets.UTF_8))) {
+229  String line;
+230  while ((line = reader.readLine()) != null) {
+231  try {
+232  String processed = transformLine(line, config);
+233  if (processed != null) {
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 571 (Denial of Service) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: readLine()
+Enclosing Method: parseHeaderEfficiently()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:571
+Taint Flags: 
+568  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(path), StandardCharsets.UTF_8))) {
+569  String line;
+570  int count = 0;
+571  while ((line = reader.readLine()) != null && count++ < 50) {
+572  Matcher branchMatcher = branchPattern.matcher(line);
+573  if (branchMatcher.find()) {
+574  info.branchCode = branchMatcher.group(1)Build Misconfiguration: External Maven Dependency Repository
+Total
+1
+1
+Low
+Package: <none>
+pom.xml, line 4 (Build Misconfiguration: External Maven Dependency Repository)
+Low
+Issue Details
+Kingdom: Environment
+Scan Engine: SCA (Configuration)
+Sink Details
+Sink: //project/repositories
+File: pom.xml:4
+Taint Flags: 
+1 <?xml version="1.0" encoding="UTF-8"?>
+2 <project xmlns="http://maven.apache.org/POM/4.0.0"
+3  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+4  xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+5  <modelVersion>4.0.0</modelVersion>
+6 
+7  <parent
