@@ -1,57 +1,273 @@
-package com.tcs.fincore.CommonMasterService.exception;
+package com.tcs.fincore.AsciiGenerationService.validation;
 
-import java.sql.SQLException;
-import java.util.Map;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
+import org.springframework.stereotype.Component;
 
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.validation.FieldError;
-import org.springframework.web.bind.MethodArgumentNotValidException;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.RestControllerAdvice;
+import java.io.IOException;
+import java.net.URI;
+import java.util.regex.Pattern;
 
-import com.tcs.fincore.CommonMasterService.dto.ApiResponse;
+@Component
+public class AsciiPathValidator {
 
-import lombok.extern.slf4j.Slf4j;
+    private static final String ALLOWED_CHARS =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
 
-@Slf4j
-@RestControllerAdvice
-public class GlobalExceptionHandler {
+    private static final String ALLOWED_FILE_CHARS =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
 
-    @ExceptionHandler(NoDataFoundException.class)
-    public ResponseEntity<ApiResponse<?>> handleNoData(NoDataFoundException e) {
-        log.warn("No data found: {}", e.getMessage());
-        return ResponseEntity.ok(ApiResponse.error("Requested record not found"));
+    private static final Pattern SAFE_FILE_NAME =
+        Pattern.compile("[A-Za-z0-9_-]{1,80}(\\.[A-Za-z0-9_-]{1,80}{0,4})");
+
+    public String validateSegment(String value, String fieldName) {
+
+        if (value == null || value.isEmpty() || value.contains("..")) {
+            throw new IllegalArgumentException(
+                    "Invalid characters in " + fieldName);
+        }
+
+        StringBuilder clean = new StringBuilder(value.length());
+
+        for (int i = 0; i < value.length(); i++) {
+
+            char c = value.charAt(i);
+
+            int idx = ALLOWED_CHARS.indexOf(c);
+
+            if (idx < 0) {
+                throw new IllegalArgumentException(
+                        "Invalid character in " + fieldName);
+            }
+
+            clean.append(ALLOWED_CHARS.charAt(idx));
+        }
+
+        return clean.toString();
     }
 
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<ApiResponse<?>> handleValidationErrors(MethodArgumentNotValidException e) {
-        FieldError fieldError = e.getBindingResult().getFieldError();
-        String errorMsg = (fieldError != null && fieldError.getDefaultMessage() != null)
-                ? fieldError.getDefaultMessage()
-                : "Validation failed";
-        return ResponseEntity.badRequest().body(ApiResponse.error(errorMsg));
+    public String validateFileName(String fileName) {
+
+        if (fileName == null || fileName.isEmpty()
+                || fileName.contains("..")) {
+            throw new IllegalArgumentException(
+                    "Invalid output file name");
+        }
+
+        StringBuilder clean = new StringBuilder(fileName.length());
+
+        for (int i = 0; i < fileName.length(); i++) {
+
+            char c = fileName.charAt(i);
+
+            int idx = ALLOWED_FILE_CHARS.indexOf(c);
+
+            if (idx < 0) {
+                throw new IllegalArgumentException(
+                        "Invalid character in output file name");
+            }
+
+            clean.append(ALLOWED_FILE_CHARS.charAt(idx));
+        }
+
+        if (!SAFE_FILE_NAME.matcher(clean).matches()) {
+            throw new IllegalArgumentException(
+                    "Invalid output file name");
+        }
+
+        return clean.toString();
     }
 
-    @ExceptionHandler(Exception.class)
-    public ResponseEntity<ApiResponse<?>> handleGeneralException(Exception e) {
-        log.error("Unhandled exception occurred", e);
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error("Something went wrong. Please try again later."));
+    public Path resolveDirectory(
+        FileSystem fs,
+        String basePath,
+        String... segments) throws IOException {
+
+        Path base = fs.makeQualified(new Path(basePath));
+        Path candidate = base;
+
+        for (String segment : segments) {
+
+            String cleanSegment = validateSegment(
+                    segment,
+                    "directory segment");
+
+            candidate = new Path(candidate, cleanSegment);
+        }
+
+        return validateDirectoryPath(
+                fs,
+                basePath,
+                candidate);
     }
 
-    @ExceptionHandler(IllegalStateException.class)
-    public ResponseEntity> handleIllegalState(IllegalStateException ex) {
-        log.warn("Illegal state encountered: {}", ex.getMessage());
-        return ResponseEntity
-                .status(HttpStatus.BAD_REQUEST)
-                .body(Map.of("error", "Validation Error", "message", "Invalid request state"));
+    public Path validateDirectoryPath(
+            FileSystem fs,
+            String basePath,
+            Path directory) throws IOException {
+
+        Path base = fs.makeQualified(new Path(basePath));
+        Path qualified = fs.makeQualified(directory);
+
+        URI baseUri = base.toUri().normalize();
+        URI targetUri = qualified.toUri().normalize();
+
+        if (!sameFileSystem(baseUri, targetUri)) {
+            throw new IllegalArgumentException(
+                    "Output directory uses an unauthorized filesystem");
+        }
+
+        String baseValue = baseUri.getPath();
+        String targetValue = targetUri.getPath();
+
+        if (baseValue == null || targetValue == null ||
+                !(targetValue.equals(baseValue) ||
+                targetValue.startsWith(
+                        baseValue.endsWith("/")
+                                ? baseValue
+                                : baseValue + "/"))) {
+
+            throw new IllegalArgumentException(
+                    "Directory is outside the configured base path");
+        }
+
+        return qualified;
     }
 
-    @ExceptionHandler(SQLException.class)
-    public ResponseEntity<ApiResponse<?>> handleSqlState(SQLException ex) {
-        log.error("Database error occurred (SQLState: {}, ErrorCode: {})", ex.getSQLState(), ex.getErrorCode(), ex);
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error("A database error occurred. Please try again later."));
+        
+    public Path validateFilePath(
+            FileSystem fs,
+            String basePath,
+            Path outputFile) throws IOException {
+
+        String cleanFileName = validateFileName(
+                outputFile.getName());
+
+        Path qualifiedFile = fs.makeQualified(outputFile);
+
+        Path qualifiedParent = validateDirectoryPath(
+                fs,
+                basePath,
+                qualifiedFile.getParent());
+
+        Path expectedFile = fs.makeQualified(
+                new Path(qualifiedParent, cleanFileName));
+
+        if (!expectedFile.equals(qualifiedFile)) {
+            throw new IllegalArgumentException(
+                    "Invalid output file location");
+        }
+
+        return expectedFile;
+    }
+
+    private boolean sameFileSystem(URI base, URI target) {
+
+        return java.util.Objects.equals(
+                    base.getScheme(), target.getScheme())
+                && java.util.Objects.equals(
+                    base.getAuthority(), target.getAuthority());
+    }
+
+    public Long validateNumericId(Long rawValue, String fieldName) {
+
+        if (rawValue == null || rawValue <= 0) {
+            throw new IllegalArgumentException(
+                    "Invalid " + fieldName);
+        }
+
+        String value = String.valueOf(rawValue);
+
+        StringBuilder clean = new StringBuilder(value.length());
+
+        final String allowedDigits = "0123456789";
+
+        for (int i = 0; i < value.length(); i++) {
+
+            char c = value.charAt(i);
+
+            int idx = allowedDigits.indexOf(c);
+
+            if (idx < 0) {
+                throw new IllegalArgumentException(
+                        "Invalid digit in " + fieldName);
+            }
+
+            clean.append(allowedDigits.charAt(idx));
+        }
+
+        return Long.parseLong(clean.toString());
+    }
+
+    public String getTrustedReportId(String value) {
+
+        if (value == null) {
+            throw new IllegalArgumentException("Invalid report ID");
+        }
+
+        switch (value) {
+            case "pform_report":
+                return "pform_report";
+
+            case "nwsa_report":
+                return "nwsa_report";
+
+            case "pnl_report":
+                return "pnl_report";
+
+            case "ysa_report":
+                return "ysa_report";
+
+            default:
+                throw new IllegalArgumentException("Unauthorized report ID");
+        }
+    }
+
+
+
+
+    public String getTrustedOutputFileName(String value) {
+
+        if (value == null) {
+            throw new IllegalArgumentException("Invalid output file name");
+        }
+
+        switch (value) {
+            case "NPF":
+                return "NPF";
+
+            case "INR":
+                return "INR";
+
+            case "PL":
+                return "PL";
+
+            case "YSA":
+                return "YSA";
+
+            default:
+                throw new IllegalArgumentException(
+                        "Unauthorized output file name");
+        }
+    }
+
+
+    public String getTrustedFileType(String value) {
+
+        if (value == null || value.isEmpty()) {
+            return null;
+        }
+
+        switch (value) {
+            case "CWP":
+                return "CWP";
+
+            case "WK":
+                return "WK";
+
+            default:
+                throw new IllegalArgumentException(
+                        "Unauthorized file type");
+        }
     }
 }
