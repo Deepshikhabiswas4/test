@@ -1,115 +1,29 @@
-public String validateSegment(String value, String fieldName) {
+public Long validateNumericId(Long rawValue, String fieldName) {
 
-    if (value == null || value.isEmpty() || value.contains("..")) {
+    if (rawValue == null || rawValue <= 0) {
         throw new IllegalArgumentException(
-                "Invalid characters in " + fieldName);
+                "Invalid " + fieldName);
     }
 
+    String value = String.valueOf(rawValue);
+
     StringBuilder clean = new StringBuilder(value.length());
+
+    final String allowedDigits = "0123456789";
 
     for (int i = 0; i < value.length(); i++) {
 
         char c = value.charAt(i);
 
-        int idx = ALLOWED_CHARS.indexOf(c);
+        int idx = allowedDigits.indexOf(c);
 
         if (idx < 0) {
             throw new IllegalArgumentException(
-                    "Invalid character in " + fieldName);
+                    "Invalid digit in " + fieldName);
         }
 
-        clean.append(ALLOWED_CHARS.charAt(idx));
+        clean.append(allowedDigits.charAt(idx));
     }
 
-    return clean.toString();
-}
-
-
-public String validateFileName(String fileName) {
-
-    if (fileName == null || fileName.isEmpty()
-            || fileName.contains("..")) {
-        throw new IllegalArgumentException(
-                "Invalid output file name");
-    }
-
-    StringBuilder clean = new StringBuilder(fileName.length());
-
-    for (int i = 0; i < fileName.length(); i++) {
-
-        char c = fileName.charAt(i);
-
-        int idx = ALLOWED_FILE_CHARS.indexOf(c);
-
-        if (idx < 0) {
-            throw new IllegalArgumentException(
-                    "Invalid character in output file name");
-        }
-
-        clean.append(ALLOWED_FILE_CHARS.charAt(idx));
-    }
-
-    if (!SAFE_FILE_NAME.matcher(clean).matches()) {
-        throw new IllegalArgumentException(
-                "Invalid output file name");
-    }
-
-    return clean.toString();
-}
-
-
-public Path resolveDirectory(
-        FileSystem fs,
-        String basePath,
-        String... segments) throws IOException {
-
-    Path base = fs.makeQualified(new Path(basePath));
-    Path candidate = base;
-
-    for (String segment : segments) {
-
-        String cleanSegment = validateSegment(
-                segment,
-                "directory segment");
-
-        candidate = new Path(candidate, cleanSegment);
-    }
-
-    return validateDirectoryPath(
-            fs,
-            basePath,
-            candidate);
-}
-
-
-
-String cleanSegment = validateSegment(segment, "directory segment");
-candidate = new Path(candidate, cleanSegment);
-
-
-
-public Path validateFilePath(
-        FileSystem fs,
-        String basePath,
-        Path outputFile) throws IOException {
-
-    String cleanFileName = validateFileName(
-            outputFile.getName());
-
-    Path qualifiedFile = fs.makeQualified(outputFile);
-
-    Path qualifiedParent = validateDirectoryPath(
-            fs,
-            basePath,
-            qualifiedFile.getParent());
-
-    Path expectedFile = fs.makeQualified(
-            new Path(qualifiedParent, cleanFileName));
-
-    if (!expectedFile.equals(qualifiedFile)) {
-        throw new IllegalArgumentException(
-                "Invalid output file location");
-    }
-
-    return expectedFile;
+    return Long.parseLong(clean.toString());
 }
