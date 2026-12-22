@@ -1,17 +1,52 @@
-[INFO] ------------------------------------------------------------------------
-[INFO] BUILD FAILURE
-[INFO] ------------------------------------------------------------------------
-[INFO] Total time:  01:25 min
-[INFO] Finished at: 2026-12-22T16:10:10+05:30
-[INFO] ------------------------------------------------------------------------
-[ERROR] Failed to execute goal on project CommonMasterService: Could not collect dependencies for project com.tcs.fincore:CommonMasterService:jar:0.0.1-SNAPSHOT
-[ERROR] Failed to read artifact descriptor for org.apache.tomcat.embed:tomcat-embed-websocket:jar:11.0.29
-[ERROR]         Caused by: The following artifacts could not be resolved: org.apache.tomcat.embed:tomcat-embed-websocket:pom:11.0.29 (absent): Could not transfer artifact org.apache.tomcat.embed:tomcat-embed-websocket:pom:11.0.29 from/to central (https://artifactory.jfrog.sbi:443/artifactory/devsecops-libs-release): status code: 401, reason phrase:  (401)
-[ERROR] 
-[ERROR] -> [Help 1]
-[ERROR] 
-[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
-[ERROR] Re-run Maven using the -X switch to enable full debug logging.
-[ERROR] 
-[ERROR] For more information about the errors and possible solutions, please read the following articles:
-[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/DependencyResolutionException
+<?xml version="1.0" encoding="UTF-8"?>
+<settings xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd" xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <servers>
+    <server>
+      <username>v1022620</username>
+      
+   
+    </server>
+  </servers>
+  <profiles>
+    <profile>
+      <repositories>
+        <repository>
+          <snapshots>
+            <enabled>false</enabled>
+          </snapshots>
+          <id>central</id>
+          <name>devsecops-libs-release</name>
+          <url>https://artifactory.jfrog.sbi:443/artifactory/devsecops-libs-release</url>
+        </repository>
+        <repository>
+          <snapshots />
+          <id>snapshots</id>
+          <name>loans-tf-maven-virtual</name>
+          <url>https://artifactory.jfrog.sbi:443/artifactory/loans-tf-maven-virtual</url>
+        </repository>
+      </repositories>
+      <pluginRepositories>
+        <pluginRepository>
+          <snapshots>
+            <enabled>false</enabled>
+          </snapshots>
+          <id>central</id>
+          <name>devsecops-libs-release</name>
+          <url>https://artifactory.jfrog.sbi:443/artifactory/devsecops-libs-release</url>
+        </pluginRepository>
+        <pluginRepository>
+          <snapshots />
+          <id>snapshots</id>
+          <name>loans-tf-maven-virtual</name>
+          <url>https://artifactory.jfrog.sbi:443/artifactory/loans-tf-maven-virtual</url>
+        </pluginRepository>
+      </pluginRepositories>
+      <id>artifactory</id>
+    </profile>
+    
+  </profiles>
+  <activeProfiles>
+    <activeProfile>artifactory</activeProfile>
+  </activeProfiles>
+</settings>
