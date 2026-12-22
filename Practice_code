@@ -1,83 +1,71 @@
-Path Manipulation
-SCA
-2
-2
-WebInspect
-0
-0
-SecurityScope
-0
-0
-Total
-2
-2
-Critical
-Package: com.tcs.fincore.AsciiGenerationService.service
-src/main/java/com/tcs/fincore/AsciiGenerationService/service/
-AsciiGenerationService.java, line 252 (Path Manipulation)
-Critical
-Issue Details
-Kingdom: Input Validation and Representation
-Scan Engine: SCA (Data Flow)
-Source Details
-Source: org.springframework.data.repository.CrudRepository.findById()
-From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.loadCon
-fig
-File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
-ervice.java:222
-219  private AsciiConfig loadConfig(Long configId) {
-220  Long safeConfigId= pathValidator.validateNumericId(configId,"configId");
-221 
-222  Optional<AsciiConfig> config = configRepo.findById(safeConfigId);
-223  return config.orElseThrow(() -> new ConfigNotFoundException(safeConfigId));
-224  }
-225 
-Sink Details
-Sink: org.apache.hadoop.fs.FileSystem.create()
-Enclosing Method: writeAsciiOutput()
-File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:252
-Taint Flags: DATABASE, XSS
-249  // if(!finalOutputFile.getName().equals(safeOutputFile.getName())){
-250  // throw new IllegalArgumentException("invalid output file path");
+public String getTrustedReportId(String value) {
+
+    if (value == null) {
+        throw new IllegalArgumentException("Invalid report ID");
+    }
+
+    switch (value) {
+        case "pform_report":
+            return "pform_report";
+
+        case "nwsa_report":
+            return "nwsa_report";
+
+        case "pnl_report":
+            return "pnl_report";
+
+        case "ysa_report":
+            return "ysa_report";
+
+        default:
+            throw new IllegalArgumentException("Unauthorized report ID");
+    }
+}
 
 
 
-Path Manipulation Critical
-Package: com.tcs.fincore.AsciiGenerationService.service
-src/main/java/com/tcs/fincore/AsciiGenerationService/service/
-AsciiGenerationService.java, line 252 (Path Manipulation) Critical
-251  // }
-252  try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(finalOutputFile, true), StandardCharsets.UTF_8))) {
-253  // Write Header
-254  writer.write(headerLine);
-255  writer.newLine();
-src/main/java/com/tcs/fincore/AsciiGenerationService/service/
-AsciiGenerationService.java, line 296 (Path Manipulation) Critical
-Issue Details
-Kingdom: Input Validation and Representation
-Scan Engine: SCA (Data Flow)
-Source Details
-Source: org.springframework.data.repository.CrudRepository.findById()
-From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.loadCon
-fig
-File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
-ervice.java:222
-219  private AsciiConfig loadConfig(Long configId) {
-220  Long safeConfigId= pathValidator.validateNumericId(configId,"configId");
-221 
-222  Optional<AsciiConfig> config = configRepo.findById(safeConfigId);
-223  return config.orElseThrow(() -> new ConfigNotFoundException(safeConfigId));
-224  }
-225 
-Sink Details
-Sink: org.apache.hadoop.fs.FileSystem.create()
-Enclosing Method: writePformBidAmountSeries()
-File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:296
-Taint Flags: DATABASE, XSS
-293  // throw new IllegalArgumentException("invalid output file path");
-294  // }
-295 
-296  try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(fs.create(finalOutputFile, true), StandardCharsets.UTF_8))) {
-297  writer.write(record);
-298  }
-299  return 1;
+
+public String getTrustedOutputFileName(String value) {
+
+    if (value == null) {
+        throw new IllegalArgumentException("Invalid output file name");
+    }
+
+    switch (value) {
+        case "NPF":
+            return "NPF";
+
+        case "INR":
+            return "INR";
+
+        case "PL":
+            return "PL";
+
+        case "YSA":
+            return "YSA";
+
+        default:
+            throw new IllegalArgumentException(
+                    "Unauthorized output file name");
+    }
+}
+
+
+public String getTrustedFileType(String value) {
+
+    if (value == null || value.isEmpty()) {
+        return null;
+    }
+
+    switch (value) {
+        case "CWP":
+            return "CWP";
+
+        case "WK":
+            return "WK";
+
+        default:
+            throw new IllegalArgumentException(
+                    "Unauthorized file type");
+    }
+}
