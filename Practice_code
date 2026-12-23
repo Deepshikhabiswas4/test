@@ -1,265 +1,908 @@
-import axios from "axios";
-import { jwtDecrypt } from "jose"; // <-- Added import
-import { resolveConfig } from "../config/EnvironmentConfig";
-import { tokenRefreshed, logoutSuccess } from "../store/slices/authSlice";
-import { encryptPayload, decryptPayload } from "../utils/cryptoUtil";
+Build Misconfiguration: External Maven Dependency Repository
+Total
+1
+1
+Low
+Package: <none>
+pom.xml, line 4 (Build Misconfiguration: External Maven Dependency Repository)
+Low
+Issue Details
+Kingdom: Environment
+Scan Engine: SCA (Configuration)
+Sink Details
+Sink: //project/repositories
+File: pom.xml:4
+Taint Flags: 
+1 <?xml version="1.0" encoding="UTF-8"?>
+2 <project xmlns="http://maven.apache.org/POM/4.0.0"
+3  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+4  xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+5  <modelVersion>4.0.0</modelVersion>
+6 
+7  <parent>
 
-let store;
 
-export const injectStore = (_store) => {
-  store = _store;
-};
+Denial of Service
+SCA
+3
+3
+WebInspect
+0
+0
+SecurityScope
+0
+0
+Total
+3
+3
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 303 (Denial of Service)
+Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: readLine()
+Enclosing Method: readPformBidAmountSeries()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:303
+Taint Flags: 
+300  PformBidAmountSeries series = new PformBidAmountSeries(1500);
+301  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), StandardCharsets.UTF_8))) {
+302  String line;
+303  while ((line = reader.readLine()) != null) {
+304  try {
+305  String[] columns = line.split("\\|", -1);
+306  if (!isValidRow(columns, config)) {
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 230 (Denial of Service)
+Issue Details
+Low
+Kingdom: Input Validation and Representation
 
-const api = axios.create({
-  baseURL: "",
-  withCredentials: true,
-  headers: {
-    "Content-Type": "application/json",
-  },
-});
+Denial of Service Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 230 (Denial of Service) Low
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: readLine()
+Enclosing Method: readAndTransformRecords()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:230
+Taint Flags: 
+227  List<String> allLines = new ArrayList<>();
+228  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), StandardCharsets.UTF_8))) {
+229  String line;
+230  while ((line = reader.readLine()) != null) {
+231  try {
+232  String processed = transformLine(line, config);
+233  if (processed != null) {
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 571 (Denial of Service) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: readLine()
+Enclosing Method: parseHeaderEfficiently()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:571
+Taint Flags: 
+568  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(path), StandardCharsets.UTF_8))) {
+569  String line;
+570  int count = 0;
+571  while ((line = reader.readLine()) != null && count++ < 50) {
+572  Matcher branchMatcher = branchPattern.matcher(line);
+573  if (branchMatcher.find()) {
+574  info.branchCode = branchMatcher.group(1);
 
-const authClient = axios.create({
-  baseURL: "",
-  withCredentials: true,
-  headers: {
-    "Content-Type": "application/json",
-  },
-});
 
-// --- Request Interceptor ---
-api.interceptors.request.use(
-  async (config) => {
-    const state = store?.getState();
-    const token = state?.auth?.token;
-    const sessionKey = state?.auth?.payloadEncryptionKey;
+Denial of Service: StringBuilder
+SCA
+2
+2
+WebInspect
+0
+0
+SecurityScope
+Total
+0
+0
+2
+2
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/RuleParser.java, line 216 
+(Denial of Service: StringBuilder)
+Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: java.io.BufferedReader.readLine()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.readAnd
+TransformRecords
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+Denial of Service: StringBuilder Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/RuleParser.java, line 216 
+(Denial of Service: StringBuilder) Low
+ervice.java:230
+227  List<String> allLines = new ArrayList<>();
+228  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), 
+StandardCharsets.UTF_8))) {
+229  String line;
+230  while ((line = reader.readLine()) != null) {
+231  try {
+232  String processed = transformLine(line, config);
+233  if (processed != null) {
+Sink Details
+Sink: java.lang.StringBuilder.append()
+Enclosing Method: padLeft()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/RuleParser.java:216
+Taint Flags: NO_NEW_LINE, STREAM
+213  private static String padLeft(String str, int len, char pad) {
+214  StringBuilder sb = new StringBuilder();
+215  while (sb.length() + str.length() < len) sb.append(pad);
+216  return sb.append(str).toString();
+217  }
+218  private static String padRight(String str, int len, char pad) {
+219  StringBuilder sb = new StringBuilder(str);
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 258 (Denial of Service: StringBuilder) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: java.io.BufferedReader.readLine()
+From: com.tcs.fincore.AsciiGenerationService.service.AsciiGenerationService.readAnd
+TransformRecords
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationS
+ervice.java:230
+227  List<String> allLines = new ArrayList<>();
+228  try (BufferedReader reader = new BufferedReader(new InputStreamReader(fs.open(inputPath), 
+StandardCharsets.UTF_8))) {
+229  String line;
+230  while ((line = reader.readLine()) != null) {
 
-    const isRefreshRequest = config.url?.includes("/auth/refresh-token");
-    const isLoginRequest = config.url?.includes("/auth/login");
-    if (!isRefreshRequest && !isLoginRequest && token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
+Denial of Service: StringBuilder
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+AsciiGenerationService.java, line 258 (Denial of Service: StringBuilder)
+Low
+231  try {
+232  String processed = transformLine(line, config);
+233  if (processed != null) {
+Sink Details
+Sink: java.lang.StringBuilder.append()
+Enclosing Method: writeAsciiOutput()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/AsciiGenerationService.java:258
+Taint Flags: NO_NEW_LINE, STREAM
+255  int currentItemCount = 0;
+256 
+257  for (String record : records) {
+258  currentLineBuffer.append(record);
+259  currentItemCount++;
+260 
+261  // When we reach the configured number of heads per line, flush to file
 
-    if (!config.headers["X-Request-Type"]) {
-      config.headers["X-Request-Type"] = "*";
-    }
 
-    const excludedUrls = [
-      "/auth/",
-      "/admin-support/",
-      "/report-builder/",
-      "/template-config/",
-      "/reports/",
-      "/communication/",
-    ];
+J2EE Bad Practices: Threads
+SCA
+12
+12
+WebInspect
+0
+0
+SecurityScope
+0
+0
+Total
+12
+12
+Low
+Package: .com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java, 
+line 43 (J2EE Bad Practices: Threads)
+Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: run()
+Enclosing Method: run()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java:43
 
-    const shouldSkipEncryption = excludedUrls.some((url) =>
-      config.url?.includes(url),
-    );
+J2EE Bad Practices: Threads Low
+Package: .com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java, 
+line 43 (J2EE Bad Practices: Threads) Low
+Taint Flags: 
+40  while (running) {
+41  try {
+42  FileJob job = jobQueue.take();
+43  executorService.submit(() -> asciiService.processSingleFile(job));
+44  } catch (InterruptedException e) {
+45  Thread.currentThread().interrupt();
+46  break;
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java, 
+line 45 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: interrupt()
+Enclosing Method: run()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java:45
+Taint Flags: 
+42  FileJob job = jobQueue.take();
+43  executorService.submit(() -> asciiService.processSingleFile(job));
+44  } catch (InterruptedException e) {
+45  Thread.currentThread().interrupt();
+46  break;
+47  }
+48  }
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+TbAsciiGenerationService.java, line 101 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: run()
+Enclosing Method: newThread()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiGenerationService.java:101
+Taint Flags: 
+98  threads, threads, 60L, TimeUnit.SECONDS,
+99  new ArrayBlockingQueue<>(threads * 8),
 
-    if (
-      !shouldSkipEncryption &&
-      ["post", "put", "patch"].includes(config.method?.toLowerCase()) &&
-      config.data &&
-      !(config.data instanceof FormData)
-    ) {
-      if (sessionKey) {
-        const encryptedString = await encryptPayload(config.data, sessionKey);
-        config.data = encryptedString;
-        config.headers["X-Encrypted-Payload"] = "true";
-        config.headers["Content-Type"] = "application/json";
-      }
-    }
-    return config;
-  },
-  (error) => Promise.reject(error),
-);
+J2EE Bad Practices: Threads Low
+Package: .com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+TbAsciiGenerationService.java, line 101 (J2EE Bad Practices: Threads) Low
+100  runnable -> {
+101  Thread t = new Thread(runnable, "tb-hdfs-writer");
+102  t.setDaemon(true);
+103  return t;
+104  },
+Package: com.tcs.fincore.AsciiGenerationService.job
+src/main/java/com/tcs/fincore/AsciiGenerationService/job/TbJob.java, line 278 (J2EE Bad 
+Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: run()
+Enclosing Method: requestCancel()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/job/TbJob.java:278
+Taint Flags: 
+275  token.cancel(reason); // runs the JDBC cancel hooks, so keep it outside the lock
+276  }
+277  if (withdraw) {
+278  queueWithdrawal.run();
+279  listeners.forEach(listener -> listener.onFinished(this));
+280  }
+281  return outcome;
+src/main/java/com/tcs/fincore/AsciiGenerationService/job/CancellationToken.java, line 64 
+(J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: run()
+Enclosing Method: runQuietly()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/job/CancellationToken.java:64
+Taint Flags: 
+61 
+62  private static void runQuietly(Runnable hook) {
+63  try {
+64  hook.run();
 
-// --- Response Interceptor ---
-let isRefreshing = false;
-let failedQueue = [];
+J2EE Bad Practices: Threads Low
+Package: com.tcs.fincore.AsciiGenerationService.job
+src/main/java/com/tcs/fincore/AsciiGenerationService/job/CancellationToken.java, line 64 
+(J2EE Bad Practices: Threads) Low
+65  } catch (RuntimeException ignored) {
+66  // a failing hook must never stop the others or the cancel call
+67  }
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java, 
+line 39 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: run()
+Enclosing Method: startWorkers()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java:39
+Taint Flags: 
+36 
+37  @PostConstruct
+38  public void startWorkers() {
+39  Thread dispatcher = new Thread(() -> {
+40  while (running) {
+41  try {
+42  FileJob job = jobQueue.take();
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+153 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: run()
+Enclosing Method: generateFiles()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:153
+Taint Flags: 
+150  EnumSet<TbAsciiGenerationArtifact> artifacts = resolveGenerationArtifacts(payload);
+151  LocalDate date = LocalDate.parse(payload.getBalanceDate());
+152  job.setMessage(String.format("Batch queued. totalReports=%d, artifacts=%s", totalReports, artifacts));
+153  Future<?> queued = submissionService.submit(() -> runJob(job, payload, date, artifacts));
+154  job.onWithdrawFromQueue(() -> submissionService.remove((Runnable) queued));
+155  return new SingletonMap<>(ReportStatus.QUEUED, String.format("Batch of total:%d reports submitted!", totalReports));
 
-const processQueue = (error, token = null) => {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
-};
+J2EE Bad Practices: Threads Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+153 (J2EE Bad Practices: Threads) Low
+156  } catch (DateTimeParseException ex) {
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+TbAsciiGenerationService.java, line 483 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: interrupt()
+Enclosing Method: awaitWrites()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiGenerationService.java:483
+Taint Flags: 
+480  try {
+481  future.get();
+482  } catch (InterruptedException ex) {
+483  Thread.currentThread().interrupt();
+484  appendBranchError(errorSb, 1, "UNKNOWN", "Interrupted while waiting for HDFS writes");
+485  return;
+486  } catch (CancellationException ex) {
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+499 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: interrupt()
+Enclosing Method: closeConnection()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:499
+Taint Flags: 
+496  if (!submissionService.awaitTermination(5, TimeUnit.SECONDS)) {
+497  log.error("TB ASCII submission executor did not terminate cleanly");
+498  }
+499  }
+500  } catch (InterruptedException ex) {
+501  submissionService.shutdownNow();
+502  Thread.currentThread().interrupt();
 
-api.interceptors.response.use(
-  async (response) => {
-    const isEncrypted = response.headers["x-encrypted-response"] === "true";
 
-    if (isEncrypted && response.data) {
-      const state = store?.getState();
-      const sessionKey = state?.auth?.payloadEncryptionKey;
+J2EE Bad Practices: Threads Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+342 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: interrupt()
+Enclosing Method: acquireDbPermit()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:342
+Taint Flags: 
+339  private void acquireDbPermit(CancellationToken token, String jobId, String reportId, int branches) {
+340  try {
+341  while (!dbSemaphore.tryAcquire(PERMIT_POLL_MILLIS, TimeUnit.MILLISECONDS)) {
+342  token.throwIfCancelled();
+343  }
+344  } catch (InterruptedException ex) {
+345  Thread.currentThread().interrupt();
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java, 
+line 51 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
+Sink Details
+Sink: start()
+Enclosing Method: startWorkers()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/JobQueueManager.java:51
+Taint Flags: 
+48  }
+49  });
+50  dispatcher.setName("Job-Dispatcher");
+51  dispatcher.start();
+52  log.info("Batch Processor Started. Waiting for jobs...");
+53  }
+54 
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+TbAsciiGenerationService.java, line 420 (J2EE Bad Practices: Threads) Low
+Issue Details
+Kingdom: Time and State
+Scan Engine: SCA (Semantic)
 
-      if (sessionKey) {
-        try {
-          const decryptedJsonString = await decryptPayload(
-            response.data.encryptedResponse,
-            sessionKey,
-          );
-          response.data = JSON.parse(decryptedJsonString);
-        } catch (error) {
-          console.error("Failed to decrypt response", error);
-          return Promise.reject(error);
-        }
-      }
-    }
+J2EE Bad Practices: Threads
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/
+TbAsciiGenerationService.java, line 420 (J2EE Bad Practices: Threads)
+Low
+Sink Details
+Sink: run()
+Enclosing Method: submitWrite()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiGenerationService.java:420
+Taint Flags: 
+417  final org.apache.hadoop.fs.Path safeTarget = hdfs.makeQualified(target);
+418 
+419  // Submit only the validated path to the writer
+420  pending.add(hdfsWriters.submit(() -> writeHdfsFile(hdfs,safeTarget,bytes,branch,errorSb,stats)));
+421 
+422  } catch (IOException ex) {
+423  throw new PathValidationException("Unable to validate TB ASCII output file path", ex);
 
-    return response;
-  },
 
-  async (error) => {
-    const originalRequest = error.config;
+Log Forging Low
+Package: com.tcs.fincore.AsciiGenerationService.kafka
+src/main/java/com/tcs/fincore/AsciiGenerationService/kafka/ReportKafkaConsumer.java, 
+line 33 (Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: consume(0)
+From: com.tcs.fincore.AsciiGenerationService.kafka.ReportKafkaConsumer.consume
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/kafka/ReportKafkaConsume
+r.java:31
+28  @KafkaListener(topics = "${app.kafka.report.request-topic:ascii.report-generation.trigger}",
+29  groupId = "${spring.kafka.consumer.group-id:report-generation-group}",
+30  properties = 
+"spring.json.value.default.type=com.tcs.fincore.AsciiGenerationService.dto.ReportGenerationDTO")
+31  public void consume(@Payload ReportGenerationDTO request) {
+32  log.info("Received report generation Kafka request. processId={}, stageId={}, runId={}, reportType={}",
+33  request == null ? null : request.getProcessRunId(), request == null ? null : request.getStageId(),
+34  request == null ? null : request.getRunId(), request == null ? null : request.getReportType());
+Sink Details
+Sink: org.slf4j.Logger.info()
+Enclosing Method: consume()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/kafka/ReportKafkaConsumer.java:33
+Taint Flags: NETWORK, PRIMARY_KEY, XSS
+30  properties = "spring.json.value.default.type=com.tcs.fincore.AsciiGenerationService.dto.ReportGenerationDTO")
+31  public void consume(@Payload ReportGenerationDTO request) {
+32  log.info("Received report generation Kafka request. processId={}, stageId={}, runId={}, reportType={}",
+33  request == null ? null : request.getProcessRunId(), request == null ? null : request.getStageId(),
+34  request == null ? null : request.getRunId(), request == null ? null : request.getReportType());
+35  if (request == null) {
+36  producer.sendResponse(failedEvent(null, "Validation Failed: request body is missing"));
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/KafkaService.java, line 51 
+(Log Forging) Low
+Issue Details
+Log Forging Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/KafkaService.java, line 51 
+(Log Forging) Low
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: consume(0)
+From: com.tcs.fincore.AsciiGenerationService.kafka.ReportKafkaConsumer.consume
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/kafka/ReportKafkaConsume
+r.java:31
+28  @KafkaListener(topics = "${app.kafka.report.request-topic:ascii.report-generation.trigger}",
+29  groupId = "${spring.kafka.consumer.group-id:report-generation-group}",
+30  properties = 
+"spring.json.value.default.type=com.tcs.fincore.AsciiGenerationService.dto.ReportGenerationDTO")
+31  public void consume(@Payload ReportGenerationDTO request) {
+32  log.info("Received report generation Kafka request. processId={}, stageId={}, runId={}, reportType={}",
+33  request == null ? null : request.getProcessRunId(), request == null ? null : request.getStageId(),
+34  request == null ? null : request.getRunId(), request == null ? null : request.getReportType());
+Sink Details
+Sink: org.slf4j.Logger.error()
+Enclosing Method: processReport()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/KafkaService.java:51
+Taint Flags: NETWORK, PRIMARY_KEY, XSS
+48  } catch (InvalidReportRequestException | ConfigNotFoundException | BatchInitiationException ex) {
+49  publishFailure(event, ex.getMessage());
+50  } catch (RuntimeException ex) {
+51  log.error("Kafka report generation failed. processId={}, stageId={}, runId={}", request == null ? null : request.getProcessRunId(), request 
+== null ? null : request.getStageId(), request == null ? null : request.getRunId(), ex);
+52  publishFailure(event, ex.getMessage());
+53  }
+54  }
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/KafkaService.java, line 66 
+(Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: consume(0)
+From: com.tcs.fincore.AsciiGenerationService.kafka.ReportKafkaConsumer.consume
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/kafka/ReportKafkaConsume
 
-    if (!originalRequest || originalRequest._retryCount > 2) {
-      return Promise.reject(error);
-    }
+Log Forging Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/KafkaService.java, line 66 
+(Log Forging) Low
+r.java:31
+28  @KafkaListener(topics = "${app.kafka.report.request-topic:ascii.report-generation.trigger}",
+29  groupId = "${spring.kafka.consumer.group-id:report-generation-group}",
+30  properties = 
+"spring.json.value.default.type=com.tcs.fincore.AsciiGenerationService.dto.ReportGenerationDTO")
+31  public void consume(@Payload ReportGenerationDTO request) {
+32  log.info("Received report generation Kafka request. processId={}, stageId={}, runId={}, reportType={}",
+33  request == null ? null : request.getProcessRunId(), request == null ? null : request.getStageId(),
+34  request == null ? null : request.getRunId(), request == null ? null : request.getReportType());
+Sink Details
+Sink: org.slf4j.Logger.info()
+Enclosing Method: readNormalPayload()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/KafkaService.java:66
+Taint Flags: NETWORK, XSS
+63 
+64  private NormalAsciiPayload readNormalPayload(ReportGenerationDTO request) {
+65  NormalAsciiPayload payload = jsonMapper.convertValue(request.getPayload(), NormalAsciiPayload.class);
+66  log.info("{} {}",request.getPayload(), payload.getId());
+67  if (payload.getId() == null || payload.getId().isBlank()) {
+68  throw new InvalidReportRequestException("Config id is missing");
+69  }
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+197 (Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: generateBatch(0)
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.generateB
+atch
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:48
+URL: null
+45  private TbJobService tbJobService;
+46 
+47  @PostMapping(value="/generate",produces=MediaType.APPLICATION_JSON_VALUE)
 
-    const status = error.response?.status;
-    const errorCode = error.response?.data?.error || error.response?.data?.code;
+Log Forging Low
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+197 (Log Forging) Low
+48  public ResponseEntity<Map<String, Object>> generateBatch(@Valid @RequestBody TbAsciiBatchRequestDto 
+requestNew) {
+49  if (requestNew == null || requestNew.getPayload() == null) {
+50  return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+51  }
+Sink Details
+Sink: org.slf4j.Logger.error()
+Enclosing Method: runJob()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:197
+Taint Flags: PRIMARY_KEY, WEB, XSS
+194  for (String reportId : job.spec().reportIds()) {
+195  boolean keepGoing = runReport(job, context, reportId, payload.getBranchCodes(), date, artifacts, inFlight, connectionFailures);
+196  if (!keepGoing) {
+197  log.error("Stopping TB ASCII submission because repeated connection failures occurred. trackingRunId={}", job.jobId());
+198  break;
+199  }
+200  }
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+223 (Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: generateBatch(0)
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.generateB
+atch
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:48
+URL: null
+45  private TbJobService tbJobService;
+46 
+47  @PostMapping(value="/generate",produces=MediaType.APPLICATION_JSON_VALUE)
+48  public ResponseEntity<Map<String, Object>> generateBatch(@Valid @RequestBody TbAsciiBatchRequestDto 
+requestNew) {
+49  if (requestNew == null || requestNew.getPayload() == null) {
+50  return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+}
 
-    // SCENARIO 1: Concurrent Login / Session Invalidated
-    if (
-      status === 401 &&
-      (errorCode === "CONCURRENT_LOGIN" ||
-        errorCode === "SESSION_EXPIRED" ||
-        errorCode === "AUTH_ERROR" ||
-        errorCode === "INVALID_TOKEN")
-    ) {
-      window.dispatchEvent(
-        new CustomEvent("auth:session-expired", {
-          detail: { reason: errorCode },
-        }),
-      );
-      store.dispatch(logoutSuccess());
-      return Promise.reject(error);
-    }
+Log Forging Low
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+223 (Log Forging) Low
+Sink Details
+Sink: org.slf4j.Logger.info()
+Enclosing Method: runJob()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:223
+Taint Flags: PRIMARY_KEY, WEB, XSS
+220  job.fail("Job ended unexpectedly");
+221  }
+222  log.info("Completed TB ASCII batch. trackingRunId={}, status={}, durationMs={}",
+223  job.jobId(), job.state().legacyStatus(), (System.nanoTime() - startNanos) / 1_000_000);
+224  }
+225  }
+226 
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+138 (Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: generateBatch(0)
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.generateB
+atch
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:48
+URL: null
+45  private TbJobService tbJobService;
+46 
+47  @PostMapping(value="/generate",produces=MediaType.APPLICATION_JSON_VALUE)
+48  public ResponseEntity<Map<String, Object>> generateBatch(@Valid @RequestBody TbAsciiBatchRequestDto 
+requestNew) {
+49  if (requestNew == null || requestNew.getPayload() == null) {
+50  return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+51  }
+Sink Details
+Sink: org.slf4j.Logger.warn()
+Enclosing Method: generateFiles()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:138
+Taint Flags: PRIMARY_KEY, WEB, XSS
 
-    // SCENARIO 2: Access Token Expired (Try Refresh)
-    if (
-      status === 401 &&
-      errorCode === "TOKEN_EXPIRED" &&
-      !originalRequest._retry
-    ) {
-      if (isRefreshing) {
-        return new Promise(function (resolve, reject) {
-          failedQueue.push({
-            resolve: (token) => {
-              originalRequest.headers["Authorization"] = "Bearer " + token;
-              resolve(api(originalRequest));
-            },
-            reject: (err) => {
-              reject(err);
-            },
-          });
-        });
-      }
 
-      originalRequest._retry = true;
-      isRefreshing = true;
+Log Forging Low
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+138 (Log Forging) Low
+136  Optional<TbJob> active = jobs.findById(jobId).filter(existing -> existing.state().isActive());
+137  if (active.isPresent()) {
+138  log.warn("TB ASCII request ignored because the run id is already queued or running. trackingRunId={}", jobId);
+139  return new SingletonMap<>(ReportStatus.REJECTED, "A job with this run id is already queued or running.");
+140  }
+141 
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+157 (Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: generateBatch(0)
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.generateB
+atch
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:48
+URL: null
+45  private TbJobService tbJobService;
+46 
+47  @PostMapping(value="/generate",produces=MediaType.APPLICATION_JSON_VALUE)
+48  public ResponseEntity<Map<String, Object>> generateBatch(@Valid @RequestBody TbAsciiBatchRequestDto 
+requestNew) {
+49  if (requestNew == null || requestNew.getPayload() == null) {
+50  return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+51  }
+Sink Details
+Sink: org.slf4j.Logger.error()
+Enclosing Method: generateFiles()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:157
+Taint Flags: WEB, XSS
+154  job.onWithdrawFromQueue(() -> submissionService.remove((Runnable) queued));
+155  return new SingletonMap<>(ReportStatus.QUEUED, String.format("Batch of total:%d reports submitted!", totalReports));
+156  } catch (DateTimeParseException ex) {
+157  log.error("Invalid TB ASCII date. date={}", payload.getBalanceDate(), ex);
+158  job.fail("Invalid Date");
+159  return new SingletonMap<>(ReportStatus.FAILED, "Invalid Date Provided!");
+160  } catch (RejectedExecutionException ex) {
 
-      try {
-        const response = await authClient.post(
-          `${resolveConfig("/LS") || ""}/auth/refresh-token`,
-          {},
-        );
 
-        let { accessToken, payloadEncryptionKey: newPayloadKey } =
-          response?.data?.data || {};
+Log Forging Low
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+184 (Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: generateBatch(0)
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.generateB
+atch
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:48
+URL: null
+45  private TbJobService tbJobService;
+46 
+47  @PostMapping(value="/generate",produces=MediaType.APPLICATION_JSON_VALUE)
+48  public ResponseEntity<Map<String, Object>> generateBatch(@Valid @RequestBody TbAsciiBatchRequestDto 
+requestNew) {
+49  if (requestNew == null || requestNew.getPayload() == null) {
+50  return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+51  }
+Sink Details
+Sink: org.slf4j.Logger.info()
+Enclosing Method: runJob()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:184
+Taint Flags: PRIMARY_KEY, WEB, XSS
+181 
+182  private void runJob(TbJob job, TbAsciiBatchRequestPayload payload, LocalDate date, EnumSet<TbAsciiGenerationArtifact> artifacts) {
+183  if (!job.markStarted()) {
+184  log.info("TB ASCII job skipped because it is no longer queued. trackingRunId={}, state={}", job.jobId(), job.state());
+185  return;
+186  }
+187  long startNanos = System.nanoTime();
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+202 (Log Forging) Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: generateBatch(0)
 
-        // Fallback to check headers in case the backend sends the new key there
-        if (!newPayloadKey) {
-          newPayloadKey = response.headers["x-payload-key"];
-        }
+Log Forging Low
+URL: null
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+202 (Log Forging) Low
+From: com.tcs.fincore.AsciiGenerationService.controller.TbAsciiController.generateB
+atch
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/TbAsciiContro
+ller.java:48
+URL: null
+45  private TbJobService tbJobService;
+46 
+47  @PostMapping(value="/generate",produces=MediaType.APPLICATION_JSON_VALUE)
+48  public ResponseEntity<Map<String, Object>> generateBatch(@Valid @RequestBody TbAsciiBatchRequestDto 
+requestNew) {
+49  if (requestNew == null || requestNew.getPayload() == null) {
+50  return ResponseEntity.badRequest().body(Map.of("error", "Request payload is missing"));
+51  }
+Sink Details
+Sink: org.slf4j.Logger.info()
+Enclosing Method: runJob()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:202
+Taint Flags: PRIMARY_KEY, WEB, XSS
+199  }
+200  }
+201  } catch (JobCancelledException ex) {
+202  log.info("TB ASCII job cancelled. trackingRunId={}, reason={}", job.jobId(), ex.getMessage());
+203  } catch (RuntimeException ex) {
+204  log.error("TB ASCII job failed unexpectedly. trackingRunId={}", job.jobId(), ex);
+205  unexpected = ex;
 
-        if (accessToken) {
-          // If the backend doesn't rotate the key on refresh, fallback to the existing one in state
-          const activeKey =
-            newPayloadKey || store.getState()?.auth?.payloadEncryptionKey;
 
-          if (!activeKey) {
-            throw new Error("Missing decryption key for refreshed token.");
-          }
+SQL Injection
+SCA
+1
+1
+WebInspect
+0
+0
+SecurityScope
+Total
+0
+0
+1
+1
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+448 (SQL Injection)
+Low
+Issue Details
+Kingdom: Input Validation and Representation
+Scan Engine: SCA (Semantic)
+SQL Injection
+Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+448 (SQL Injection)
+Low
+Sink Details
+Sink: execute()
+Enclosing Method: restoreSessionState()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:448
+Taint Flags: 
+445  };
+446  for (int attempt = 1; attempt <= 2; attempt++) {
+447  boolean clean = true;
+448  try (Statement statement = conn.createStatement()) {
+449  for (String sql : steps) {
+450  try {
+451  statement.execute(sql);
 
-          // Convert Base64 key and decrypt the new JWE token
-          const secretKey = Uint8Array.from(atob(activeKey), (c) =>
-            c.charCodeAt(0),
-          );
-          const { payload: user } = await jwtDecrypt(accessToken, secretKey);
+System Information Leak: Internal Low
+Package: com.tcs.fincore.AsciiGenerationService.controller
+src/main/java/com/tcs/fincore/AsciiGenerationService/controller/AsciiController.java, line 
+50 (System Information Leak: Internal) Low
+Issue Details
+Kingdom: Encapsulation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: Read ex
+From: com.tcs.fincore.AsciiGenerationService.controller.AsciiController.generate
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/AsciiControll
+er.java:50
+47  String status = service.initiateBatch(id, request.getReportDate());
+48  return ResponseEntity.accepted().body("Success: " + status);
+49  } catch (ConfigNotFoundException ex) {
+50  log.warn("ASCII configuration not found", ex);
+51  return ResponseEntity.badRequest().body("Error: Configuration not found");
+52  } catch (BatchInitiationException ex) {
+53  log.error("ASCII batch initiation failed", ex);
+Sink Details
+Sink: org.slf4j.Logger.warn()
+Enclosing Method: generate()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/controller/AsciiController.java:50
+Taint Flags: EXCEPTIONINFO, SYSTEMINFO
+47  String status = service.initiateBatch(id, request.getReportDate());
+48  return ResponseEntity.accepted().body("Success: " + status);
+49  } catch (ConfigNotFoundException ex) {
+50  log.warn("ASCII configuration not found", ex);
+51  return ResponseEntity.badRequest().body("Error: Configuration not found");
+52  } catch (BatchInitiationException ex) {
+53  log.error("ASCII batch initiation failed", ex);
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/HdfsService.java, line 43 
+(System Information Leak: Internal) Low
+Issue Details
 
-          // 1. Update Redux
-          store.dispatch(
-            tokenRefreshed({
-              token: accessToken,
-              user,
-              payloadEncryptionKey: activeKey,
-            }),
-          );
+System Information Leak: Internal Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/HdfsService.java, line 43 
+(System Information Leak: Internal) Low
+Kingdom: Encapsulation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: Read e
+From: com.tcs.fincore.AsciiGenerationService.service.HdfsService.init
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/HdfsService.java
+:43
+40 
+41  }
+42  catch(Exception e){
+43  log.error("HDFS connection failed",e);
+44  }
+45  }
+46 
+Sink Details
+Sink: org.slf4j.Logger.error()
+Enclosing Method: init()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/HdfsService.java:43
+Taint Flags: EXCEPTIONINFO, SYSTEMINFO
+40 
+41  }
+42  catch(Exception e){
+43  log.error("HDFS connection failed",e);
+44  }
+45  }
+46 
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+332 (System Information Leak: Internal) Low
+Issue Details
+Kingdom: Encapsulation
+Scan Engine: SCA (Data Flow)
+Source Details
+Source: Read ex
+From: com.tcs.fincore.AsciiGenerationService.service.TbAsciiService.awaitInFlight
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:332
 
-          api.defaults.headers.common.Authorization = `Bearer ${accessToken}`;
+System Information Leak: Internal Low
+Package: com.tcs.fincore.AsciiGenerationService.service
+src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java, line 
+332 (System Information Leak: Internal) Low
+329  }
+330 
+331  private void awaitInFlight(List<CompletableFuture<?>> inFlight) {
+332  try {
+333  CompletableFuture.allOf(inFlight.toArray(new CompletableFuture[0])).join();
+334  } catch (CompletionException ex) {
+335  log.error("Waiting for TB ASCII batches failed", ex); // each batch records its own failure
+Sink Details
+Sink: org.slf4j.Logger.error()
+Enclosing Method: awaitInFlight()
+File: src/main/java/com/tcs/fincore/AsciiGenerationService/service/TbAsciiService.java:332
+Taint Flags: EXCEPTIONINFO, SYSTEMINFO
+329  }
+330 
+331  private void awaitInFlight(List<CompletableFuture<?>> inFlight) {
+332  try {
+333  CompletableFuture.allOf(inFlight.toArray(new CompletableFuture[0])).join();
+334  } catch (CompletionException ex) {
+335  log.error("Waiting for TB ASCII batches failed", ex); // each batch records its own failure
 
-          // 2. Process Queue
-          processQueue(null, accessToken);
 
-          // 3. Retry Original Request
-          originalRequest.headers["Authorization"] = "Bearer " + accessToken;
-          return api(originalRequest);
-        } else {
-          throw new Error("No access token returned");
-        }
-      } catch (refreshError) {
-        processQueue(refreshError, null);
-        store.dispatch(logoutSuccess());
-        window.dispatchEvent(
-          new CustomEvent("auth:session-expired", {
-            detail: { reason: "SESSION_EXPIRED" },
-          }),
-        );
-        return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
-      }
-    }
-
-    // SCENARIO 3: Rate Limiting / Too Many Requests (429)
-    if (status === 429) {
-      const retryHeader =
-        error.response?.headers?.["retry-after"] ||
-        error.response?.headers?.["x-retry-time"];
-
-      const seconds = Number(retryHeader);
-      let waitTimeText = "a few minutes";
-
-      if (!Number.isNaN(seconds) && seconds > 0) {
-        if (seconds < 60) {
-          waitTimeText = `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
-        } else {
-          const minutes = Math.ceil(seconds / 60);
-          waitTimeText = `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
-        }
-      }
-      const errorMessage =
-        error?.response?.data?.message ||
-        `Please wait for ${waitTimeText} before trying again.`;
-      const rateLimitMsg = `You have made too many attempts. ${errorMessage}`;
-
-      window.dispatchEvent(
-        new CustomEvent("api:rate-limit", {
-          detail: { message: rateLimitMsg, retryAfter: seconds || null },
-        }),
-      );
-
-      return Promise.reject(error);
-    }
-
-    return Promise.reject(error);
-  },
-);
-
-export default api;
