@@ -1,214 +1,245 @@
-Access Control: Database
-High
-Package: com.tcs.fincore.CommonRequestService.service.strategy
-src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/
-ReportTemplateConfigStrategy.java, line 211 (Access Control: Database)
-High
-Issue Details
-Kingdom: Security Features
-Scan Engine: SCA (Data Flow)
+package com.tcs.fincore.CommonRequestService.service.strategy;
 
-Access Control: Database High
-Package: com.tcs.fincore.CommonRequestService.service.strategy
-src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/
-ReportTemplateConfigStrategy.java, line 211 (Access Control: Database) High
-Source Details
-Source: com.tcs.fincore.CommonRequestService.repository.ReportTemplateVariantReposi
-tory.findByTemplateId()
-From: com.tcs.fincore.CommonRequestService.service.strategy.ReportTemplateConfigStr
-ategy.deleteVariants
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/ReportTem
-plateConfigStrategy.java:205
-202  }
-203  String templateId = requireNonBlank(template.getTemplateId(), "templateId");
-204 
-205  List<ReportTemplateVariant> variants = reportTemplateVariantRepository.findByTemplateId(templateId);
-206  for (ReportTemplateVariant variant : variants) {
-207  Long variantId = variant.getVariantId();
-208  if (variantId == null || variantId <= 0) {
-Sink Details
-Sink: com.tcs.fincore.CommonRequestService.repository.ReportTemplateVariantParamDefRepository.deleteByVariantId()
-Enclosing Method: deleteVariants()
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/ReportTemplateConfigStrategy.java:211
-Taint Flags: NUMBER, PRIMARY_KEY
-208  if (variantId == null || variantId <= 0) {
-209  continue;
-210  }
-211  reportTemplateVariantParamDefRepository.deleteByVariantId(variantId);
-212  reportTemplateFilterRuleRepository.deleteByVariantId(variantId);
-213  reportTemplateVariantRepository.delete(variant);
-214  }
-src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/
-ReportTemplateConfigStrategy.java, line 212 (Access Control: Database) High
-Issue Details
-Kingdom: Security Features
-Scan Engine: SCA (Data Flow)
-Source Details
-Source: com.tcs.fincore.CommonRequestService.repository.ReportTemplateVariantReposi
-tory.findByTemplateId()
-From: com.tcs.fincore.CommonRequestService.service.strategy.ReportTemplateConfigStr
-ategy.deleteVariants
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/ReportTem
-plateConfigStrategy.java:205
+import java.time.LocalDateTime;
+import java.util.*;
 
-Access Control: Database High
-Package: com.tcs.fincore.CommonRequestService.service.strategy
-src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/
-ReportTemplateConfigStrategy.java, line 212 (Access Control: Database) High
-202  }
-203  String templateId = requireNonBlank(template.getTemplateId(), "templateId");
-204 
-205  List<ReportTemplateVariant> variants = reportTemplateVariantRepository.findByTemplateId(templateId);
-206  for (ReportTemplateVariant variant : variants) {
-207  Long variantId = variant.getVariantId();
-208  if (variantId == null || variantId <= 0) {
-Sink Details
-Sink: com.tcs.fincore.CommonRequestService.repository.ReportTemplateFilterRuleRepository.deleteByVariantId()
-Enclosing Method: deleteVariants()
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/ReportTemplateConfigStrategy.java:212
-Taint Flags: NUMBER, PRIMARY_KEY
-209  continue;
-210  }
-211  reportTemplateVariantParamDefRepository.deleteByVariantId(variantId);
-212  reportTemplateFilterRuleRepository.deleteByVariantId(variantId);
-213  reportTemplateVariantRepository.delete(variant);
-214  }
-215  }
-src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/
-ReportTemplateConfigStrategy.java, line 205 (Access Control: Database) High
-Issue Details
-Kingdom: Security Features
-Scan Engine: SCA (Data Flow)
-Source Details
-Source: org.springframework.data.repository.CrudRepository.findById()
-From: com.tcs.fincore.CommonRequestService.service.strategy.ReportTemplateConfigStr
-ategy.handleUpdate
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/ReportTem
-plateConfigStrategy.java:101
-98 
-99  String targetId = requireNonBlank(request.getTargetId(), "TargetId required for UPDATE");
-100 
-101  ReportTemplate template = reportTemplateRepository.findById(targetId)
-102  .orElseThrow(() -> new ResourceNotFoundException("Template not found"));
-103 
-104  ReportTemplateDto payload = objectMapper.readValue(request.getPayload(), ReportTemplateDto.class);
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import com.tcs.fincore.CommonRequestService.dto.*;
+import com.tcs.fincore.CommonRequestService.exception.ResourceNotFoundException;
+import com.tcs.fincore.CommonRequestService.model.*;
+import com.tcs.fincore.CommonRequestService.model.enums.RequestType;
+import com.tcs.fincore.CommonRequestService.repository.*;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
-Access Control: Database High
-Package: com.tcs.fincore.CommonRequestService.service.strategy
-src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/
-ReportTemplateConfigStrategy.java, line 205 (Access Control: Database) High
-Sink Details
-Sink: com.tcs.fincore.CommonRequestService.repository.ReportTemplateVariantRepository.findByTemplateId()
-Enclosing Method: deleteVariants()
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/strategy/ReportTemplateConfigStrategy.java:205
-Taint Flags: PRIMARY_KEY, XSS
-202  }
-203  String templateId = requireNonBlank(template.getTemplateId(), "templateId");
-204 
-205  List<ReportTemplateVariant> variants = reportTemplateVariantRepository.findByTemplateId(templateId);
-206  for (ReportTemplateVariant variant : variants) {
-207  Long variantId = variant.getVariantId();
-208  if (variantId == null || variantId <= 0) {
-URL: null
-src/main/java/com/tcs/fincore/CommonRequestService/service/RequestServiceImpl.java, 
-line 70 (Access Control: Database) High
-Issue Details
-Kingdom: Security Features
-Scan Engine: SCA (Data Flow)
-Source Details
-Source: createRequest(0)
-From: com.tcs.fincore.CommonRequestService.controller.RequestController.createReque
-st
-File: src/main/java/com/tcs/fincore/CommonRequestService/controller/RequestControll
-er.java:64
-URL: null
-61  @PostMapping("/create-request")
-62  @ResponseStatus(HttpStatus.CREATED)
-63  public CommonReq createRequest(
-64  @Valid @RequestBody CreateRequestDto createRequestDto,
-65  @RequestHeader("Authorization") String token
-66  ) throws JacksonException {
-67  String userId = jwtUtil.getUserIdFromToken(token);
-Sink Details
-Sink: com.tcs.fincore.CommonRequestService.repository.CommonRequestRepository.findByTargetIdAndReqStatus()
-Enclosing Method: createRequest()
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/RequestServiceImpl.java:70
-Taint Flags: PRIMARY_KEY, WEB, XSS
+@Component
+@RequiredArgsConstructor
+@Slf4j
+public class ReportTemplateConfigStrategy implements RequestTypeStrategy {
 
-Access Control: Database High
-URL: null
-src/main/java/com/tcs/fincore/CommonRequestService/service/RequestServiceImpl.java, 
-line 70 (Access Control: Database) High
-67  log.info("Determined targetId for new request as: {}", normalizedTargetId);
-68 
-69  List<CommonReq> existingRequests = commonRequestRepository.findByTargetIdAndReqStatus(
-70  normalizedTargetId, RequestStatus.PENDING);
-71 
-72  if (!existingRequests.isEmpty()) {
-73  log.warn("Attempted to create a duplicate request for targetId {} which already has a {} request.",
-src/main/java/com/tcs/fincore/CommonRequestService/service/RequestServiceImpl.java, 
-line 140 (Access Control: Database) High
-Issue Details
-Kingdom: Security Features
-Scan Engine: SCA (Data Flow)
-Source Details
-Source: updateRequestStatus(1)
-From: com.tcs.fincore.CommonRequestService.controller.RequestController.updateReque
-stStatus
-File: src/main/java/com/tcs/fincore/CommonRequestService/controller/RequestControll
-er.java:105
-URL: null
-102  @PatchMapping("/update-request")
-103  public CommonReq updateRequestStatus(
-104  @RequestHeader("Authorization") String token,
-105  @Valid @RequestBody ProcessRequestDto processRequestDto
-106  ) throws JacksonException {
-107  String executorId = jwtUtil.getUserIdFromToken(token);
-108  return requestService.updateRequestStatus(processRequestDto, executorId).get();
-Sink Details
-Sink: org.springframework.data.repository.CrudRepository.findById()
-Enclosing Method: updateRequestStatus()
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/RequestServiceImpl.java:140
-Taint Flags: NUMBER, PRIMARY_KEY, WEB
-137 
-138  requireAuthenticatedChecker();
-139 
-140  CommonReq request = commonRequestRepository.findById(requestId)
-141  .orElseThrow(() -> new ResourceNotFoundException("Request with ID " + requestId + " not found."));
-142 
-143  if (actorId.equals(request.getCreatorId())) {
+    private final ObjectMapper objectMapper;
+    private final ReportTemplateRepository reportTemplateRepository;
+    private final ReportTemplateVariantRepository reportTemplateVariantRepository;
+    private final ReportTemplateVariantParamDefRepository reportTemplateVariantParamDefRepository;
+    private final ReportTemplateFilterRuleRepository reportTemplateFilterRuleRepository;
 
-Access Control: Database High
-URL: null
-src/main/java/com/tcs/fincore/CommonRequestService/service/RequestServiceImpl.java, 
-line 196 (Access Control: Database) High
-Issue Details
-Kingdom: Security Features
-Scan Engine: SCA (Data Flow)
-Source Details
-Source: cancelRequest(1)
-From: com.tcs.fincore.CommonRequestService.controller.RequestController.cancelReque
-st
-File: src/main/java/com/tcs/fincore/CommonRequestService/controller/RequestControll
-er.java:114
-URL: null
-111  @PatchMapping("/cancel-request")
-112  public CommonReq cancelRequest(
-113  @RequestHeader("Authorization") String token,
-114  @Valid @RequestBody CancelRequestDto cancelRequestDto
-115  ) {
-116  String userId = jwtUtil.getUserIdFromToken(token);
-117  log.info("Received cancellation request for request ID: {} from user: {}", cancelRequestDto.getRequestId(), 
-userId);
-Sink Details
-Sink: org.springframework.data.repository.CrudRepository.findById()
-Enclosing Method: cancelRequest()
-File: src/main/java/com/tcs/fincore/CommonRequestService/service/RequestServiceImpl.java:196
-Taint Flags: NUMBER, PRIMARY_KEY, WEB
-193  Long requestId = requirePositiveId(dto.getRequestId(), "requestId");
-194  String actorId = requireNonBlank(userId, "userId");
-195 
-196  CommonReq request = commonRequestRepository.findById(requestId)
-197  .orElseThrow(() -> new ResourceNotFoundException("Request with ID " + requestId + " not found."));
-198 
-199  if (!actorId.equals(request.getCreatorId()) && !hasAdminAuthority()) {
+    @Override
+    public RequestType getRequestType() {
+        return RequestType.REPORT_TEMPLATE_CONFIG;
+    }
+
+    @Override
+    @Transactional
+    public void processApproval(CommonReq request) throws JacksonException {
+        Objects.requireNonNull(request, "Request is required");
+        switch (request.getChangeType()) {
+            case ADD -> handleCreate(request);
+            case UPDATE -> handleUpdate(request);
+            case DELETE -> handleDelete(request);
+            default ->
+                    throw new UnsupportedOperationException("Change type " + request.getChangeType() + " not supported");
+        }
+    }
+
+    private void handleCreate(CommonReq request) throws JacksonException {
+        authorizeConfigMutation(request);
+
+        ReportTemplateDto payload = objectMapper.readValue(request.getPayload(), ReportTemplateDto.class);
+
+        ReportTemplateDto.TemplateMeta meta = payload.getTemplate();
+        String reportId = Objects.toString(meta.getReportMeta().get("reportId"), "").trim();
+        if (reportId.isEmpty()) {
+            throw new IllegalArgumentException("reportId is required");
+        }
+        int incomingVersion = Integer.parseInt(meta.getTemplateMeta().getVersion());
+
+        LocalDateTime now = LocalDateTime.now();
+        String templateJson = serialize(meta);
+
+        Optional<ReportTemplate> activeOpt = reportTemplateRepository.findFirstByReportIdAndStatus(reportId, "ACTIVE");
+
+        if (activeOpt.isPresent() && incomingVersion == activeOpt.get().getVersionNo()) {
+            throw new IllegalStateException("Active version already exists for reportId " + reportId);
+        }
+
+        if (activeOpt.isPresent()) {
+            ReportTemplate old = activeOpt.get();
+            old.setStatus("INACTIVE");
+            old.setUpdatedAt(now);
+            old.setUpdatedBy(request.getExecutorId());
+            reportTemplateRepository.save(old);
+        }
+
+        ReportTemplate template = new ReportTemplate();
+        template.setReportId(reportId);
+        template.setTemplateName(Objects.toString(meta.getReportMeta().get("reportName"), ""));
+        template.setDescription(meta.getTemplateMeta().getDescription());
+        template.setVersionNo(incomingVersion);
+        template.setStatus("ACTIVE");
+        template.setTemplateJson(templateJson);
+        template.setCreatedAt(now);
+        template.setCreatedBy(request.getCreatorId());
+        template.setUpdatedAt(now);
+        template.setUpdatedBy(request.getExecutorId());
+
+        ReportTemplate savedTemplate = reportTemplateRepository.save(template);
+
+        saveVariants(payload, savedTemplate, request, now);
+    }
+
+    private void handleUpdate(CommonReq request) throws JacksonException {
+        authorizeConfigMutation(request);
+
+        String targetId = requireNonBlank(request.getTargetId(), "TargetId required for UPDATE");
+
+        ReportTemplate template = reportTemplateRepository.findById(targetId)
+                .orElseThrow(() -> new ResourceNotFoundException("Template not found"));
+
+        ReportTemplateDto payload = objectMapper.readValue(request.getPayload(), ReportTemplateDto.class);
+
+        ReportTemplateDto.TemplateMeta meta = payload.getTemplate();
+        int incomingVersion = Integer.parseInt(meta.getTemplateMeta().getVersion());
+
+        if (incomingVersion != template.getVersionNo()) {
+            throw new IllegalStateException("Version change not allowed in UPDATE. Use CREATE for new version.");
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+
+        template.setReportId(Objects.toString(meta.getReportMeta().get("reportId"), template.getReportId()));
+        template.setTemplateName(Objects.toString(meta.getReportMeta().get("reportName"), template.getTemplateName()));
+        template.setDescription(meta.getTemplateMeta().getDescription());
+        template.setTemplateJson(serialize(meta));
+        template.setUpdatedAt(now);
+        template.setUpdatedBy(request.getExecutorId());
+
+        ReportTemplate savedTemplate = reportTemplateRepository.save(template);
+
+        deleteVariants(savedTemplate);
+        saveVariants(payload, savedTemplate, request, now);
+    }
+
+    private void handleDelete(CommonReq request) {
+        authorizeConfigMutation(request);
+
+        String targetId = requireNonBlank(request.getTargetId(), "TargetId required for DELETE");
+
+        ReportTemplate template = reportTemplateRepository.findById(targetId)
+                .orElseThrow(() -> new ResourceNotFoundException("Template not found"));
+
+        template.setStatus("INACTIVE");
+        template.setUpdatedAt(LocalDateTime.now());
+        template.setUpdatedBy(request.getExecutorId());
+
+        reportTemplateRepository.save(template);
+    }
+
+    private void saveVariants(ReportTemplateDto payload, ReportTemplate template, CommonReq request, LocalDateTime now) {
+        String templateId = requireNonBlank(template.getTemplateId(), "templateId");
+
+        for (ReportTemplateVariantDto dto : payload.getVariants()) {
+            ReportTemplateVariant variant = new ReportTemplateVariant();
+            variant.setTemplateId(templateId);
+            variant.setVariantCode(dto.getVariantCode());
+            variant.setVariantName(dto.getVariantName());
+            variant.setDescription(dto.getDescription());
+            variant.setStatus(dto.getStatus());
+            variant.setCreatedAt(now);
+            variant.setCreatedBy(request.getCreatorId());
+            variant.setUpdatedAt(now);
+            variant.setUpdatedBy(request.getExecutorId());
+
+            ReportTemplateVariant savedVariant = reportTemplateVariantRepository.save(variant);
+
+            Long variantId = savedVariant.getVariantId();
+            if (variantId == null) {
+                continue;
+            }
+
+            if (dto.getParams() != null) {
+                for (ReportTemplateVariantParamDto p : dto.getParams()) {
+                    reportTemplateVariantParamDefRepository.save(
+                            ReportTemplateVariantParamDef.builder()
+                                    .variantId(variantId)
+                                    .paramName(p.getParamName())
+                                    .label(p.getLabel())
+                                    .paramType(p.getParamType())
+                                    .required(p.isRequired() ? "Y" : "N")
+                                    .multiVal(p.isMultiValued() ? "Y" : "N")
+                                    .uiHint(p.getUiHint())
+                                    .validation(p.getValidation())
+                                    .createdAt(now)
+                                    .build());
+                }
+            }
+
+            if (dto.getFilterRules() != null) {
+                for (ReportTemplateFilterRuleDto r : dto.getFilterRules()) {
+                    reportTemplateFilterRuleRepository.save(
+                            ReportTemplateFilterRule.builder()
+                                    .variantId(variantId)
+                                    .dbColumn(r.getDbColumn())
+                                    .operator(r.getOperator())
+                                    .paramName(r.getParamName())
+                                    .scopeType(r.getScopeType())
+                                    .scopeValue(r.getScopeValue())
+                                    .createdAt(now)
+                                    .build());
+                }
+            }
+        }
+    }
+
+    private void deleteVariants(ReportTemplate template) {
+        if (template == null) {
+            throw new IllegalArgumentException("Template is required to delete variants");
+        }
+        String templateId = requireNonBlank(template.getTemplateId(), "templateId");
+
+        List<ReportTemplateVariant> variants = reportTemplateVariantRepository.findByTemplateId(templateId);
+        for (ReportTemplateVariant variant : variants) {
+            Long variantId = variant.getVariantId();
+            if (variantId == null || variantId <= 0) {
+                continue;
+            }
+            reportTemplateVariantParamDefRepository.deleteByVariantId(variantId);
+            reportTemplateFilterRuleRepository.deleteByVariantId(variantId);
+            reportTemplateVariantRepository.delete(variant);
+        }
+    }
+
+    private void authorizeConfigMutation(CommonReq request) {
+        String executorId = request.getExecutorId();
+        if (executorId == null || executorId.isBlank()) {
+            throw new AccessDeniedException("Executor identity is required for report template changes");
+        }
+        if (executorId.equals(request.getCreatorId())) {
+            throw new AccessDeniedException("Creator cannot approve or execute own report template request");
+        }
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) {
+            throw new AccessDeniedException("Unauthenticated request");
+        }
+    }
+
+    private String requireNonBlank(String value, String message) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(message);
+        }
+        return value.trim();
+    }
+
+    private String serialize(Object obj) {
+        try {
+            return objectMapper.writeValueAsString(obj);
+        } catch (JacksonException e) {
+            throw new IllegalArgumentException("Failed to serialize object to JSON", e);
+        }
+    }
+}
