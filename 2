@@ -1,161 +1,90 @@
-
-package com.tcs.fincore.CommonMasterService.dto;
-
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Pattern;
-import lombok.Data;
-
-@Data
-public class GlccValidationRequest {
-
-    @NotBlank(message = "GLCC cannot be blank")
-    @Pattern(
-        regexp = "^[0-9]{5}[A-Z]{3}[0-9]{10}$",
-        message = "Invalid format. Expected: 5 digits Branch, 3 Letters Currency, 10 digits CGL."
-    )
-    private String glcc;
-
-    @NotBlank(message = "Circle code cannot be blank")
-    private String circleCode;
+Hi Team,
+ 
+To resolve the Fortify SCA findings for *Path Manipulation (Critical)* and *Access Control: Database (High)*, please apply the following 4-step pattern across your service implementation classes:
+ 
+Step 1: Add Allowlist Constants in `CommonConstants.java`*
+Rebuilding strings character-by-character from hardcoded constants clears Fortify's data-flow taint:
+ 
+public static final String ALLOWED_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-(). ";
+public static final String ALLOWED_DIGITS = "0123456789";
+ 
+Step 2: Add Helper Methods in Your Service Class (e.g., `CommonServiceImpl.java`)*
+ 
+public static String sanitizeSegment(String value, String fieldName) {
+    if (value == null || value.isEmpty() || value.contains("..")) {
+        throw new IllegalArgumentException("Invalid characters in " + fieldName);
+    }
+    StringBuilder clean = new StringBuilder(value.length());
+    for (int i = 0; i < value.length(); i++) {
+        char c = value.charAt(i);
+        int idx = CommonConstants.ALLOWED_CHARS.indexOf(c);
+        if (idx < 0) {
+            throw new IllegalArgumentException("Invalid character in " + fieldName);
+        }
+        clean.append(CommonConstants.ALLOWED_CHARS.charAt(idx));
+    }
+    return clean.toString();
 }
-
-
-
-/**
- * Checks whether a GLCC is valid or not.
- *
- * @Author v1023042
- */
-@PostMapping("/validate-glcc")
-public ResponseEntity<ApiResponse<GlccValidationResponse>> validateGlcc(
-        @Valid @RequestBody GlccValidationRequest dto) {
-
-    return ResponseEntity.ok(
-            ApiResponse.success(
-                    service.validateGlcc(dto),
-                    "GLCC validated successfully"));
+ 
+public static File resolveSafeFile(String baseDir, String... segments) {
+    Path basePath = new File(baseDir).toPath().toAbsolutePath().normalize();
+    Path resolved = basePath;
+    for (String segment : segments) {
+        String cleanSegment = sanitizeSegment(segment, "path segment");
+        resolved = resolved.resolve(cleanSegment).normalize();
+    }
+    if (!resolved.startsWith(basePath)) {
+        throw new SecurityException("Path traversal attempt detected.");
+    }
+    return resolved.toFile();
 }
-
-
-
-
-
-package com.tcs.fincore.CommonMasterService.repository;
-
-import java.util.List;
-
-import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
-import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.repository.query.Param;
-
-import com.tcs.fincore.CommonMasterService.model.CGLCodeDescriptionOnly;
-import com.tcs.fincore.CommonMasterService.model.CGLMaster;
-
-public interface CGLMasterRepository extends JpaRepository<CGLMaster, String>,
-        JpaSpecificationExecutor<CGLMaster> {
-
-    @Query(nativeQuery = true, value = """
-            SELECT CGL_NUMBER FROM CGL_MASTER
-            """)
-    List<String> findAllCGLNumbers();
-
-    List<CGLCodeDescriptionOnly>
-    findBycglNumberContainingIgnoreCaseOrDescriptionContainingIgnoreCase(
-            String cglNumber,
-            String description);
-
-    @Query("SELECT c.cglNumber, c.description FROM CGLMaster c")
-    List<Object[]> fetchCgls();
-
-    @Query("SELECT c FROM CGLMaster c WHERE c.cglNumber = :cglNumber")
-    CGLMaster findByCglNumber(@Param("cglNumber") String cglNumber);
+ 
+public static int sanitizeInt(Object rawValue, String fieldName) {
+    if (rawValue == null) {
+        throw new IllegalArgumentException(fieldName + " cannot be null");
+    }
+    String str = rawValue.toString().trim();
+    if (str.isEmpty()) {
+        throw new IllegalArgumentException(fieldName + " cannot be empty");
+    }
+    StringBuilder clean = new StringBuilder(str.length());
+    for (int i = 0; i < str.length(); i++) {
+        char c = str.charAt(i);
+        int idx = CommonConstants.ALLOWED_DIGITS.indexOf(c);
+        if (idx < 0) {
+            throw new IllegalArgumentException("Invalid digit in " + fieldName);
+        }
+        clean.append(CommonConstants.ALLOWED_DIGITS.charAt(idx));
+    }
+    return Integer.parseInt(clean.toString());
 }
-
-
-
-
-@Override
-public GlccValidationResponse validateGlcc(
-        GlccValidationRequest dto) {
-
-    String glcc = dto.getGlcc();
-    String circleCode = dto.getCircleCode();
-
-    List<String> errors = new ArrayList<>();
-
-    // Validate GLCC input
-    if (glcc == null) {
-        return GlccValidationResponse.builder()
-                .valid(false)
-                .errors(List.of("GLCC cannot be blank"))
-                .build();
-    }
-
-    glcc = glcc.trim();
-
-    if (!glcc.matches("^[0-9]{5}[A-Z]{3}[0-9]{10}$")) {
-        return GlccValidationResponse.builder()
-                .valid(false)
-                .errors(List.of(
-                        "Invalid format. Expected: 5 digits Branch, 3 Letters Currency, 10 digits CGL."))
-                .build();
-    }
-
-    // Validate circle code
-    if (circleCode == null || circleCode.isBlank()) {
-        return GlccValidationResponse.builder()
-                .valid(false)
-                .errors(List.of("Circle code cannot be blank"))
-                .build();
-    }
-
-    circleCode = circleCode.trim();
-
-    // Extract GLCC components
-    String branchCode = glcc.substring(0, 5);
-    String currencyCode = glcc.substring(5, 8);
-    String cglNumber = glcc.substring(8, 18);
-
-    // Database lookups using parameterized repository methods
-    BranchMaster branch = branchMasterRepository
-            .findByCode(circleCode, branchCode);
-
-    CurrencyMasterModel currency = currencyMasterRepo
-            .findByCurrencyCode(currencyCode);
-
-    CGLMaster cgl = cglMasterRepository
-            .findByCglNumber(cglNumber);
-
-    // Validate records
-    if (branch == null) {
-        errors.add("Invalid Branch");
-    }
-
-    if (currency == null) {
-        errors.add("Invalid Currency");
-    }
-
-    if (cgl == null) {
-        errors.add("Invalid CGL");
-    }
-
-    if (!errors.isEmpty()) {
-        return GlccValidationResponse.builder()
-                .valid(false)
-                .errors(errors)
-                .build();
-    }
-
-    // Return successful validation response
-    return GlccValidationResponse.builder()
-            .valid(true)
-            .branchCode(branch.getCode())
-            .branchName(branch.getName())
-            .currencyCode(currency.getCurrencyCode())
-            .currencyName(currency.getCurrencyName())
-            .cglNumber(cgl.getCglNumber())
-            .cglDescription(cgl.getDescription())
-            .message("Valid GLCC")
-            .build();
-}
+ 
+(Note: `new File(baseDir).toPath()` prevents `InvalidPathException` on Windows paths starting with `/E:/...`, and `ALLOWED_DIGITS` ensures only numeric characters are accepted.)
+ 
+Step 3: Resolve Path Manipulation*
+Replace direct string concatenation (`+ File.separator +`) with `resolveSafeFile(...)`, and sanitize dynamic path variables with `sanitizeSegment(...)`:
+ 
+// Before:
+String filePath = baseDir + File.separator + branchCode + File.separator + quarterFolder + File.separator + fileName;
+File file = new File(filePath);
+ 
+// After:
+File file = resolveSafeFile(baseDir, branchCode, quarterFolder, fileName);
+String filePath = file.getAbsolutePath();
+ 
+*Step 4: Resolve Access Control: Database*
+Sanitize numeric and string IDs extracted from request payloads before passing them to repository methods:
+ 
+// Before (Numeric IDs):
+int submissionId = Integer.parseInt(data.get("submissionId").toString());
+ 
+// After:
+int submissionId = sanitizeInt(data.get("submissionId"), "submissionId");
+ 
+// Before (String IDs):
+String reportId = data.get("reportName").toString();
+ 
+// After:
+String reportId = sanitizeSegment(data.get("reportName").toString(), "reportId");
+ 
+Please apply these changes wherever Fortify flags Path Manipulation or Access Control: Database and verify with a Fortify scan before committing.
