@@ -1,12 +1,39 @@
-package com.tcs.fincore.CommonMasterService.constants;
+@JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
+private List<String> targetRoles;
 
-public class CommonConstants {
-    private CommonConstants() {
+public void setTargetRoles(List<String> targetRoles) {
+
+    if (targetRoles == null) {
+        this.targetRoles = null;
+        return;
     }
 
-    public static final String ALLOWED_CHARS =
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-(). ";
+    if (targetRoles.size() > 50) {
+        throw new IllegalArgumentException("Too many target roles provided");
+    }
 
-    public static final String ALLOWED_DIGITS = "0123456789";
-    
+    List<String> validatedRoles = new ArrayList<>();
+
+    for (String role : targetRoles) {
+
+        if (role == null || role.isBlank()) {
+            throw new IllegalArgumentException("Invalid target role");
+        }
+
+        String trimmedRole = role.trim();
+
+        if (!"ALL".equals(trimmedRole) &&
+                !trimmedRole.matches("^[0-9]{1,10}$")) {
+            throw new IllegalArgumentException("Invalid target role");
+        }
+
+        validatedRoles.add(trimmedRole);
+    }
+
+    if (validatedRoles.contains("ALL") && validatedRoles.size() > 1) {
+        throw new IllegalArgumentException(
+                "ALL cannot be combined with individual roles");
+    }
+
+    this.targetRoles = validatedRoles;
 }
