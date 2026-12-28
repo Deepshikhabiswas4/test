@@ -1,539 +1,658 @@
-import React, { useMemo } from "react";
-import PropTypes from "prop-types";
-import {
-  Box,
-  Card,
-  CardContent,
-  Typography,
-  Container,
-  Stack,
-  useTheme,
-  alpha,
-  styled,
-} from "@mui/material";
-import { motion } from "framer-motion";
-import { ChevronRight as ChevronRightIcon } from "@mui/icons-material";
+import React, { useEffect, useRef, useState, useCallback } from "react";
+import axios from "axios";
+import api from "../../config/axiosConfig";
+import { useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
-import { useSelector } from "react-redux";
-import useNavigateToPage from "../hooks/useNavigateToPage";
-import { getIconComponent } from "../utils/IconUtils";
+import { Box, InputAdornment, IconButton } from "@mui/material";
+import PersonIcon from "@mui/icons-material/Person";
+import LockIcon from "@mui/icons-material/Lock";
+import Visibility from "@mui/icons-material/Visibility";
+import VisibilityOff from "@mui/icons-material/VisibilityOff";
+import JSEncrypt from "jsencrypt";
+import { jwtDecrypt } from "jose"; // <-- Added jose import for JWE
+import LogoImg from "../../assets/Logos/Fincore_transperent.svg";
+import LoginErrorDialog from "./components/LoginErrorDialog";
+import LoginWithOTP from "./components/LoginWithOTP";
+import fTitle from "../../assets/Logos/Fincore_title.png";
+import UpdatePassword from "./components/UpdatePassword";
+import {
+  Root,
+  ContainerInner,
+  Content,
+  LeftCol,
+  RightCol,
+  LogoWrap,
+  BrandSub,
+  BigHeading,
+  SubText,
+  FeatureList,
+  FeatureItem,
+  Bullet,
+  GlassCard,
+  FormTitle,
+  StyledTextField,
+  PrimaryButton,
+  SubHeadingText,
+} from "./components/LoginStyles";
+import { resolveConfig } from "../../config/EnvironmentConfig";
+import Copyright from "../../components/copyright/Copyright";
+import { loginSuccess } from "../../store/slices/authSlice";
+import { setMenus, setSelectedMenuItem } from "../../store/slices/menuSlice";
+import { setTabId } from "../../store/slices/tabSlice";
 
-// Motion Components
+export default function Login() {
+  const [content, setContent] = useState(null);
+  const { publicKey } = useSelector((state) => state.appConfig);
 
-const MotionCard = motion.create(Card);
-const MotionBox = motion.create(Box);
-
-// Framer Motion Variants
-
-const cardMotionVariants = {
-  initial: { scale: 1, y: 0 },
-  hover: {
-    scale: 1.015,
-    y: -3,
-    transition: { duration: 0.2, ease: [0.4, 0, 0.2, 1] },
-  },
-};
-
-/**
- * Creates motion variants for the icon container.
- * We use a function to get access to the theme.
- */
-const getIconMotionVariants = (theme) => ({
-  initial: {
-    rotate: 0,
-    scale: 1,
-    backgroundColor: alpha(theme.palette.background.paper, 0.1),
-    boxShadow: `0 0 0px ${alpha(theme.palette.primary.main, 0)}`,
-  },
-  hover: {
-    rotate: 0,
-    scale: 1.15,
-    backgroundColor: alpha(theme.palette.background.paper, 0.18),
-    boxShadow: `0 0 ${theme.spacing(2.5)} ${alpha(
-      theme.palette.primary.main,
-      0.3,
-    )}`,
-    transition: {
-      scale: { type: "spring", stiffness: 260, damping: 12 },
-      // Use a standard ease transition for background and shadow
-      default: { duration: 0.2, ease: "easeInOut" },
-    },
-  },
-});
-
-const getChevronMotionVariants = (theme) => ({
-  initial: { x: 0, opacity: 0.7 },
-  hover: {
-    x: theme.spacing(0.75),
-    opacity: 1,
-    transition: { duration: 0.25, ease: "easeOut" },
-  },
-});
-
-const containerVariants = {
-  hidden: { opacity: 0 },
-  visible: {
-    opacity: 1,
-    transition: {
-      staggerChildren: 0.08,
-    },
-  },
-};
-
-const itemVariants = {
-  hidden: { opacity: 0, y: 20 },
-  visible: {
-    opacity: 1,
-    y: 0,
-    transition: { duration: 0.4, ease: [0.4, 0, 0.2, 1] },
-  },
-};
-
-/**
- * Submenu Selection Main Component
- * * @author v1018404
- */
-
-const SubmenuSelectionPage = () => {
-  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
-  const { navigateToPage } = useNavigateToPage();
+  const dispatch = useDispatch();
   const navigate = useNavigate();
-  const theme = useTheme();
+  const menus = useSelector((state) => state.menus.menus);
 
-  if (!selectedMenuItem) {
-    navigate("/");
-  }
+  const [userId, setUserId] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
 
-  const submenuOptions = useMemo(
-    () => selectedMenuItem?.children || [],
-    [selectedMenuItem],
-  );
+  const [error, setError] = useState("");
+  const [passwordError, setPasswordError] = useState("");
 
-  const iconVariants = useMemo(() => getIconMotionVariants(theme), [theme]);
-  const chevronVariants = useMemo(
-    () => getChevronMotionVariants(theme),
-    [theme],
-  );
-  const hasInnerScroll = submenuOptions.length > 9;
-  const cardCount = submenuOptions.length;
-  const centerCards = cardCount <= 6;
+  const [page, setPage] = useState("HOME"); // HOME | UPDATE | OTP
+  const [showDialog, setShowDialog] = useState(false);
+  const [dialogConfig, setDialogConfig] = useState({
+    heading: "",
+    content: "",
+    type: "", // invalid | error | locked | restricted | rateLimit | denied | warning
+  });
+  const [loading, setLoading] = useState(false);
+  const [userIdDisabled, setUserIdDisabled] = useState(false);
+  const [otpData, setOtpData] = useState(null);
+
+  const userIdInputRef = useRef(null);
+  const passwordInputRef = useRef(null);
+
+  // Load static content JSON
+  useEffect(() => {
+    const loadContent = async () => {
+      try {
+        const res = await axios.get("/loginContent.json");
+        setContent(res.data);
+      } catch (err) {
+        console.error("Failed to load content JSON:", err);
+      }
+    };
+    loadContent();
+  }, []);
+
+  // Focus User ID initially
+  useEffect(() => {
+    let timer;
+    if (page === "HOME" && userIdInputRef.current && !loading) {
+      timer = setTimeout(() => {
+        userIdInputRef.current.focus();
+      }, 100);
+    }
+    return () => clearTimeout(timer);
+  }, [page, loading]);
+
+  // Post-authentication navigation handler
+  useEffect(() => {
+    if (menus?.length > 0 && menus[0]?.route) {
+      const targetRoute = menus[0].hasChildren
+        ? `/choose-option${menus[0].route}`
+        : menus[0].route;
+      navigate(targetRoute, { replace: true });
+    }
+  }, [menus, navigate]);
+
+  const handleDialogClose = useCallback(() => {
+    setShowDialog(false);
+    // setDialogConfig({ heading: null, content: null, type: null });
+  }, []);
+
+  const openLoginErrorDialog = useCallback((heading, content, type) => {
+    setShowDialog(true);
+    setDialogConfig({ heading, content, type });
+  }, []);
+
+  const validateId = (id) => {
+    if (!id) return false;
+    const regex = /^(?:\d{7}|v\d{7}|tcs\d{7}|tcsv\d{7})$/;
+    return regex.test(id.trim().toLowerCase());
+  };
+
+  const handleUserIdChange = (raw) => {
+    if (userIdDisabled) return;
+    const val = (raw || "").replace(/\s+/g, "");
+    const m = val.match(/^([A-Za-z]*)(.*)$/);
+    let prefixCandidate = (m?.[1] || "").toLowerCase();
+    const rest = m?.[2] || "";
+
+    const allowedPrefixList = ["", "t", "tc", "tcs", "tcsv", "v"];
+    if (!allowedPrefixList.some((p) => prefixCandidate.startsWith(p))) {
+      prefixCandidate = "";
+    }
+
+    let digitsPart = rest.replace(/\D/g, "");
+    if (digitsPart.length > 7) digitsPart = digitsPart.slice(0, 7);
+
+    const newVal = prefixCandidate + digitsPart;
+    if (digitsPart.length <= 7) {
+      setUserId(newVal);
+    }
+    if (error) setError("");
+  };
+
+  const handleUserIdPaste = (e) => {
+    e.preventDefault();
+    const paste = (e.clipboardData || window.clipboardData).getData("text");
+    handleUserIdChange(paste);
+  };
+
+  // Unified Login & Validation Execution
+  const handleLogin = async (e) => {
+    if (e) e.preventDefault();
+    if (loading) return; // Prevent double-clicks
+
+    setError("");
+    setPasswordError("");
+
+    if (!validateId(userId)) {
+      setError("Invalid User ID");
+      userIdInputRef.current?.focus();
+      return;
+    }
+
+    if (!password || password.trim().length < 8) {
+      setPasswordError("Password must be at least 8 characters.");
+      passwordInputRef.current?.focus();
+      return;
+    }
+
+    if (!publicKey) {
+      openLoginErrorDialog(
+        "Initialization Error",
+        "Encryption key failed to fetch. Please refresh the page and try again.",
+        "warning",
+      );
+      return;
+    }
+
+    try {
+      setLoading(true);
+      const payloadUserId = userId.trim();
+
+      // Encrypt the password using the fetched key
+      const encryptor = new JSEncrypt();
+      encryptor.setPublicKey(publicKey);
+      const encryptedPassword = encryptor.encrypt(password);
+
+      if (!encryptedPassword) throw new Error("Encryption failed.");
+
+      const res = await api.post(`${resolveConfig("/LS")}/auth/login`, {
+        userId: payloadUserId,
+        password: encryptedPassword,
+      });
+
+      const result = res?.data?.data || {};
+
+      // Support fetching AES key mapped from Axios headers (Axios lowercases header keys)
+      if (!result.payloadEncryptionKey) {
+        result.payloadEncryptionKey = res.headers["x-payload-key"];
+      }
+
+      if (res.status === 202 && res?.data?.success) {
+        setOtpData(result);
+        setPage("OTP");
+      } else if (res.status === 200 && res?.data?.success) {
+        await handleDirectSessionEstablish(result); // <-- Added await for JWE decryption
+      } else {
+        openLoginErrorDialog(
+          "Login Failed",
+          result.message ||
+            res?.data?.message ||
+            "Something went wrong, please try again.",
+          "error",
+        );
+      }
+    } catch (err) {
+      console.error("Login error:", err);
+
+      // Handle Network / CORS Errors
+      if (!err.response) {
+        openLoginErrorDialog(
+          "Network Error",
+          "Unable to reach the server. Please check your internet connection.",
+          "error",
+        );
+        return;
+      }
+
+      // Handle specific HTTP Status codes
+      const status = err.response.status;
+      const errResult = err.response.data?.data || {};
+
+      const message =
+        err.response.data?.message || "Something went wrong, please try again.";
+
+      if (status === 400) {
+        openLoginErrorDialog("Too Many OTP Requests", message, "rateLimit");
+        return;
+      }
+
+      if (status === 401) {
+        openLoginErrorDialog("Invalid Credentials", message, "invalid");
+        return;
+      }
+
+      if (status === 428) {
+        setPage("UPDATE");
+        setUserIdDisabled(true);
+        return;
+      }
+
+      // Handle API-specific business logic errors
+      if (errResult?.userStatus === "RESTRICTED") {
+        openLoginErrorDialog(
+          "Access Restricted",
+          "This system is restricted to use FinCore. Please contact the administrator.",
+          "restricted",
+        );
+        return;
+      }
+
+      if (errResult?.passwordLoginStatus === "INACTIVE") {
+        openLoginErrorDialog(
+          "Account Locked",
+          "This account is locked and cannot sign in to FinCore. Please contact the administrator.",
+          "locked",
+        );
+        return;
+      }
+
+      // Default fallback error
+      const handledStatuses = [400, 401, 428];
+
+      if (
+        !handledStatuses.includes(status) &&
+        errResult?.userStatus !== "RESTRICTED" &&
+        errResult?.passwordLoginStatus !== "INACTIVE"
+      ) {
+        openLoginErrorDialog("Login Failed", message, "error");
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === "Enter" && !loading) {
+      e.preventDefault();
+      handleLogin();
+    }
+  };
+
+  const handlePasswordUpdateSuccess = () => {
+    setPage("HOME");
+    setUserIdDisabled(false);
+    setPassword("");
+  };
+
+  const enableEditingBackToHome = () => {
+    setPage("HOME");
+    setUserIdDisabled(false);
+    setError("");
+    setPasswordError("");
+    setPassword("");
+    setOtpData(null);
+  };
+
+  // Shared token payload & redux session hydration (Updated for JWE parsing)
+  const handleDirectSessionEstablish = async (result) => {
+    if (!result?.roleData?.root_menus?.length) {
+      openLoginErrorDialog(
+        "Access Denied",
+        "You don't have enough permissions to access this application.",
+        "denied",
+      );
+      return;
+    }
+
+    const encryptedToken = result.accessToken;
+    const base64AesKey = result.payloadEncryptionKey;
+
+    if (!base64AesKey) {
+      console.error("Missing Decryption Key in Headers!");
+      openLoginErrorDialog("Login Error", "Missing Decryption Key.", "error");
+      return;
+    }
+
+    let user;
+    try {
+      // Convert the Base64 AES Key into a Cryptographic Buffer
+      const secretKey = Uint8Array.from(atob(base64AesKey), (c) =>
+        c.charCodeAt(0),
+      );
+
+      // Decrypt the token in the browser's memory using jose
+      const { payload } = await jwtDecrypt(encryptedToken, secretKey);
+      user = payload;
+    } catch (error) {
+      console.error("Failed to decrypt the JWE token!", error);
+      openLoginErrorDialog(
+        "Login Error",
+        "Failed to securely read user profile.",
+        "error",
+      );
+      return;
+    }
+
+    const tabId = crypto.randomUUID();
+
+    dispatch(
+      loginSuccess({
+        token: encryptedToken, // Storing raw encrypted token
+        user,
+        payloadEncryptionKey: base64AesKey,
+      }),
+    );
+
+    dispatch(setTabId(tabId));
+    dispatch(setMenus(result.roleData.root_menus));
+    dispatch(setSelectedMenuItem(result.roleData.root_menus[0]));
+
+    const bc = new BroadcastChannel("auth");
+    setTimeout(() => {
+      bc.postMessage({ type: "USER_LOGGED_IN", tabId, userId: user.userId });
+      bc.close(); // Memory cleanup
+    }, 1000);
+  };
+
+  if (!content) return null;
 
   return (
-    <StyledSubmenuRootCard aria-label={`${selectedMenuItem?.title} submenu`}>
-      {/* === Header === */}
-      <HeaderBox component={motion.div}>
-        <HeaderTitle variant={"h4"} component="h1">
-          {selectedMenuItem?.title}
-        </HeaderTitle>
-
-        <HeaderDescription variant="body1" color="text.secondary">
-          Choose a feature below to access and manage the available operations
-          for this module. Use the provided options to efficiently perform
-          tasks, monitor activities, and maintain information through a
-          centralized management interface.
-        </HeaderDescription>
-      </HeaderBox>
-
-      {/* === Cards Section === */}
+    <Root sx={{ justifyContent: "space-between", padding: 0 }}>
+      {/* ... Existing Layout Containers ... */}
       <Box
         sx={{
-          minHeight: 0,
-          width: "100%",
+          flexGrow: 1,
           display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
+          alignItems: "center",
+          width: "100%",
+          py: { xs: 4, md: 6 },
+          px: { xs: 2.5, sm: 4, md: 6 },
         }}
       >
-        <GridContainer
-          component={motion.div}
-          variants={containerVariants}
-          initial="hidden"
-          animate="visible"
-          centerCards={centerCards}
-          scrollable={hasInnerScroll}
-          cardCount={cardCount}
-        >
-          {submenuOptions.map((menu) => {
-            const MenuIcon = getIconComponent(menu.icon);
+        <ContainerInner>
+          <Content
+            sx={{
+              display: "flex",
+              flexDirection: { xs: "column", md: "row" },
+              gap: { xs: 5, md: 4 },
+            }}
+          >
+            <LeftCol>
+              <LogoWrap>
+                <Box
+                  component="img"
+                  src={LogoImg}
+                  alt="Logo Icon"
+                  sx={{ width: { xs: 100, sm: 130, md: 150 }, height: "auto" }}
+                />
+                <Box sx={{ textAlign: { xs: "center", md: "left" } }}>
+                  <Box
+                    component="img"
+                    src={fTitle}
+                    alt="FinCore"
+                    sx={{
+                      height: { xs: 28, md: 35 },
+                      width: "auto",
+                      mx: { xs: "auto", md: 0 },
+                      mt: { xs: 2, md: 5 },
+                      mb: 1,
+                    }}
+                  />
+                  <BrandSub>{content?.brand?.subtitle}</BrandSub>
+                </Box>
+              </LogoWrap>
 
-            return (
-              <StyledMotionCard
-                key={menu.id}
-                component={motion.div}
-                variants={{ ...itemVariants, ...cardMotionVariants }}
-                whileHover="hover"
-                initial="initial"
-                onClick={() => navigateToPage(menu)}
-                tabIndex={0}
-                role="button"
-                aria-label={`Maps to ${menu.title}`}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    navigateToPage(menu);
-                  }
+              <Box
+                sx={{
+                  display: { xs: "none", md: "block" },
+                  mt: 2,
+                  mb: 1,
+                  textAlign: { xs: "center", md: "left" },
                 }}
               >
-                <StyledCardContent>
-                  <Stack
-                    direction="row"
-                    alignItems="center"
-                    spacing={2}
-                    sx={{ position: "relative", width: "100%" }}
-                  >
-                    {/* Icon Container */}
-                    <IconContainer variants={iconVariants}>
-                      {MenuIcon && (
-                        <MenuIcon
-                          sx={{
-                            fontSize: {
-                              xs: theme.typography.h4.fontSize,
-                              sm: theme.typography.h3.fontSize,
-                            },
-                          }}
-                        />
-                      )}
-                    </IconContainer>
+                <BigHeading>
+                  {(content?.hero?.welcomeTitle || "").split(" - ")[0]}
+                </BigHeading>
+                {content?.hero?.welcomeTitle?.includes(" - ") && (
+                  <SubHeadingText>
+                    {content?.hero?.welcomeTitle.split(" - ")[1]}
+                  </SubHeadingText>
+                )}
+              </Box>
 
-                    {/* Text Content */}
-                    <TextContainer>
-                      <Typography
-                        variant="subtitle1"
-                        sx={{
-                          fontWeight: theme.typography.fontWeightMedium,
-                          mb: 0.5,
-                          textShadow: `0 ${theme.spacing(
-                            0.125,
-                          )} ${theme.spacing(0.375)} ${alpha(
-                            theme.palette.common.black,
-                            0.2,
-                          )}`,
-                          letterSpacing: "-0.01em",
-                        }}
-                      >
-                        {menu.title}
-                      </Typography>
-                      <Typography
-                        variant="body2"
-                        color="text.secondary"
-                        sx={{
-                          lineHeight: 1.45,
-                          opacity: 0.85,
-                          display: "-webkit-box",
-                          WebkitBoxOrient: "vertical",
-                          WebkitLineClamp: 3,
-                          overflow: "hidden",
-                        }}
-                      >
-                        {menu.screenDescription}
-                      </Typography>
-                    </TextContainer>
+              <SubText
+                sx={{
+                  display: { xs: "none", md: "block" },
+                  textAlign: { xs: "center", md: "left" },
+                }}
+              >
+                {content?.hero?.subText}
+              </SubText>
 
-                    {/* Chevron */}
-                    <ChevronContainer variants={chevronVariants}>
-                      <ChevronRightIcon
-                        sx={{
-                          fontSize: {
-                            xs: theme.typography.h5.fontSize,
-                            sm: theme.typography.h3.fontSize,
-                          },
-                          opacity: 0.7,
-                        }}
-                      />
-                    </ChevronContainer>
-                  </Stack>
-                </StyledCardContent>
-              </StyledMotionCard>
-            );
-          })}
-        </GridContainer>
+              <Box sx={{ display: { xs: "none", md: "block" }, mt: 3 }}>
+                <BigHeading>{content?.legal?.title}</BigHeading>
+                <FeatureList sx={{ mt: 2 }}>
+                  {content?.legal?.items.map((item, idx) => (
+                    <FeatureItem key={idx}>
+                      <Bullet /> {item}
+                    </FeatureItem>
+                  ))}
+                </FeatureList>
+              </Box>
+            </LeftCol>
+
+            <RightCol
+              sx={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                width: "100%",
+              }}
+            >
+              <GlassCard elevation={3} sx={{ width: "100%" }}>
+                <FormTitle align="center">
+                  {page === "OTP"
+                    ? "Two-Factor Verification"
+                    : content?.form?.signIn}
+                </FormTitle>
+
+                {page === "HOME" && (
+                  <form onSubmit={handleLogin}>
+                    <StyledTextField
+                      fullWidth
+                      required
+                      inputRef={userIdInputRef}
+                      label="User ID"
+                      placeholder={content?.form?.userIdPlaceholder}
+                      margin="dense"
+                      value={userId}
+                      onChange={(e) => handleUserIdChange(e.target.value)}
+                      onPaste={handleUserIdPaste}
+                      onKeyDown={handleKeyDown}
+                      error={Boolean(error)}
+                      helperText={error || " "}
+                      disabled={userIdDisabled || loading}
+                      autoComplete="username"
+                      InputProps={{
+                        startAdornment: (
+                          <InputAdornment position="start">
+                            <PersonIcon />
+                          </InputAdornment>
+                        ),
+                      }}
+                    />
+
+                    <StyledTextField
+                      fullWidth
+                      required
+                      inputRef={passwordInputRef}
+                      label="Password"
+                      placeholder="Enter your Password"
+                      type={showPassword ? "text" : "password"}
+                      margin="dense"
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (passwordError) setPasswordError("");
+                      }}
+                      onKeyDown={handleKeyDown}
+                      error={Boolean(passwordError)}
+                      helperText={passwordError || " "}
+                      disabled={loading}
+                      autoComplete="current-password"
+                      InputProps={{
+                        startAdornment: (
+                          <InputAdornment position="start">
+                            <LockIcon />
+                          </InputAdornment>
+                        ),
+                        endAdornment: password.trim() && (
+                          <InputAdornment position="end">
+                            <IconButton
+                              onClick={() => setShowPassword(!showPassword)}
+                              edge="end"
+                              disabled={loading}
+                              type="button"
+                              aria-label={
+                                showPassword ? "Hide password" : "Show password"
+                              }
+                            >
+                              {showPassword ? (
+                                <Visibility />
+                              ) : (
+                                <VisibilityOff />
+                              )}
+                            </IconButton>
+                          </InputAdornment>
+                        ),
+                      }}
+                    />
+
+                    <PrimaryButton
+                      type="submit"
+                      variant="contained"
+                      disabled={
+                        loading || !userId || password.trim().length < 8
+                      }
+                    >
+                      {loading
+                        ? content?.form?.checking || "Verifying..."
+                        : content?.form?.signInButton}
+                    </PrimaryButton>
+                  </form>
+                )}
+
+                {page === "OTP" && (
+                  <LoginWithOTP
+                    userId={userId}
+                    otpData={otpData}
+                    openLoginErrorDialog={openLoginErrorDialog}
+                    onBackToHome={enableEditingBackToHome}
+                    onSessionEstablished={handleDirectSessionEstablish}
+                  />
+                )}
+
+                {page === "UPDATE" && (
+                  <UpdatePassword
+                    userId={userId}
+                    publicKey={publicKey}
+                    openLoginErrorDialog={openLoginErrorDialog}
+                    onUpdateSuccess={handlePasswordUpdateSuccess}
+                  />
+                )}
+              </GlassCard>
+
+              {/* Mobile Legal Box */}
+              <Box
+                sx={{
+                  display: { xs: "block", md: "none" },
+                  mt: 5,
+                  width: "100%",
+                }}
+              >
+                <BigHeading
+                  sx={{
+                    fontSize: { xs: "1.2rem", md: "1.5rem" },
+                    textAlign: "center",
+                    mb: 2,
+                  }}
+                >
+                  {content?.legal?.title}
+                </BigHeading>
+                <FeatureList>
+                  {content?.legal?.items.map((item, idx) => (
+                    <FeatureItem
+                      key={idx}
+                      sx={{ fontSize: { xs: "0.875rem", sm: "1rem" } }}
+                    >
+                      <Bullet /> <span style={{ flex: 1 }}>{item}</span>
+                    </FeatureItem>
+                  ))}
+                </FeatureList>
+              </Box>
+            </RightCol>
+          </Content>
+        </ContainerInner>
       </Box>
-    </StyledSubmenuRootCard>
+
+      <Box sx={{ width: "100%", zIndex: 2 }}>
+        <Copyright />
+      </Box>
+
+      {/* Passed type dynamically here */}
+      <LoginErrorDialog
+        showErrorDialog={showDialog}
+        title={dialogConfig.heading}
+        content={dialogConfig.content}
+        type={dialogConfig.type}
+        onDialogClose={handleDialogClose}
+      />
+    </Root>
   );
+}
+import { createSlice } from "@reduxjs/toolkit";
+
+const initialState = {
+  menus: [],
+  selectedMenuItem: null,
+  submenuOptions: null,
 };
 
-// ======================================================================
-// Prop Types
-// ======================================================================
+export const menuSlice = createSlice({
+  name: "menus",
+  initialState,
+  reducers: {
+    setMenus: (state, action) => {
+      state.menus = action.payload;
+    },
 
-SubmenuSelectionPage.propTypes = {
-  selectedMenuItem: PropTypes.shape({
-    id: PropTypes.oneOfType([PropTypes.string, PropTypes.number]).isRequired,
-    title: PropTypes.string.isRequired,
-    children: PropTypes.arrayOf(
-      PropTypes.shape({
-        id: PropTypes.oneOfType([PropTypes.string, PropTypes.number])
-          .isRequired,
-        title: PropTypes.string.isRequired,
-        screenDescription: PropTypes.string,
-        icon: PropTypes.string,
-      }),
-    ),
-  }),
-  navigateToPage: PropTypes.func.isRequired,
-  getIconComponent: PropTypes.func.isRequired,
-};
-
-// ======================================================================
-// Styled Components
-// ======================================================================
-
-const StyledSubmenuRootCard = styled(Card)(({ theme }) => ({
-  width: "100%",
-  height: "calc(100vh - 130px)",
-  minHeight: 450,
-
-  boxSizing: "border-box",
-
-  padding: theme.spacing(4),
-
-  display: "flex",
-  flexDirection: "column",
-
-  justifyContent: "center",
-
-  overflow: "hidden",
-
-  [theme.breakpoints.down("md")]: {
-    height: "calc(100vh - 115px)",
-    minHeight: 400,
-
-    padding: theme.spacing(3),
-  },
-
-  [theme.breakpoints.down("sm")]: {
-    height: "calc(100vh - 100px)",
-    minHeight: 350,
-
-    padding: theme.spacing(2),
-  },
-}));
-
-const HeaderBox = styled(Box)(({ theme }) => ({
-  textAlign: "center",
-  marginBottom: theme.spacing(2),
-  flexShrink: 0,
-
-  [theme.breakpoints.down("md")]: {
-    marginBottom: theme.spacing(2),
-  },
-}));
-
-const HeaderTitle = styled(Typography)(({ theme }) => ({
-  fontWeight: theme.typography.fontWeightBold,
-  marginBottom: theme.spacing(2),
-  letterSpacing: "-0.02em",
-}));
-
-const HeaderDescription = styled(Typography)(({ theme }) => ({
-  maxWidth: 700,
-  margin: "0 auto",
-  lineHeight: theme.typography.body1.lineHeight,
-  paddingLeft: theme.spacing(3),
-  paddingRight: theme.spacing(3),
-  opacity: 0.9,
-  [theme.breakpoints.down("sm")]: {
-    paddingLeft: theme.spacing(2),
-    paddingRight: theme.spacing(2),
-  },
-}));
-
-const GridContainer = styled(Box, {
-  shouldForwardProp: (prop) =>
-    prop !== "centerCards" && prop !== "scrollable" && prop !== "cardCount",
-})(({ theme, centerCards, scrollable, cardCount }) => ({
-  display: "grid",
-
-  /*
-   * Dynamic layout:
-   * 1-2 cards  -> compact centered layout
-   * 3+ cards   -> normal 3-column layout
-   */
-  gridTemplateColumns:
-    cardCount <= 2
-      ? "repeat(2, minmax(300px, 360px))"
-      : "repeat(3, minmax(300px, 1fr))",
-
-  columnGap: theme.spacing(3),
-
-  rowGap: theme.spacing(1.3),
-
-  justifyContent: centerCards ? "center" : "stretch",
-
-  justifyItems: centerCards ? "center" : "stretch",
-
-  // alignContent: centerCards ? "center" : "start",
-  alignContent: "start",
-
-  width: "100%",
-
-  flex: 1,
-
-  minHeight: 0,
-
-  boxSizing: "border-box",
-
-  overflowY: scrollable ? "auto" : "hidden",
-
-  overflowX: "hidden",
-
-  padding: theme.spacing(1),
-
-  scrollbarWidth: "thin",
-
-  scrollbarColor: `${alpha(theme.palette.primary.main, 0.22)} transparent`,
-
-  "&::-webkit-scrollbar": {
-    width: "5px",
-  },
-
-  "&::-webkit-scrollbar-track": {
-    background: "transparent",
-  },
-
-  "&::-webkit-scrollbar-thumb": {
-    backgroundColor: alpha(theme.palette.primary.main, 0.22),
-    borderRadius: "10px",
-  },
-
-  "&::-webkit-scrollbar-thumb:hover": {
-    backgroundColor: alpha(theme.palette.primary.main, 0.38),
-  },
-
-  [theme.breakpoints.down("lg")]: {
-    gridTemplateColumns:
-      cardCount <= 2
-        ? "repeat(2, minmax(280px, 360px))"
-        : "repeat(2, minmax(280px, 1fr))",
-
-    columnGap: theme.spacing(2.5),
-
-    rowGap: theme.spacing(2.5),
-  },
-
-  [theme.breakpoints.down("sm")]: {
-    gridTemplateColumns: "minmax(0, 1fr)",
-
-    justifyContent: "stretch",
-    justifyItems: "stretch",
-
-    columnGap: 0,
-    rowGap: theme.spacing(2),
-
-    overflowY: "auto",
-    overflowX: "hidden",
-
-    flex: 1,
-    minHeight: 0,
-
-    padding: theme.spacing(0.5),
-  },
-}));
-
-// This is the icon container inside the card
-const IconContainer = styled(MotionBox)(({ theme }) => ({
-  padding: theme.spacing(1.5),
-  borderRadius: theme.shape.borderRadius * 1.5,
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  flexShrink: 0,
-  "& .MuiSvgIcon-root": {
-    filter: "none",
-    transition: theme.transitions.create("filter", {
-      duration: theme.transitions.duration.standard,
-    }),
-  },
-}));
-
-const TextContainer = styled(Box)({
-  flex: 1,
-  minWidth: 0,
-  overflow: "hidden",
-});
-
-const ChevronContainer = styled(MotionBox)({
-  flexShrink: 0,
-  display: "flex",
-  alignItems: "center",
-});
-
-// This is the individual clickable card
-const StyledMotionCard = styled(MotionCard)(({ theme }) => ({
-  width: "100%",
-  maxWidth: 360,
-  minHeight: 150,
-  borderRadius: theme.shape.borderRadius * 2,
-  cursor: "pointer",
-  background: `linear-gradient(145deg, ${alpha(
-    theme.palette.background.paper,
-    0.25,
-  )}, ${alpha(theme.palette.background.paper, 0.08)})`,
-  border: `1px solid ${alpha(theme.palette.divider, 0.2)}`,
-  backdropFilter: "blur(10px)",
-  WebkitBackdropFilter: "blur(10px)",
-
-  boxShadow: `0 ${theme.spacing(0.5)} ${theme.spacing(2)} ${alpha(
-    theme.palette.common.black,
-    0.08,
-  )}, 0 ${theme.spacing(0.25)} ${theme.spacing(0.5)} ${alpha(
-    theme.palette.common.black,
-    0.04,
-  )}`,
-
-  display: "flex",
-  flexDirection: "column",
-
-  "&:focus-visible": {
-    outline: `2px solid ${alpha(theme.palette.primary.main, 0.6)}`,
-    outlineOffset: theme.spacing(0.25),
-  },
-  "&:active": {
-    transform: "scale(0.98)",
-  },
-
-  // Hover styles
-  "&:hover": {
-    boxShadow: `0 ${theme.spacing(1.5)} ${theme.spacing(5)} ${alpha(
-      theme.palette.common.black,
-      0.18,
-    )}, 0 ${theme.spacing(0.5)} ${theme.spacing(1.5)} ${alpha(
-      theme.palette.common.black,
-      0.12,
-    )}`,
-
-    [`& ${IconContainer} .MuiSvgIcon-root`]: {
-      filter: `drop-shadow(0 0 ${theme.spacing(1)} ${alpha(
-        theme.palette.primary.main,
-        0.4,
-      )})`,
+    clearMenus: (state) => {
+      state.menus = [];
+      state.selectedMenuItem = null;
+      state.submenuOptions = null;
+    },
+    setSelectedMenuItem: (state, action) => {
+      state.selectedMenuItem = action.payload;
+    },
+    setSubmenuOptions: (state, action) => {
+      state.submenuOptions = action.payload;
     },
   },
-  [theme.breakpoints.down("sm")]: {
-    maxWidth: "100%",
-    width: "100%",
-    // minHeight:145,
-  },
-}));
+});
 
-// This is the content area inside the card
-const StyledCardContent = styled(CardContent)(({ theme }) => ({
-  padding: theme.spacing(2.5),
+export const { setMenus, clearMenus, setSelectedMenuItem, setSubmenuOptions } =
+  menuSlice.actions;
 
-  flex: 1,
-  display: "flex",
-  alignItems: "center",
-  "&:last-child": {
-    paddingBottom: theme.spacing(2.5),
-  },
-
-  [theme.breakpoints.down("sm")]: {
-    padding: theme.spacing(2.5),
-
-    "&:last-child": {
-      paddingBottom: theme.spacing(2.5),
-    },
-  },
-}));
-
-export default React.memo(SubmenuSelectionPage);
+export default menuSlice.reducer;
