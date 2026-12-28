@@ -1,658 +1,623 @@
-import React, { useEffect, useRef, useState, useCallback } from "react";
 import axios from "axios";
-import api from "../../config/axiosConfig";
-import { useDispatch, useSelector } from "react-redux";
-import { useNavigate } from "react-router-dom";
-import { Box, InputAdornment, IconButton } from "@mui/material";
-import PersonIcon from "@mui/icons-material/Person";
-import LockIcon from "@mui/icons-material/Lock";
-import Visibility from "@mui/icons-material/Visibility";
-import VisibilityOff from "@mui/icons-material/VisibilityOff";
-import JSEncrypt from "jsencrypt";
-import { jwtDecrypt } from "jose"; // <-- Added jose import for JWE
-import LogoImg from "../../assets/Logos/Fincore_transperent.svg";
-import LoginErrorDialog from "./components/LoginErrorDialog";
-import LoginWithOTP from "./components/LoginWithOTP";
-import fTitle from "../../assets/Logos/Fincore_title.png";
-import UpdatePassword from "./components/UpdatePassword";
-import {
-  Root,
-  ContainerInner,
-  Content,
-  LeftCol,
-  RightCol,
-  LogoWrap,
-  BrandSub,
-  BigHeading,
-  SubText,
-  FeatureList,
-  FeatureItem,
-  Bullet,
-  GlassCard,
-  FormTitle,
-  StyledTextField,
-  PrimaryButton,
-  SubHeadingText,
-} from "./components/LoginStyles";
-import { resolveConfig } from "../../config/EnvironmentConfig";
-import Copyright from "../../components/copyright/Copyright";
-import { loginSuccess } from "../../store/slices/authSlice";
-import { setMenus, setSelectedMenuItem } from "../../store/slices/menuSlice";
-import { setTabId } from "../../store/slices/tabSlice";
+import { jwtDecrypt } from "jose"; // <-- Added import
+import { resolveConfig } from "../config/EnvironmentConfig";
+import { tokenRefreshed, logoutSuccess } from "../store/slices/authSlice";
+import { encryptPayload, decryptPayload } from "../utils/cryptoUtil";
 
-export default function Login() {
-  const [content, setContent] = useState(null);
-  const { publicKey } = useSelector((state) => state.appConfig);
+let store;
 
-  const dispatch = useDispatch();
-  const navigate = useNavigate();
-  const menus = useSelector((state) => state.menus.menus);
+export const injectStore = (_store) => {
+  store = _store;
+};
 
-  const [userId, setUserId] = useState("");
-  const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
+const api = axios.create({
+  baseURL: "",
+  withCredentials: true,
+  headers: {
+    "Content-Type": "application/json",
+  },
+});
 
-  const [error, setError] = useState("");
-  const [passwordError, setPasswordError] = useState("");
+const authClient = axios.create({
+  baseURL: "",
+  withCredentials: true,
+  headers: {
+    "Content-Type": "application/json",
+  },
+});
 
-  const [page, setPage] = useState("HOME"); // HOME | UPDATE | OTP
-  const [showDialog, setShowDialog] = useState(false);
-  const [dialogConfig, setDialogConfig] = useState({
-    heading: "",
-    content: "",
-    type: "", // invalid | error | locked | restricted | rateLimit | denied | warning
-  });
-  const [loading, setLoading] = useState(false);
-  const [userIdDisabled, setUserIdDisabled] = useState(false);
-  const [otpData, setOtpData] = useState(null);
+// --- Request Interceptor ---
+api.interceptors.request.use(
+  async (config) => {
+    const state = store?.getState();
+    const token = state?.auth?.token;
+    const sessionKey = state?.auth?.payloadEncryptionKey;
 
-  const userIdInputRef = useRef(null);
-  const passwordInputRef = useRef(null);
-
-  // Load static content JSON
-  useEffect(() => {
-    const loadContent = async () => {
-      try {
-        const res = await axios.get("/loginContent.json");
-        setContent(res.data);
-      } catch (err) {
-        console.error("Failed to load content JSON:", err);
-      }
-    };
-    loadContent();
-  }, []);
-
-  // Focus User ID initially
-  useEffect(() => {
-    let timer;
-    if (page === "HOME" && userIdInputRef.current && !loading) {
-      timer = setTimeout(() => {
-        userIdInputRef.current.focus();
-      }, 100);
-    }
-    return () => clearTimeout(timer);
-  }, [page, loading]);
-
-  // Post-authentication navigation handler
-  useEffect(() => {
-    if (menus?.length > 0 && menus[0]?.route) {
-      const targetRoute = menus[0].hasChildren
-        ? `/choose-option${menus[0].route}`
-        : menus[0].route;
-      navigate(targetRoute, { replace: true });
-    }
-  }, [menus, navigate]);
-
-  const handleDialogClose = useCallback(() => {
-    setShowDialog(false);
-    // setDialogConfig({ heading: null, content: null, type: null });
-  }, []);
-
-  const openLoginErrorDialog = useCallback((heading, content, type) => {
-    setShowDialog(true);
-    setDialogConfig({ heading, content, type });
-  }, []);
-
-  const validateId = (id) => {
-    if (!id) return false;
-    const regex = /^(?:\d{7}|v\d{7}|tcs\d{7}|tcsv\d{7})$/;
-    return regex.test(id.trim().toLowerCase());
-  };
-
-  const handleUserIdChange = (raw) => {
-    if (userIdDisabled) return;
-    const val = (raw || "").replace(/\s+/g, "");
-    const m = val.match(/^([A-Za-z]*)(.*)$/);
-    let prefixCandidate = (m?.[1] || "").toLowerCase();
-    const rest = m?.[2] || "";
-
-    const allowedPrefixList = ["", "t", "tc", "tcs", "tcsv", "v"];
-    if (!allowedPrefixList.some((p) => prefixCandidate.startsWith(p))) {
-      prefixCandidate = "";
+    const isRefreshRequest = config.url?.includes("/auth/refresh-token");
+    const isLoginRequest = config.url?.includes("/auth/login");
+    if (!isRefreshRequest && !isLoginRequest && token) {
+      config.headers.Authorization = `Bearer ${token}`;
     }
 
-    let digitsPart = rest.replace(/\D/g, "");
-    if (digitsPart.length > 7) digitsPart = digitsPart.slice(0, 7);
-
-    const newVal = prefixCandidate + digitsPart;
-    if (digitsPart.length <= 7) {
-      setUserId(newVal);
-    }
-    if (error) setError("");
-  };
-
-  const handleUserIdPaste = (e) => {
-    e.preventDefault();
-    const paste = (e.clipboardData || window.clipboardData).getData("text");
-    handleUserIdChange(paste);
-  };
-
-  // Unified Login & Validation Execution
-  const handleLogin = async (e) => {
-    if (e) e.preventDefault();
-    if (loading) return; // Prevent double-clicks
-
-    setError("");
-    setPasswordError("");
-
-    if (!validateId(userId)) {
-      setError("Invalid User ID");
-      userIdInputRef.current?.focus();
-      return;
+    if (!config.headers["X-Request-Type"]) {
+      config.headers["X-Request-Type"] = "*";
     }
 
-    if (!password || password.trim().length < 8) {
-      setPasswordError("Password must be at least 8 characters.");
-      passwordInputRef.current?.focus();
-      return;
-    }
+    const excludedUrls = [
+      "/auth/",
+      "/admin-support/",
+      "/report-builder/",
+      "/template-config/",
+      "/reports/",
+      "/communication/",
+    ];
 
-    if (!publicKey) {
-      openLoginErrorDialog(
-        "Initialization Error",
-        "Encryption key failed to fetch. Please refresh the page and try again.",
-        "warning",
-      );
-      return;
-    }
-
-    try {
-      setLoading(true);
-      const payloadUserId = userId.trim();
-
-      // Encrypt the password using the fetched key
-      const encryptor = new JSEncrypt();
-      encryptor.setPublicKey(publicKey);
-      const encryptedPassword = encryptor.encrypt(password);
-
-      if (!encryptedPassword) throw new Error("Encryption failed.");
-
-      const res = await api.post(`${resolveConfig("/LS")}/auth/login`, {
-        userId: payloadUserId,
-        password: encryptedPassword,
-      });
-
-      const result = res?.data?.data || {};
-
-      // Support fetching AES key mapped from Axios headers (Axios lowercases header keys)
-      if (!result.payloadEncryptionKey) {
-        result.payloadEncryptionKey = res.headers["x-payload-key"];
-      }
-
-      if (res.status === 202 && res?.data?.success) {
-        setOtpData(result);
-        setPage("OTP");
-      } else if (res.status === 200 && res?.data?.success) {
-        await handleDirectSessionEstablish(result); // <-- Added await for JWE decryption
-      } else {
-        openLoginErrorDialog(
-          "Login Failed",
-          result.message ||
-            res?.data?.message ||
-            "Something went wrong, please try again.",
-          "error",
-        );
-      }
-    } catch (err) {
-      console.error("Login error:", err);
-
-      // Handle Network / CORS Errors
-      if (!err.response) {
-        openLoginErrorDialog(
-          "Network Error",
-          "Unable to reach the server. Please check your internet connection.",
-          "error",
-        );
-        return;
-      }
-
-      // Handle specific HTTP Status codes
-      const status = err.response.status;
-      const errResult = err.response.data?.data || {};
-
-      const message =
-        err.response.data?.message || "Something went wrong, please try again.";
-
-      if (status === 400) {
-        openLoginErrorDialog("Too Many OTP Requests", message, "rateLimit");
-        return;
-      }
-
-      if (status === 401) {
-        openLoginErrorDialog("Invalid Credentials", message, "invalid");
-        return;
-      }
-
-      if (status === 428) {
-        setPage("UPDATE");
-        setUserIdDisabled(true);
-        return;
-      }
-
-      // Handle API-specific business logic errors
-      if (errResult?.userStatus === "RESTRICTED") {
-        openLoginErrorDialog(
-          "Access Restricted",
-          "This system is restricted to use FinCore. Please contact the administrator.",
-          "restricted",
-        );
-        return;
-      }
-
-      if (errResult?.passwordLoginStatus === "INACTIVE") {
-        openLoginErrorDialog(
-          "Account Locked",
-          "This account is locked and cannot sign in to FinCore. Please contact the administrator.",
-          "locked",
-        );
-        return;
-      }
-
-      // Default fallback error
-      const handledStatuses = [400, 401, 428];
-
-      if (
-        !handledStatuses.includes(status) &&
-        errResult?.userStatus !== "RESTRICTED" &&
-        errResult?.passwordLoginStatus !== "INACTIVE"
-      ) {
-        openLoginErrorDialog("Login Failed", message, "error");
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleKeyDown = (e) => {
-    if (e.key === "Enter" && !loading) {
-      e.preventDefault();
-      handleLogin();
-    }
-  };
-
-  const handlePasswordUpdateSuccess = () => {
-    setPage("HOME");
-    setUserIdDisabled(false);
-    setPassword("");
-  };
-
-  const enableEditingBackToHome = () => {
-    setPage("HOME");
-    setUserIdDisabled(false);
-    setError("");
-    setPasswordError("");
-    setPassword("");
-    setOtpData(null);
-  };
-
-  // Shared token payload & redux session hydration (Updated for JWE parsing)
-  const handleDirectSessionEstablish = async (result) => {
-    if (!result?.roleData?.root_menus?.length) {
-      openLoginErrorDialog(
-        "Access Denied",
-        "You don't have enough permissions to access this application.",
-        "denied",
-      );
-      return;
-    }
-
-    const encryptedToken = result.accessToken;
-    const base64AesKey = result.payloadEncryptionKey;
-
-    if (!base64AesKey) {
-      console.error("Missing Decryption Key in Headers!");
-      openLoginErrorDialog("Login Error", "Missing Decryption Key.", "error");
-      return;
-    }
-
-    let user;
-    try {
-      // Convert the Base64 AES Key into a Cryptographic Buffer
-      const secretKey = Uint8Array.from(atob(base64AesKey), (c) =>
-        c.charCodeAt(0),
-      );
-
-      // Decrypt the token in the browser's memory using jose
-      const { payload } = await jwtDecrypt(encryptedToken, secretKey);
-      user = payload;
-    } catch (error) {
-      console.error("Failed to decrypt the JWE token!", error);
-      openLoginErrorDialog(
-        "Login Error",
-        "Failed to securely read user profile.",
-        "error",
-      );
-      return;
-    }
-
-    const tabId = crypto.randomUUID();
-
-    dispatch(
-      loginSuccess({
-        token: encryptedToken, // Storing raw encrypted token
-        user,
-        payloadEncryptionKey: base64AesKey,
-      }),
+    const shouldSkipEncryption = excludedUrls.some((url) =>
+      config.url?.includes(url),
     );
 
-    dispatch(setTabId(tabId));
-    dispatch(setMenus(result.roleData.root_menus));
-    dispatch(setSelectedMenuItem(result.roleData.root_menus[0]));
+    if (
+      !shouldSkipEncryption &&
+      ["post", "put", "patch"].includes(config.method?.toLowerCase()) &&
+      config.data &&
+      !(config.data instanceof FormData)
+    ) {
+      if (sessionKey) {
+        const encryptedString = await encryptPayload(config.data, sessionKey);
+        config.data = encryptedString;
+        config.headers["X-Encrypted-Payload"] = "true";
+        config.headers["Content-Type"] = "application/json";
+      }
+    }
+    return config;
+  },
+  (error) => Promise.reject(error),
+);
 
-    const bc = new BroadcastChannel("auth");
-    setTimeout(() => {
-      bc.postMessage({ type: "USER_LOGGED_IN", tabId, userId: user.userId });
-      bc.close(); // Memory cleanup
-    }, 1000);
-  };
+// --- Response Interceptor ---
+let isRefreshing = false;
+let failedQueue = [];
 
-  if (!content) return null;
+const processQueue = (error, token = null) => {
+  failedQueue.forEach((prom) => {
+    if (error) {
+      prom.reject(error);
+    } else {
+      prom.resolve(token);
+    }
+  });
+  failedQueue = [];
+};
 
-  return (
-    <Root sx={{ justifyContent: "space-between", padding: 0 }}>
-      {/* ... Existing Layout Containers ... */}
-      <Box
-        sx={{
-          flexGrow: 1,
-          display: "flex",
-          alignItems: "center",
-          width: "100%",
-          py: { xs: 4, md: 6 },
-          px: { xs: 2.5, sm: 4, md: 6 },
-        }}
-      >
-        <ContainerInner>
-          <Content
-            sx={{
-              display: "flex",
-              flexDirection: { xs: "column", md: "row" },
-              gap: { xs: 5, md: 4 },
-            }}
-          >
-            <LeftCol>
-              <LogoWrap>
-                <Box
-                  component="img"
-                  src={LogoImg}
-                  alt="Logo Icon"
-                  sx={{ width: { xs: 100, sm: 130, md: 150 }, height: "auto" }}
-                />
-                <Box sx={{ textAlign: { xs: "center", md: "left" } }}>
-                  <Box
-                    component="img"
-                    src={fTitle}
-                    alt="FinCore"
-                    sx={{
-                      height: { xs: 28, md: 35 },
-                      width: "auto",
-                      mx: { xs: "auto", md: 0 },
-                      mt: { xs: 2, md: 5 },
-                      mb: 1,
-                    }}
-                  />
-                  <BrandSub>{content?.brand?.subtitle}</BrandSub>
-                </Box>
-              </LogoWrap>
+api.interceptors.response.use(
+  async (response) => {
+    const isEncrypted = response.headers["x-encrypted-response"] === "true";
 
-              <Box
-                sx={{
-                  display: { xs: "none", md: "block" },
-                  mt: 2,
-                  mb: 1,
-                  textAlign: { xs: "center", md: "left" },
-                }}
-              >
-                <BigHeading>
-                  {(content?.hero?.welcomeTitle || "").split(" - ")[0]}
-                </BigHeading>
-                {content?.hero?.welcomeTitle?.includes(" - ") && (
-                  <SubHeadingText>
-                    {content?.hero?.welcomeTitle.split(" - ")[1]}
-                  </SubHeadingText>
-                )}
-              </Box>
+    if (isEncrypted && response.data) {
+      const state = store?.getState();
+      const sessionKey = state?.auth?.payloadEncryptionKey;
 
-              <SubText
-                sx={{
-                  display: { xs: "none", md: "block" },
-                  textAlign: { xs: "center", md: "left" },
-                }}
-              >
-                {content?.hero?.subText}
-              </SubText>
+      if (sessionKey) {
+        try {
+          const decryptedJsonString = await decryptPayload(
+            response.data.encryptedResponse,
+            sessionKey,
+          );
+          response.data = JSON.parse(decryptedJsonString);
+        } catch (error) {
+          console.error("Failed to decrypt response", error);
+          return Promise.reject(error);
+        }
+      }
+    }
 
-              <Box sx={{ display: { xs: "none", md: "block" }, mt: 3 }}>
-                <BigHeading>{content?.legal?.title}</BigHeading>
-                <FeatureList sx={{ mt: 2 }}>
-                  {content?.legal?.items.map((item, idx) => (
-                    <FeatureItem key={idx}>
-                      <Bullet /> {item}
-                    </FeatureItem>
-                  ))}
-                </FeatureList>
-              </Box>
-            </LeftCol>
+    return response;
+  },
 
-            <RightCol
-              sx={{
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                width: "100%",
-              }}
-            >
-              <GlassCard elevation={3} sx={{ width: "100%" }}>
-                <FormTitle align="center">
-                  {page === "OTP"
-                    ? "Two-Factor Verification"
-                    : content?.form?.signIn}
-                </FormTitle>
+  async (error) => {
+    const originalRequest = error.config;
 
-                {page === "HOME" && (
-                  <form onSubmit={handleLogin}>
-                    <StyledTextField
-                      fullWidth
-                      required
-                      inputRef={userIdInputRef}
-                      label="User ID"
-                      placeholder={content?.form?.userIdPlaceholder}
-                      margin="dense"
-                      value={userId}
-                      onChange={(e) => handleUserIdChange(e.target.value)}
-                      onPaste={handleUserIdPaste}
-                      onKeyDown={handleKeyDown}
-                      error={Boolean(error)}
-                      helperText={error || " "}
-                      disabled={userIdDisabled || loading}
-                      autoComplete="username"
-                      InputProps={{
-                        startAdornment: (
-                          <InputAdornment position="start">
-                            <PersonIcon />
-                          </InputAdornment>
-                        ),
-                      }}
-                    />
+    if (!originalRequest || originalRequest._retryCount > 2) {
+      return Promise.reject(error);
+    }
 
-                    <StyledTextField
-                      fullWidth
-                      required
-                      inputRef={passwordInputRef}
-                      label="Password"
-                      placeholder="Enter your Password"
-                      type={showPassword ? "text" : "password"}
-                      margin="dense"
-                      value={password}
-                      onChange={(e) => {
-                        setPassword(e.target.value);
-                        if (passwordError) setPasswordError("");
-                      }}
-                      onKeyDown={handleKeyDown}
-                      error={Boolean(passwordError)}
-                      helperText={passwordError || " "}
-                      disabled={loading}
-                      autoComplete="current-password"
-                      InputProps={{
-                        startAdornment: (
-                          <InputAdornment position="start">
-                            <LockIcon />
-                          </InputAdornment>
-                        ),
-                        endAdornment: password.trim() && (
-                          <InputAdornment position="end">
-                            <IconButton
-                              onClick={() => setShowPassword(!showPassword)}
-                              edge="end"
-                              disabled={loading}
-                              type="button"
-                              aria-label={
-                                showPassword ? "Hide password" : "Show password"
-                              }
-                            >
-                              {showPassword ? (
-                                <Visibility />
-                              ) : (
-                                <VisibilityOff />
-                              )}
-                            </IconButton>
-                          </InputAdornment>
-                        ),
-                      }}
-                    />
+    const status = error.response?.status;
+    const errorCode = error.response?.data?.error || error.response?.data?.code;
 
-                    <PrimaryButton
-                      type="submit"
-                      variant="contained"
-                      disabled={
-                        loading || !userId || password.trim().length < 8
-                      }
-                    >
-                      {loading
-                        ? content?.form?.checking || "Verifying..."
-                        : content?.form?.signInButton}
-                    </PrimaryButton>
-                  </form>
-                )}
+    // SCENARIO 1: Concurrent Login / Session Invalidated
+    if (
+      status === 401 &&
+      (errorCode === "CONCURRENT_LOGIN" ||
+        errorCode === "SESSION_EXPIRED" ||
+        errorCode === "AUTH_ERROR" ||
+        errorCode === "INVALID_TOKEN")
+    ) {
+      window.dispatchEvent(
+        new CustomEvent("auth:session-expired", {
+          detail: { reason: errorCode },
+        }),
+      );
+      store.dispatch(logoutSuccess());
+      return Promise.reject(error);
+    }
 
-                {page === "OTP" && (
-                  <LoginWithOTP
-                    userId={userId}
-                    otpData={otpData}
-                    openLoginErrorDialog={openLoginErrorDialog}
-                    onBackToHome={enableEditingBackToHome}
-                    onSessionEstablished={handleDirectSessionEstablish}
-                  />
-                )}
+    // SCENARIO 2: Access Token Expired (Try Refresh)
+    if (
+      status === 401 &&
+      errorCode === "TOKEN_EXPIRED" &&
+      !originalRequest._retry
+    ) {
+      if (isRefreshing) {
+        return new Promise(function (resolve, reject) {
+          failedQueue.push({
+            resolve: (token) => {
+              originalRequest.headers["Authorization"] = "Bearer " + token;
+              resolve(api(originalRequest));
+            },
+            reject: (err) => {
+              reject(err);
+            },
+          });
+        });
+      }
 
-                {page === "UPDATE" && (
-                  <UpdatePassword
-                    userId={userId}
-                    publicKey={publicKey}
-                    openLoginErrorDialog={openLoginErrorDialog}
-                    onUpdateSuccess={handlePasswordUpdateSuccess}
-                  />
-                )}
-              </GlassCard>
+      originalRequest._retry = true;
+      isRefreshing = true;
 
-              {/* Mobile Legal Box */}
-              <Box
-                sx={{
-                  display: { xs: "block", md: "none" },
-                  mt: 5,
-                  width: "100%",
-                }}
-              >
-                <BigHeading
-                  sx={{
-                    fontSize: { xs: "1.2rem", md: "1.5rem" },
-                    textAlign: "center",
-                    mb: 2,
-                  }}
-                >
-                  {content?.legal?.title}
-                </BigHeading>
-                <FeatureList>
-                  {content?.legal?.items.map((item, idx) => (
-                    <FeatureItem
-                      key={idx}
-                      sx={{ fontSize: { xs: "0.875rem", sm: "1rem" } }}
-                    >
-                      <Bullet /> <span style={{ flex: 1 }}>{item}</span>
-                    </FeatureItem>
-                  ))}
-                </FeatureList>
-              </Box>
-            </RightCol>
-          </Content>
-        </ContainerInner>
-      </Box>
+      try {
+        const response = await authClient.post(
+          `${resolveConfig("/LS") || ""}/auth/refresh-token`,
+          {},
+        );
 
-      <Box sx={{ width: "100%", zIndex: 2 }}>
-        <Copyright />
-      </Box>
+        let { accessToken, payloadEncryptionKey: newPayloadKey } =
+          response?.data?.data || {};
 
-      {/* Passed type dynamically here */}
-      <LoginErrorDialog
-        showErrorDialog={showDialog}
-        title={dialogConfig.heading}
-        content={dialogConfig.content}
-        type={dialogConfig.type}
-        onDialogClose={handleDialogClose}
-      />
-    </Root>
-  );
-}
+        // Fallback to check headers in case the backend sends the new key there
+        if (!newPayloadKey) {
+          newPayloadKey = response.headers["x-payload-key"];
+        }
+
+        if (accessToken) {
+          // If the backend doesn't rotate the key on refresh, fallback to the existing one in state
+          const activeKey =
+            newPayloadKey || store.getState()?.auth?.payloadEncryptionKey;
+
+          if (!activeKey) {
+            throw new Error("Missing decryption key for refreshed token.");
+          }
+
+          // Convert Base64 key and decrypt the new JWE token
+          const secretKey = Uint8Array.from(atob(activeKey), (c) =>
+            c.charCodeAt(0),
+          );
+          const { payload: user } = await jwtDecrypt(accessToken, secretKey);
+
+          // 1. Update Redux
+          store.dispatch(
+            tokenRefreshed({
+              token: accessToken,
+              user,
+              payloadEncryptionKey: activeKey,
+            }),
+          );
+
+          api.defaults.headers.common.Authorization = `Bearer ${accessToken}`;
+
+          // 2. Process Queue
+          processQueue(null, accessToken);
+
+          // 3. Retry Original Request
+          originalRequest.headers["Authorization"] = "Bearer " + accessToken;
+          return api(originalRequest);
+        } else {
+          throw new Error("No access token returned");
+        }
+      } catch (refreshError) {
+        processQueue(refreshError, null);
+        store.dispatch(logoutSuccess());
+        window.dispatchEvent(
+          new CustomEvent("auth:session-expired", {
+            detail: { reason: "SESSION_EXPIRED" },
+          }),
+        );
+        return Promise.reject(refreshError);
+      } finally {
+        isRefreshing = false;
+      }
+    }
+
+    // SCENARIO 3: Rate Limiting / Too Many Requests (429)
+    if (status === 429) {
+      const retryHeader =
+        error.response?.headers?.["retry-after"] ||
+        error.response?.headers?.["x-retry-time"];
+
+      const seconds = Number(retryHeader);
+      let waitTimeText = "a few minutes";
+
+      if (!Number.isNaN(seconds) && seconds > 0) {
+        if (seconds < 60) {
+          waitTimeText = `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+        } else {
+          const minutes = Math.ceil(seconds / 60);
+          waitTimeText = `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+        }
+      }
+      const errorMessage =
+        error?.response?.data?.message ||
+        `Please wait for ${waitTimeText} before trying again.`;
+      const rateLimitMsg = `You have made too many attempts. ${errorMessage}`;
+
+      window.dispatchEvent(
+        new CustomEvent("api:rate-limit", {
+          detail: { message: rateLimitMsg, retryAfter: seconds || null },
+        }),
+      );
+
+      return Promise.reject(error);
+    }
+
+    return Promise.reject(error);
+  },
+);
+
+export default api;
 import { createSlice } from "@reduxjs/toolkit";
 
 const initialState = {
-  menus: [],
-  selectedMenuItem: null,
-  submenuOptions: null,
+  user: null, // The decrypted user object
+  token: null, // The Access Token string
+  payloadEncryptionKey: null, // Encryption key used for request/response payloads
+  isAuthenticated: false,
+  loading: false,
+  error: null,
 };
 
-export const menuSlice = createSlice({
-  name: "menus",
+const authSlice = createSlice({
+  name: "auth",
   initialState,
   reducers: {
-    setMenus: (state, action) => {
-      state.menus = action.payload;
+    // Existing
+    setToken: (state, action) => {
+      state.token = action.payload;
     },
 
-    clearMenus: (state) => {
-      state.menus = [];
-      state.selectedMenuItem = null;
-      state.submenuOptions = null;
+    setUser: (state, action) => {
+      state.user = action.payload;
     },
-    setSelectedMenuItem: (state, action) => {
-      state.selectedMenuItem = action.payload;
+
+    // Called immediately after Login API success
+    loginSuccess: (state, action) => {
+      const { user, token, payloadEncryptionKey } = action.payload;
+
+      state.user = user;
+      state.token = token;
+      state.payloadEncryptionKey = payloadEncryptionKey || null;
+      state.isAuthenticated = true;
+      state.error = null;
+      state.loading = false;
     },
-    setSubmenuOptions: (state, action) => {
-      state.submenuOptions = action.payload;
+
+    // Called when Refresh Token API returns a new Access Token
+    tokenRefreshed: (state, action) => {
+      const { token, user, payloadEncryptionKey } = action.payload;
+
+      state.token = token;
+
+      if (user) {
+        state.user = user;
+      }
+
+      if (payloadEncryptionKey) {
+        state.payloadEncryptionKey = payloadEncryptionKey;
+      }
+
+      state.isAuthenticated = true;
+    },
+
+    // Called on Logout or Session Expiry
+    logoutSuccess: (state) => {
+      state.user = null;
+      state.token = null;
+      state.payloadEncryptionKey = null;
+      state.isAuthenticated = false;
+      state.error = null;
+      state.loading = false;
     },
   },
 });
 
-export const { setMenus, clearMenus, setSelectedMenuItem, setSubmenuOptions } =
-  menuSlice.actions;
+export const {
+  setToken,
+  setUser,
+  loginSuccess,
+  tokenRefreshed,
+  logoutSuccess,
+} = authSlice.actions;
 
-export default menuSlice.reducer;
+export default authSlice.reducer;
+import { configureStore, combineReducers } from "@reduxjs/toolkit";
+import {
+  persistStore,
+  persistReducer,
+  FLUSH,
+  REHYDRATE,
+  PAUSE,
+  PERSIST,
+  PURGE,
+  REGISTER,
+} from "redux-persist";
+import undoable from "redux-undo";
+
+import menuReducer from "./slices/menuSlice";
+import authReducer from "./slices/authSlice";
+import tabReducer from "./slices/tabSlice";
+import uiReducer from "./slices/uiSlice";
+import appConfigReducer from "./slices/appConfigSlice";
+import templateReducer from "../features/reportTemplateBuilder/store/templateSlice";
+import configReducer from "../features/reportTemplateBuilder/store/configSlice";
+
+/* Persist Configs */
+const storageSession = {
+  getItem: (key) =>
+    Promise.resolve(JSON.parse(window.sessionStorage.getItem(key) || null)),
+  setItem: (key, value) =>
+    Promise.resolve(window.sessionStorage.setItem(key, JSON.stringify(value))),
+  removeItem: (key) => Promise.resolve(window.sessionStorage.removeItem(key)),
+};
+
+const authPersistConfig = {
+  key: "auth",
+  storage: storageSession,
+  whitelist: ["token", "user"],
+};
+
+const menuPersistConfig = {
+  key: "menu",
+  storage: storageSession,
+  whitelist: ["menus"],
+};
+
+const tabPersistConfig = {
+  key: "tab",
+  storage: storageSession,
+  whitelist: ["tabId"],
+};
+
+/* Undoable Template Reducer */
+
+const undoableTemplateReducer = undoable(templateReducer, {
+  limit: 50,
+  filter: (action) => {
+    const undoableActions = [
+      "template/updateCell",
+      "template/updateCellRender",
+      "template/updateCellFormat",
+      "template/updateCellSource",
+      "template/addColumn",
+      "template/removeColumn",
+      "template/updateColumn",
+      "template/updateColumnFormat",
+      "template/addRow",
+      "template/removeRow",
+      "template/updateRow",
+      "template/reorderRows",
+      "template/updateDynamicConfig",
+      "template/setRowHeight",
+    ];
+    return undoableActions.includes(action.type);
+  },
+});
+
+/*  Root Reducer */
+
+const rootReducer = combineReducers({
+  auth: persistReducer(authPersistConfig, authReducer),
+  menus: persistReducer(menuPersistConfig, menuReducer),
+  tab: persistReducer(tabPersistConfig, tabReducer),
+  ui: uiReducer,
+  appConfig: appConfigReducer,
+  template: undoableTemplateReducer,
+  config: configReducer,
+});
+
+/**
+ * Redux store
+ *
+ * @author v1018404
+ */
+export const store = configureStore({
+  reducer: rootReducer,
+  middleware: (getDefaultMiddleware) =>
+    getDefaultMiddleware({
+      serializableCheck: {
+        ignoredActions: [FLUSH, REHYDRATE, PAUSE, PERSIST, PURGE, REGISTER],
+      },
+      immutableCheck: false,
+    }),
+});
+
+export const persistor = persistStore(store);import React, { useEffect, useContext } from "react";
+import { Navigate, Outlet } from "react-router-dom";
+import { useSelector } from "react-redux";
+import { AuthContext } from "../context/AuthContext";
+
+const PrivateRouter = () => {
+  const { token, user } = useSelector((state) => state.auth);
+  const tabId = useSelector((state) => state.tab.tabId);
+
+  // Use the global context trigger
+  const { triggerSessionDialog } = useContext(AuthContext);
+
+  useEffect(() => {
+    // Only listen if logged in
+    if (!user?.userId || !tabId) return;
+
+    const bc = new BroadcastChannel("auth");
+
+    const handleMessage = (event) => {
+      const { type, userId: eventUserId, tabId: eventTabId } = event.data || {};
+
+      // If same user logs in on a different tab
+      if (
+        type === "USER_LOGGED_IN" &&
+        eventUserId === user.userId &&
+        eventTabId !== tabId
+      ) {
+        // Trigger the global dialog with the correct reason
+        triggerSessionDialog("CONCURRENT_LOGIN");
+      }
+    };
+
+    bc.onmessage = handleMessage;
+
+    return () => {
+      bc.close();
+    };
+  }, [user, tabId, triggerSessionDialog]);
+
+  if (!token) {
+    return <Navigate to="/" replace />;
+  }
+
+  // No local dialogs here! Just the content.
+  return <Outlet />;
+};
+
+export default PrivateRouter;
+import React, { useMemo, Suspense } from "react";
+import {
+  createBrowserRouter,
+  RouterProvider,
+  Navigate,
+} from "react-router-dom";
+import { useSelector } from "react-redux";
+import { Box, CircularProgress, Typography } from "@mui/material";
+
+import PrivateRouter from "./PrivateRouter";
+import NotFound from "../pages/NotFound";
+import ServerError from "../pages/ServerError";
+import CommonLayout from "../layout/CommonLayout";
+import SubmenuSelectionPage from "../pages/SubmenuSelectionPage";
+import { generateRouteObjects } from "./RouteGenerator";
+import Help from "../features/help/Help";
+import LaunchScreen from "../components/live-countdown/LaunchScreen";
+
+// Page Loader
+const PageLoader = () => (
+  <Box
+    sx={{
+      position: "fixed",
+      inset: 0,
+      display: "flex",
+      flexDirection: "column",
+      justifyContent: "center",
+      alignItems: "center",
+      background:
+        "linear-gradient(to bottom right, rgba(20,20,30,0.95), rgba(10,10,15,0.98))",
+      zIndex: 9999,
+      gap: 3,
+    }}
+  >
+    <CircularProgress
+      size={64}
+      thickness={4.5}
+      sx={{
+        color: "primary.main",
+        filter: "drop-shadow(0px 0px 12px rgba(25,118,210,0.5))",
+      }}
+    />
+
+    <Typography
+      variant="body2"
+      sx={{
+        color: "rgba(255,255,255,0.7)",
+        fontWeight: 500,
+        letterSpacing: "1px",
+        textTransform: "uppercase",
+        fontSize: "0.75rem",
+      }}
+    >
+      Loading FinCore Portal...
+    </Typography>
+  </Box>
+);
+
+const DynamicLayout = () => (
+  <Suspense fallback={<PageLoader />}>
+    <CommonLayout />
+  </Suspense>
+);
+
+// IMPORTANT: Handle unmatched routes based on authentication state.
+const RouteFallback = () => {
+  const isAuthenticated = useSelector((state) => state.auth.isAuthenticated);
+
+  if (!isAuthenticated) {
+    return <Navigate to="/" replace />;
+  }
+
+  return <NotFound />;
+};
+
+const AppRouter = () => {
+  const menus = useSelector((state) => state.menus.menus);
+
+  const router = useMemo(() => {
+    const dynamicRoutes = generateRouteObjects(menus || []);
+
+    const routeConfig = [
+      // Public launch / login route
+      {
+        path: "/",
+        element: <LaunchScreen />,
+        errorElement: <ServerError />,
+      },
+
+      {
+        path: "/server-error",
+        element: <ServerError />,
+      },
+
+      // Protected routes
+      {
+        element: <PrivateRouter />,
+        errorElement: <ServerError />,
+        children: [
+          {
+            element: <DynamicLayout />,
+            children: [
+              {
+                path: "/help",
+                element: <Help />,
+              },
+              {
+                path: "/choose-option/:mainMenuTitle",
+                element: <SubmenuSelectionPage />,
+              },
+              ...dynamicRoutes,
+            ],
+          },
+        ],
+      },
+
+      // CRITICAL: Authentication-aware fallback
+      {
+        path: "*",
+        element: <RouteFallback />,
+        errorElement: <ServerError />,
+      },
+    ];
+
+    return createBrowserRouter(routeConfig);
+  }, [menus]);
+
+  return (
+    <Suspense fallback={<PageLoader />}>
+      <RouterProvider router={router} />
+    </Suspense>
+  );
+};
+
+export default AppRouter;
