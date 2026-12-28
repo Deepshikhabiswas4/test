@@ -1,394 +1,11 @@
-import axios from "axios";
-import { jwtDecrypt } from "jose"; // <-- Added import
-import { resolveConfig } from "../config/EnvironmentConfig";
-import { tokenRefreshed, logoutSuccess } from "../store/slices/authSlice";
-import { encryptPayload, decryptPayload } from "../utils/cryptoUtil";
-
-let store;
-
-export const injectStore = (_store) => {
-  store = _store;
-};
-
-const api = axios.create({
-  baseURL: "",
-  withCredentials: true,
-  headers: {
-    "Content-Type": "application/json",
-  },
-});
-
-const authClient = axios.create({
-  baseURL: "",
-  withCredentials: true,
-  headers: {
-    "Content-Type": "application/json",
-  },
-});
-
-// --- Request Interceptor ---
-api.interceptors.request.use(
-  async (config) => {
-    const state = store?.getState();
-    const token = state?.auth?.token;
-    const sessionKey = state?.auth?.payloadEncryptionKey;
-
-    const isRefreshRequest = config.url?.includes("/auth/refresh-token");
-    const isLoginRequest = config.url?.includes("/auth/login");
-    if (!isRefreshRequest && !isLoginRequest && token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
-
-    if (!config.headers["X-Request-Type"]) {
-      config.headers["X-Request-Type"] = "*";
-    }
-
-    const excludedUrls = [
-      "/auth/",
-      "/admin-support/",
-      "/report-builder/",
-      "/template-config/",
-      "/reports/",
-      "/communication/",
-    ];
-
-    const shouldSkipEncryption = excludedUrls.some((url) =>
-      config.url?.includes(url),
-    );
-
-    if (
-      !shouldSkipEncryption &&
-      ["post", "put", "patch"].includes(config.method?.toLowerCase()) &&
-      config.data &&
-      !(config.data instanceof FormData)
-    ) {
-      if (sessionKey) {
-        const encryptedString = await encryptPayload(config.data, sessionKey);
-        config.data = encryptedString;
-        config.headers["X-Encrypted-Payload"] = "true";
-        config.headers["Content-Type"] = "application/json";
-      }
-    }
-    return config;
-  },
-  (error) => Promise.reject(error),
-);
-
-// --- Response Interceptor ---
-let isRefreshing = false;
-let failedQueue = [];
-
-const processQueue = (error, token = null) => {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
-};
-
-api.interceptors.response.use(
-  async (response) => {
-    const isEncrypted = response.headers["x-encrypted-response"] === "true";
-
-    if (isEncrypted && response.data) {
-      const state = store?.getState();
-      const sessionKey = state?.auth?.payloadEncryptionKey;
-
-      if (sessionKey) {
-        try {
-          const decryptedJsonString = await decryptPayload(
-            response.data.encryptedResponse,
-            sessionKey,
-          );
-          response.data = JSON.parse(decryptedJsonString);
-        } catch (error) {
-          console.error("Failed to decrypt response", error);
-          return Promise.reject(error);
-        }
-      }
-    }
-
-    return response;
-  },
-
-  async (error) => {
-    const originalRequest = error.config;
-
-    if (!originalRequest || originalRequest._retryCount > 2) {
-      return Promise.reject(error);
-    }
-
-    const status = error.response?.status;
-    const errorCode = error.response?.data?.error || error.response?.data?.code;
-
-    // SCENARIO 1: Concurrent Login / Session Invalidated
-    if (
-      status === 401 &&
-      (errorCode === "CONCURRENT_LOGIN" ||
-        errorCode === "SESSION_EXPIRED" ||
-        errorCode === "AUTH_ERROR" ||
-        errorCode === "INVALID_TOKEN")
-    ) {
-      window.dispatchEvent(
-        new CustomEvent("auth:session-expired", {
-          detail: { reason: errorCode },
-        }),
-      );
-      store.dispatch(logoutSuccess());
-      return Promise.reject(error);
-    }
-
-    // SCENARIO 2: Access Token Expired (Try Refresh)
-    if (
-      status === 401 &&
-      errorCode === "TOKEN_EXPIRED" &&
-      !originalRequest._retry
-    ) {
-      if (isRefreshing) {
-        return new Promise(function (resolve, reject) {
-          failedQueue.push({
-            resolve: (token) => {
-              originalRequest.headers["Authorization"] = "Bearer " + token;
-              resolve(api(originalRequest));
-            },
-            reject: (err) => {
-              reject(err);
-            },
-          });
-        });
-      }
-
-      originalRequest._retry = true;
-      isRefreshing = true;
-
-      try {
-        const response = await authClient.post(
-          `${resolveConfig("/LS") || ""}/auth/refresh-token`,
-          {},
-        );
-
-        let { accessToken, payloadEncryptionKey: newPayloadKey } =
-          response?.data?.data || {};
-
-        // Fallback to check headers in case the backend sends the new key there
-        if (!newPayloadKey) {
-          newPayloadKey = response.headers["x-payload-key"];
-        }
-
-        if (accessToken) {
-          // If the backend doesn't rotate the key on refresh, fallback to the existing one in state
-          const activeKey =
-            newPayloadKey || store.getState()?.auth?.payloadEncryptionKey;
-
-          if (!activeKey) {
-            throw new Error("Missing decryption key for refreshed token.");
-          }
-
-          // Convert Base64 key and decrypt the new JWE token
-          const secretKey = Uint8Array.from(atob(activeKey), (c) =>
-            c.charCodeAt(0),
-          );
-          const { payload: user } = await jwtDecrypt(accessToken, secretKey);
-
-          // 1. Update Redux
-          store.dispatch(
-            tokenRefreshed({
-              token: accessToken,
-              user,
-              payloadEncryptionKey: activeKey,
-            }),
-          );
-
-          api.defaults.headers.common.Authorization = `Bearer ${accessToken}`;
-
-          // 2. Process Queue
-          processQueue(null, accessToken);
-
-          // 3. Retry Original Request
-          originalRequest.headers["Authorization"] = "Bearer " + accessToken;
-          return api(originalRequest);
-        } else {
-          throw new Error("No access token returned");
-        }
-      } catch (refreshError) {
-        processQueue(refreshError, null);
-        store.dispatch(logoutSuccess());
-        window.dispatchEvent(
-          new CustomEvent("auth:session-expired", {
-            detail: { reason: "SESSION_EXPIRED" },
-          }),
-        );
-        return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
-      }
-    }
-
-    // SCENARIO 3: Rate Limiting / Too Many Requests (429)
-    if (status === 429) {
-      const retryHeader =
-        error.response?.headers?.["retry-after"] ||
-        error.response?.headers?.["x-retry-time"];
-
-      const seconds = Number(retryHeader);
-      let waitTimeText = "a few minutes";
-
-      if (!Number.isNaN(seconds) && seconds > 0) {
-        if (seconds < 60) {
-          waitTimeText = `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
-        } else {
-          const minutes = Math.ceil(seconds / 60);
-          waitTimeText = `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
-        }
-      }
-      const errorMessage =
-        error?.response?.data?.message ||
-        `Please wait for ${waitTimeText} before trying again.`;
-      const rateLimitMsg = `You have made too many attempts. ${errorMessage}`;
-
-      window.dispatchEvent(
-        new CustomEvent("api:rate-limit", {
-          detail: { message: rateLimitMsg, retryAfter: seconds || null },
-        }),
-      );
-
-      return Promise.reject(error);
-    }
-
-    return Promise.reject(error);
-  },
-);
-
-export default api;
-import { createSlice } from "@reduxjs/toolkit";
-
-const initialState = {
-  user: null, // The decrypted user object
-  token: null, // The Access Token string
-  payloadEncryptionKey: null, // Encryption key used for request/response payloads
-  isAuthenticated: false,
-  loading: false,
-  error: null,
-};
-
-const authSlice = createSlice({
-  name: "auth",
-  initialState,
-  reducers: {
-    // Existing
-    setToken: (state, action) => {
-      state.token = action.payload;
-    },
-
-    setUser: (state, action) => {
-      state.user = action.payload;
-    },
-
-    // Called immediately after Login API success
-    loginSuccess: (state, action) => {
-      const { user, token, payloadEncryptionKey } = action.payload;
-
-      state.user = user;
-      state.token = token;
-      state.payloadEncryptionKey = payloadEncryptionKey || null;
-      state.isAuthenticated = true;
-      state.error = null;
-      state.loading = false;
-    },
-
-    // Called when Refresh Token API returns a new Access Token
-    tokenRefreshed: (state, action) => {
-      const { token, user, payloadEncryptionKey } = action.payload;
-
-      state.token = token;
-
-      if (user) {
-        state.user = user;
-      }
-
-      if (payloadEncryptionKey) {
-        state.payloadEncryptionKey = payloadEncryptionKey;
-      }
-
-      state.isAuthenticated = true;
-    },
-
-    // Called on Logout or Session Expiry
-    logoutSuccess: (state) => {
-      state.user = null;
-      state.token = null;
-      state.payloadEncryptionKey = null;
-      state.isAuthenticated = false;
-      state.error = null;
-      state.loading = false;
-    },
-  },
-});
-
-export const {
-  setToken,
-  setUser,
-  loginSuccess,
-  tokenRefreshed,
-  logoutSuccess,
-} = authSlice.actions;
-
-export default authSlice.reducer;
-import { configureStore, combineReducers } from "@reduxjs/toolkit";
-import {
-  persistStore,
-  persistReducer,
-  FLUSH,
-  REHYDRATE,
-  PAUSE,
-  PERSIST,
-  PURGE,
-  REGISTER,
-} from "redux-persist";
-import undoable from "redux-undo";
-
-import menuReducer from "./slices/menuSlice";
-import authReducer from "./slices/authSlice";
-import tabReducer from "./slices/tabSlice";
-import uiReducer from "./slices/uiSlice";
-import appConfigReducer from "./slices/appConfigSlice";
-import templateReducer from "../features/reportTemplateBuilder/store/templateSlice";
-import configReducer from "../features/reportTemplateBuilder/store/configSlice";
-
-/* Persist Configs */
-const storageSession = {
-  getItem: (key) =>
-    Promise.resolve(JSON.parse(window.sessionStorage.getItem(key) || null)),
-  setItem: (key, value) =>
-    Promise.resolve(window.sessionStorage.setItem(key, JSON.stringify(value))),
-  removeItem: (key) => Promise.resolve(window.sessionStorage.removeItem(key)),
-};
-
-const authPersistConfig = {
-  key: "auth",
-  storage: storageSession,
-  whitelist: ["token", "user"],
-};
-
-const menuPersistConfig = {
-  key: "menu",
-  storage: storageSession,
-  whitelist: ["menus"],
-};
-
-const tabPersistConfig = {
-  key: "tab",
-  storage: storageSession,
-  whitelist: ["tabId"],
-};
-
-/* Undoable Template Reducer */
+import { configureStore } from "@reduxjs/toolkit";
+import { useDispatch, useSelector } from "react-redux";
+import undoable, { groupByActionTypes } from "redux-undo";
+import templateReducer from "./templateSlice";
+import configReducer from "./configSlice";
 
 const undoableTemplateReducer = undoable(templateReducer, {
-  limit: 50,
+  limit: 5,
   filter: (action) => {
     const undoableActions = [
       "template/updateCell",
@@ -404,220 +21,54 @@ const undoableTemplateReducer = undoable(templateReducer, {
       "template/updateRow",
       "template/reorderRows",
       "template/updateDynamicConfig",
-      "template/setRowHeight",
+      // "template/setRowHeight",
     ];
     return undoableActions.includes(action.type);
   },
+  groupBy: groupByActionTypes([
+    "template/updateCell", // Typing in a cell
+    "template/updateColumn", // Resizing columns
+    //"template/setRowHeight", // Resizing rows
+  ]),
 });
 
-/*  Root Reducer */
-
-const rootReducer = combineReducers({
-  auth: persistReducer(authPersistConfig, authReducer),
-  menus: persistReducer(menuPersistConfig, menuReducer),
-  tab: persistReducer(tabPersistConfig, tabReducer),
-  ui: uiReducer,
-  appConfig: appConfigReducer,
-  template: undoableTemplateReducer,
-  config: configReducer,
-});
-
-/**
- * Redux store
- *
- * @author v1018404
- */
 export const store = configureStore({
-  reducer: rootReducer,
+  reducer: {
+    template: undoableTemplateReducer,
+    config: configReducer,
+  },
   middleware: (getDefaultMiddleware) =>
     getDefaultMiddleware({
-      serializableCheck: {
-        ignoredActions: [FLUSH, REHYDRATE, PAUSE, PERSIST, PURGE, REGISTER],
-      },
+      serializableCheck: false,
       immutableCheck: false,
     }),
 });
 
-export const persistor = persistStore(store);import React, { useEffect, useContext } from "react";
-import { Navigate, Outlet } from "react-router-dom";
-import { useSelector } from "react-redux";
-import { AuthContext } from "../context/AuthContext";
+export const useAppDispatch = () => useDispatch();
+export const useAppSelector = useSelector;
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { Provider } from "react-redux";
+import { PersistGate } from "redux-persist/integration/react";
+// 1. Import QueryClient and Provider
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { persistor, store } from "./store/store.js";
+import App from "./App";
+import { injectStore } from "./config/axiosConfig.js";
+import { CacheProvider } from "@emotion/react";
 
-const PrivateRouter = () => {
-  const { token, user } = useSelector((state) => state.auth);
-  const tabId = useSelector((state) => state.tab.tabId);
+injectStore(store);
 
-  // Use the global context trigger
-  const { triggerSessionDialog } = useContext(AuthContext);
+// 2. Create the client instance
+const queryClient = new QueryClient();
 
-  useEffect(() => {
-    // Only listen if logged in
-    if (!user?.userId || !tabId) return;
-
-    const bc = new BroadcastChannel("auth");
-
-    const handleMessage = (event) => {
-      const { type, userId: eventUserId, tabId: eventTabId } = event.data || {};
-
-      // If same user logs in on a different tab
-      if (
-        type === "USER_LOGGED_IN" &&
-        eventUserId === user.userId &&
-        eventTabId !== tabId
-      ) {
-        // Trigger the global dialog with the correct reason
-        triggerSessionDialog("CONCURRENT_LOGIN");
-      }
-    };
-
-    bc.onmessage = handleMessage;
-
-    return () => {
-      bc.close();
-    };
-  }, [user, tabId, triggerSessionDialog]);
-
-  if (!token) {
-    return <Navigate to="/" replace />;
-  }
-
-  // No local dialogs here! Just the content.
-  return <Outlet />;
-};
-
-export default PrivateRouter;
-import React, { useMemo, Suspense } from "react";
-import {
-  createBrowserRouter,
-  RouterProvider,
-  Navigate,
-} from "react-router-dom";
-import { useSelector } from "react-redux";
-import { Box, CircularProgress, Typography } from "@mui/material";
-
-import PrivateRouter from "./PrivateRouter";
-import NotFound from "../pages/NotFound";
-import ServerError from "../pages/ServerError";
-import CommonLayout from "../layout/CommonLayout";
-import SubmenuSelectionPage from "../pages/SubmenuSelectionPage";
-import { generateRouteObjects } from "./RouteGenerator";
-import Help from "../features/help/Help";
-import LaunchScreen from "../components/live-countdown/LaunchScreen";
-
-// Page Loader
-const PageLoader = () => (
-  <Box
-    sx={{
-      position: "fixed",
-      inset: 0,
-      display: "flex",
-      flexDirection: "column",
-      justifyContent: "center",
-      alignItems: "center",
-      background:
-        "linear-gradient(to bottom right, rgba(20,20,30,0.95), rgba(10,10,15,0.98))",
-      zIndex: 9999,
-      gap: 3,
-    }}
-  >
-    <CircularProgress
-      size={64}
-      thickness={4.5}
-      sx={{
-        color: "primary.main",
-        filter: "drop-shadow(0px 0px 12px rgba(25,118,210,0.5))",
-      }}
-    />
-
-    <Typography
-      variant="body2"
-      sx={{
-        color: "rgba(255,255,255,0.7)",
-        fontWeight: 500,
-        letterSpacing: "1px",
-        textTransform: "uppercase",
-        fontSize: "0.75rem",
-      }}
-    >
-      Loading FinCore Portal...
-    </Typography>
-  </Box>
+createRoot(document.getElementById("root")).render(
+  <Provider store={store}>
+    <PersistGate loading={null} persistor={persistor}>
+      {/* 3. Wrap App with QueryClientProvider */}
+      <QueryClientProvider client={queryClient}>
+        <App />
+      </QueryClientProvider>
+    </PersistGate>
+  </Provider>,
 );
-
-const DynamicLayout = () => (
-  <Suspense fallback={<PageLoader />}>
-    <CommonLayout />
-  </Suspense>
-);
-
-// IMPORTANT: Handle unmatched routes based on authentication state.
-const RouteFallback = () => {
-  const isAuthenticated = useSelector((state) => state.auth.isAuthenticated);
-
-  if (!isAuthenticated) {
-    return <Navigate to="/" replace />;
-  }
-
-  return <NotFound />;
-};
-
-const AppRouter = () => {
-  const menus = useSelector((state) => state.menus.menus);
-
-  const router = useMemo(() => {
-    const dynamicRoutes = generateRouteObjects(menus || []);
-
-    const routeConfig = [
-      // Public launch / login route
-      {
-        path: "/",
-        element: <LaunchScreen />,
-        errorElement: <ServerError />,
-      },
-
-      {
-        path: "/server-error",
-        element: <ServerError />,
-      },
-
-      // Protected routes
-      {
-        element: <PrivateRouter />,
-        errorElement: <ServerError />,
-        children: [
-          {
-            element: <DynamicLayout />,
-            children: [
-              {
-                path: "/help",
-                element: <Help />,
-              },
-              {
-                path: "/choose-option/:mainMenuTitle",
-                element: <SubmenuSelectionPage />,
-              },
-              ...dynamicRoutes,
-            ],
-          },
-        ],
-      },
-
-      // CRITICAL: Authentication-aware fallback
-      {
-        path: "*",
-        element: <RouteFallback />,
-        errorElement: <ServerError />,
-      },
-    ];
-
-    return createBrowserRouter(routeConfig);
-  }, [menus]);
-
-  return (
-    <Suspense fallback={<PageLoader />}>
-      <RouterProvider router={router} />
-    </Suspense>
-  );
-};
-
-export default AppRouter;
