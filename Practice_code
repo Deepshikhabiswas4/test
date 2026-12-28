@@ -1,370 +1,135 @@
-import { Box } from "@mui/material";
-import React from "react";
-import { Outlet } from "react-router-dom";
-
-
-const FullscreenLayout = () => {
-  return (
-    <Box sx={{ display: "flex", width: "100%", minHeight: "100vh" }}>
-      <Box
-        component="main"
-        sx={{ flexGrow: 1, width: "100%", minHeight: "100vh", p: 0 }}
-      >
-        <Outlet />
-      </Box>
-    </Box>
-  );
-};
-
-export default FullscreenLayout;
-import React, { useMemo } from "react";
-import { Breadcrumbs, Link, Typography, Box } from "@mui/material";
-import NavigateNextIcon from "@mui/icons-material/NavigateNext";
+import React, { useMemo, Suspense } from "react";
+import {
+  createBrowserRouter,
+  RouterProvider,
+  Navigate,
+} from "react-router-dom";
 import { useSelector } from "react-redux";
-import { getParentMenu } from "../utils/CommonUtilities";
-import useNavigateToPage from "../hooks/useNavigateToPage";
-import { getIconComponent } from "../utils/IconUtils";
+import { Box, CircularProgress, Typography } from "@mui/material";
 
+import PrivateRouter from "./PrivateRouter";
+import NotFound from "../pages/NotFound";
+import ServerError from "../pages/ServerError";
+import CommonLayout from "../layout/CommonLayout";
+import SubmenuSelectionPage from "../pages/SubmenuSelectionPage";
+import { generateRouteObjects } from "./RouteGenerator";
+import Help from "../features/help/Help";
+import LaunchScreen from "../components/live-countdown/LaunchScreen";
 
-const STATIC_BREADCRUMBS = {
-  "/home": {
-    id: "help",
-    title: "Home",
-    icon: "Home",
-    route: "/home",
-  },
-  "/help": {
-    id: "help",
-    title: "Help",
-    icon: "Help",
-    route: "/help",
-  },
-};
-
-const AppBreadcrumbs = () => {
-  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
-  const menus = useSelector((state) => state.menus.menus);
-  const { navigateToPage } = useNavigateToPage();
-  const currentPathname = window.location.pathname;
-
-  const breadcrumbs = useMemo(() => {
-    if (STATIC_BREADCRUMBS[currentPathname]) {
-      return [STATIC_BREADCRUMBS[currentPathname]];
-    }
-
-    if (!selectedMenuItem) return [];
-
-    // If selected menu has children & matches route
-    if (
-      selectedMenuItem.hasChildren &&
-      selectedMenuItem.route === currentPathname
-    ) {
-      const firstChild = selectedMenuItem.children?.[0];
-      return firstChild ? [selectedMenuItem, firstChild] : [selectedMenuItem];
-    }
-
-    // If top-level menu with children
-    if (selectedMenuItem.hasChildren) {
-      return [selectedMenuItem];
-    }
-
-    // If selected menu is child → show parent + child
-    const parentMenu = getParentMenu(selectedMenuItem, menus);
-
-    if (!parentMenu) {
-      return [selectedMenuItem];
-    }
-
-    return [parentMenu, selectedMenuItem];
-  }, [selectedMenuItem, currentPathname, menus]);
-
-  if (!breadcrumbs.length) return null;
-
-  return (
-    <Breadcrumbs
-      separator={<NavigateNextIcon fontSize="small" />}
-      aria-label="breadcrumb"
-    >
-      {breadcrumbs.map((item, index) => {
-        const isLast = index === breadcrumbs.length - 1;
-        const IconComponent = getIconComponent(item.icon || "Apps");
-
-        const label = (
-          <Box display="flex" alignItems="center" gap={0.75}>
-            <IconComponent fontSize="small" />
-            <span>{item.title}</span>
-          </Box>
-        );
-
-        return isLast ? (
-          <Typography key={item.id} color="text.primary" fontWeight={600}>
-            {label}
-          </Typography>
-        ) : (
-          <Link
-            key={item.id}
-            underline="hover"
-            // color="text.secondary" // ← dull/grey parent
-            // color="primary.main"
-            fontWeight={600}
-            sx={{ cursor: "pointer" }}
-            onClick={() => navigateToPage(item)}
-          >
-            {label}
-          </Link>
-        );
-      })}
-    </Breadcrumbs>
-  );
-};
-
-export default AppBreadcrumbs;
-
-
-
-import React, { useMemo, useState, useCallback, useEffect } from "react";
-import { Box, Paper, Typography } from "@mui/material";
-import { Outlet } from "react-router-dom";
-import { useSelector } from "react-redux";
-import LayoutHeader from "../components/LayoutHeader";
-import SideBar from "../components/SideBar/SideBar";
-import { getParentMenu } from "../utils/CommonUtilities";
-import { getIconComponent } from "../utils/IconUtils";
-import useNavigateToPage from "../hooks/useNavigateToPage";
-
-const drawerWidth = 270;
-
-const UnifiedLayout = () => {
-  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
-  const menus = useSelector((state) => state.menus.menus);
-  const isComponentFullscreen = useSelector(
-    (state) => state.ui.isComponentFullscreen
-  );
-
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [showComponentTitle, setShowComponentTitle] = useState(true);
-  const { navigateToPage } = useNavigateToPage();
-
-  const handleDrawerToggle = useCallback(() => {
-    setMobileOpen((prev) => !prev);
-  }, []);
-
-  const title = useMemo(() => {
-    if (!selectedMenuItem) return "";
-
-    if (Object.hasOwn(selectedMenuItem, "hasChildren")) {
-      return selectedMenuItem.title;
-    }
-
-    const parentMenu = getParentMenu(selectedMenuItem, menus);
-    if (!parentMenu) return selectedMenuItem.title;
-
-    return `${parentMenu.title} > ${selectedMenuItem.title}`;
-  }, [menus, selectedMenuItem]);
-
-  useEffect(() => {
-    if (!showComponentTitle) {
-      setShowComponentTitle(true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedMenuItem]);
-
-  return (
-    <Box
+// Page Loader
+const PageLoader = () => (
+  <Box
+    sx={{
+      position: "fixed",
+      inset: 0,
+      display: "flex",
+      flexDirection: "column",
+      justifyContent: "center",
+      alignItems: "center",
+      background:
+        "linear-gradient(to bottom right, rgba(20,20,30,0.95), rgba(10,10,15,0.98))",
+      zIndex: 9999,
+      gap: 3,
+    }}
+  >
+    <CircularProgress
+      size={64}
+      thickness={4.5}
       sx={{
-        display: "flex",
-        minHeight: "100vh",
+        color: "primary.main",
+        filter: "drop-shadow(0px 0px 12px rgba(25,118,210,0.5))",
+      }}
+    />
+
+    <Typography
+      variant="body2"
+      sx={{
+        color: "rgba(255,255,255,0.7)",
+        fontWeight: 500,
+        letterSpacing: "1px",
+        textTransform: "uppercase",
+        fontSize: "0.75rem",
       }}
     >
-      {!isComponentFullscreen && (
-        <>
-          <LayoutHeader
-            drawerWidth={drawerWidth}
-            title={title}
-            navigateToPage={navigateToPage}
-            handleDrawerToggle={handleDrawerToggle}
-          />
+      Loading FinCore Portal...
+    </Typography>
+  </Box>
+);
 
-          <SideBar
-            drawerWidth={drawerWidth}
-            getIconComponent={getIconComponent}
-            mobileOpen={mobileOpen}
-            handleDrawerToggle={handleDrawerToggle}
-          />
-        </>
-      )}
+const DynamicLayout = () => (
+  <Suspense fallback={<PageLoader />}>
+    <CommonLayout />
+  </Suspense>
+);
 
-      <Box
-        component="main"
-        sx={{
-          flexGrow: 1,
-          width: isComponentFullscreen
-            ? "100%"
-            : { xs: "100%", md: `calc(100% - ${drawerWidth}px)` },
-          p: isComponentFullscreen ? 0 : 3,
-          pt: isComponentFullscreen ? 0 : 11,
-          minHeight: isComponentFullscreen ? "100vh" : "calc(100vh - 88px)",
-          transition: "all 0.3s ease-in-out",
-        }}
-      >
-        <Box>
-          {showComponentTitle && !isComponentFullscreen && (
-            <Paper
-              elevation={2}
-              sx={{
-                p: 2,
-                mb: 4,
-                borderRadius: 1,
-              }}
-            >
-              <Typography
-                variant="h4"
-                color="textPrimary"
-                sx={{
-                  fontWeight: 700,
-                  letterSpacing: "-0.02em",
-                }}
-              >
-                {title}
-              </Typography>
-            </Paper>
-          )}
+// IMPORTANT: Handle unmatched routes based on authentication state.
+const RouteFallback = () => {
+  const isAuthenticated = useSelector((state) => state.auth.isAuthenticated);
 
-          <Box>
-            <Outlet context={{ setShowComponentTitle }} />
-          </Box>
-        </Box>
-      </Box>
-    </Box>
-  );
+  if (!isAuthenticated) {
+    return <Navigate to="/" replace />;
+  }
+
+  return <NotFound />;
 };
 
-export default React.memo(UnifiedLayout);
-import React, { useMemo, useState, useCallback, useEffect } from "react";
-import { Box, Paper } from "@mui/material";
-import { Outlet } from "react-router-dom";
-import { useSelector } from "react-redux";
-
-import LayoutHeader from "../components/layout/LayoutHeader";
-import SideBar from "../components/SideBar/SideBar";
-import { getParentMenu } from "../utils/CommonUtilities";
-import { getIconComponent } from "../utils/IconUtils";
-import useNavigateToPage from "../hooks/useNavigateToPage";
-import AppBreadcrumbs from "./AppBreadcrumbs";
-
-const drawerWidth = 270;
-
-const CommonLayout = () => {
-  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
+const AppRouter = () => {
   const menus = useSelector((state) => state.menus.menus);
 
-  // Read persistent fullscreen state
-  const isComponentFullscreen = useSelector(
-    (state) => state.ui.isComponentFullscreen,
-  );
+  const router = useMemo(() => {
+    const dynamicRoutes = generateRouteObjects(menus || []);
 
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [showComponentTitle, setShowComponentTitle] = useState(true);
-  const { navigateToPage } = useNavigateToPage();
+    const routeConfig = [
+      // Public launch / login route
+      {
+        path: "/",
+        element: <LaunchScreen />,
+        errorElement: <ServerError />,
+      },
 
-  const handleDrawerToggle = useCallback(() => {
-    setMobileOpen((prev) => !prev);
-  }, []);
+      {
+        path: "/server-error",
+        element: <ServerError />,
+      },
 
-  const title = useMemo(() => {
-    if (!selectedMenuItem) return "";
+      // Protected routes
+      {
+        element: <PrivateRouter />,
+        errorElement: <ServerError />,
+        children: [
+          {
+            element: <DynamicLayout />,
+            children: [
+              {
+                path: "/help",
+                element: <Help />,
+              },
+              {
+                path: "/choose-option/:mainMenuTitle",
+                element: <SubmenuSelectionPage />,
+              },
+              ...dynamicRoutes,
+            ],
+          },
+        ],
+      },
 
-    if (Object.hasOwn(selectedMenuItem, "hasChildren")) {
-      return selectedMenuItem.title;
-    }
+      // CRITICAL: Authentication-aware fallback
+      {
+        path: "*",
+        element: <RouteFallback />,
+        errorElement: <ServerError />,
+      },
+    ];
 
-    const parentMenu = getParentMenu(selectedMenuItem, menus);
-    if (!parentMenu) return selectedMenuItem.title;
-
-    return `${parentMenu.title} > ${selectedMenuItem.title}`;
-  }, [menus, selectedMenuItem]);
-
-  // Reset title component visibility on route switch
-  useEffect(() => {
-    if (!showComponentTitle) {
-      setShowComponentTitle(true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedMenuItem]);
-
-  const outletContextValue = useMemo(() => ({ setShowComponentTitle }), []);
+    return createBrowserRouter(routeConfig);
+  }, [menus]);
 
   return (
-    <Box
-      sx={{
-        display: "flex",
-        minHeight: "100vh",
-        backgroundColor: (theme) => theme.palette.background.default,
-      }}
-    >
-      {/* Sidebar and Header are cleanly omitted in Fullscreen Mode */}
-      {!isComponentFullscreen && (
-        <>
-          <LayoutHeader
-            drawerWidth={drawerWidth}
-            title={title}
-            navigateToPage={navigateToPage}
-            handleDrawerToggle={handleDrawerToggle}
-          />
-          <SideBar
-            drawerWidth={drawerWidth}
-            getIconComponent={getIconComponent}
-            mobileOpen={mobileOpen}
-            handleDrawerToggle={handleDrawerToggle}
-          />
-        </>
-      )}
-
-      {/* Main Content Area */}
-      <Box
-        component="main"
-        sx={{
-          flexGrow: 1,
-          // Adapts to 100% width and removes top layout padding automatically in Fullscreen
-          width: isComponentFullscreen
-            ? "100%"
-            : { xs: "100%", md: `calc(100% - ${drawerWidth}px)` },
-          p: isComponentFullscreen ? 0 : { xs: 2, sm: 3, md: 4 },
-          pt: isComponentFullscreen ? 0 : { xs: 9, sm: 10, md: 11 },
-          minHeight: isComponentFullscreen ? "100vh" : "calc(100vh - 88px)",
-          transition: "all 0.3s ease-in-out",
-          overflowX: "hidden",
-        }}
-      >
-        <Box sx={{ width: "100%", maxWidth: "100%" }}>
-          {showComponentTitle && !isComponentFullscreen && (
-            <Paper
-              elevation={2}
-              sx={{
-                display: { xs: "block", md: "none" },
-                p: { xs: 1.5, sm: 2 },
-                mb: { xs: 2, md: 4 },
-                borderRadius: 1,
-              }}
-            >
-              <AppBreadcrumbs />
-            </Paper>
-          )}
-
-          <Box
-            sx={{
-              width: "100%",
-              minWidth: 0,
-              overflowX: "hidden",
-              overflowY: "hidden",
-            }}
-          >
-            <Outlet context={outletContextValue} />
-          </Box>
-        </Box>
-      </Box>
-    </Box>
+    <Suspense fallback={<PageLoader />}>
+      <RouterProvider router={router} />
+    </Suspense>
   );
 };
 
-export default React.memo(CommonLayout);
+export default AppRouter;
