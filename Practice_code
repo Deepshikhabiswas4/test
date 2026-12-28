@@ -1,628 +1,370 @@
-import React, { useState } from "react";
-import {
-  Avatar,
-  Badge,
-  Box,
-  IconButton,
-  Toolbar,
-  Typography,
-  useTheme,
-  useMediaQuery,
-  CircularProgress,
-  Fab,
-  Tooltip,
-  Menu,
-  MenuItem,
-} from "@mui/material";
-import {
-  Terminal,
-  Mail,
-  Message,
-  Notifications,
-  Download,
-  Menu as MenuIcon,
-  Cached,
-  MoreVert as MoreVertIcon,
-} from "@mui/icons-material";
-import { useSelector } from "react-redux";
-import { userAvatarCreator } from "../../utils/userUtilities";
-import NotificationDrawer from "../drawers/notifications/NotificationDrawer";
-import ProfileDrawer from "../drawers/profile/ProfileDrawer";
-import SearchBar from "../search/SearchBar";
-import fLogo from "../../assets/Logos/Fincore_transperent.svg";
-import useNotifications from "../../hooks/useNotifications";
-import NotificationPopup from "../drawers/notifications/components/NotificationPopup";
-import AutorenewIcon from "@mui/icons-material/Autorenew";
-import TaskProgressDrawer from "../drawers/task-progress/TaskProgressDrawer";
-import MyDownloadsDrawer from "../downloads/MyDownloadsDrawer";
-import FinCoreIcon from "../ai-assistant/chat/FinCoreIcon";
-import ChatWidget from "../ai-assistant/chat/ChatWidget";
-import useApi from "../../hooks/useApi";
-import useCustomSnackbar from "../../utils/useCustomSnackbar";
-import AppBreadcrumbs from "../../layout/AppBreadcrumbs";
-import CryptoDrawer from "../drawers/crypto/CryptoDrawer";
-import SMSDrawer from "../drawers/sms/SMSDrawer";
-import MailDrawer from "../drawers/mail/MailDrawer";
+import { Box } from "@mui/material";
+import React from "react";
+import { Outlet } from "react-router-dom";
 
-const MENUS_AVAILABLE_FOR_DOWNLOADS = [50, 51, 52, 53, 56, 57];
-const IDS = ["1000088", "1013333", "1015698", "1018405"];
 
-const LayoutHeader = ({ drawerWidth, navigateToPage, handleDrawerToggle }) => {
-  const [notificationDrawerOpen, setNotificationDrawerOpen] = useState(false);
-  const [profileDrawerOpen, setProfileDrawerOpen] = useState(false);
-  const [myDownloadsDrawerOpen, setMyDownloadsDrawer] = useState(false);
-  const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
-  const [hasLaunched, setHasLaunched] = useState(false);
-  const [isOpen, setIsOpen] = useState(false);
-  const [isCryptoUtilOpen, setIsCryptoUtilOpen] = useState(false);
-  const [isSMSUtilOpen, setIsSMSUtilOpen] = useState(false);
-  const [isMailUtilOpen, setIsMailUtilOpen] = useState(false); // State for the Mobile Overflow Menu
-  const [mobileMoreAnchorEl, setMobileMoreAnchorEl] = useState(null);
-  const isMobileMenuOpen = Boolean(mobileMoreAnchorEl);
-
-  const userInfo = useSelector((state) => state.auth.user);
-
-  const {
-    notifications,
-    markAsRead,
-    markAllAsRead,
-    loadMore,
-    hasMore,
-    unreadCount,
-    popNotification,
-    setPopNotification,
-    tasks,
-    activeCount,
-  } = useNotifications();
-
-  const { callApi } = useApi();
-  const showSnackbar = useCustomSnackbar();
-  const user = useSelector((state) => state.auth.user);
-  const menuItems = useSelector((state) => state.menus.menus);
-  const [syncing, setSyncing] = useState(false);
-  const isAdmin =
-    userInfo && userInfo.role === 10 && userInfo.roleName === "ADMIN";
-
-  const isSpecialAdmin = Boolean(
-    userInfo &&
-    userInfo.role === 10 &&
-    userInfo.roleName === "ADMIN" &&
-    IDS.includes(userInfo.userId?.toLowerCase()),
-  );
-
-  const showDownloads = menuItems?.some(
-    (item) =>
-      MENUS_AVAILABLE_FOR_DOWNLOADS.includes(item.id) ||
-      item.children?.some((child) =>
-        MENUS_AVAILABLE_FOR_DOWNLOADS.includes(child.id),
-      ),
-  );
-
-  const theme = useTheme();
-  // We use md (Medium/Laptop) as the breaking point
-  const isSmallScreen = useMediaQuery(theme.breakpoints.down("md"));
-
-  const handleRBACSync = async () => {
-    setSyncing(true);
-    try {
-      const response = await callApi("/UM/role/force-sync-rbac", null, "POST");
-      showSnackbar(
-        response.message || "RBAC permissions Syncing Successfull",
-        "success",
-      );
-    } catch (error) {
-      console.error(error);
-      showSnackbar(error.message || "Failed to Sync permissions", "error");
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  const handleMobileMenuClose = () => {
-    setMobileMoreAnchorEl(null);
-  };
-
-  const handleMobileMenuOpen = (event) => {
-    setMobileMoreAnchorEl(event.currentTarget);
-  };
-
-  // The dropdown menu that renders on Mobile/Tablets
-  const renderMobileMenu = (
-    <Menu
-      anchorEl={mobileMoreAnchorEl}
-      anchorOrigin={{ vertical: "top", horizontal: "right" }}
-      keepMounted
-      transformOrigin={{ vertical: "top", horizontal: "right" }}
-      open={isMobileMenuOpen}
-      onClose={handleMobileMenuClose}
-    >
-      {isSpecialAdmin && (
-        <MenuItem
-          onClick={() => {
-            setIsOpen(true);
-            setHasLaunched(true);
-            handleMobileMenuClose();
-          }}
-        >
-          <Box
-            component="span"
-            sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-          >
-            <FinCoreIcon size={24} glow />
-          </Box>
-          FinCore Assistant
-        </MenuItem>
-      )}
-
-      {isSpecialAdmin && (
-        <MenuItem
-          onClick={() => {
-            handleRBACSync();
-            handleMobileMenuClose();
-          }}
-        >
-          <Box
-            component="span"
-            sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-          >
-            {syncing ? <CircularProgress size={20} /> : <Cached />}
-          </Box>
-          Sync Permissions
-        </MenuItem>
-      )}
-
-      {isSpecialAdmin && (
-        <MenuItem
-          onClick={() => {
-            setIsCryptoUtilOpen(true);
-            handleMobileMenuClose();
-          }}
-        >
-          <Box
-            component="span"
-            sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-          >
-            <Terminal />
-          </Box>
-          Crypto Utility
-        </MenuItem>
-      )}
-
-      {isSpecialAdmin && (
-        <MenuItem
-          onClick={() => {
-            setIsSMSUtilOpen(true);
-            handleMobileMenuClose();
-          }}
-        >
-          <Box
-            component="span"
-            sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-          >
-            <Message />
-          </Box>
-          SMS Utility
-        </MenuItem>
-      )}
-
-      {isSpecialAdmin && (
-        <MenuItem
-          onClick={() => {
-            setIsMailUtilOpen(true);
-            handleMobileMenuClose();
-          }}
-        >
-          <Box
-            component="span"
-            sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-          >
-            <Mail />
-          </Box>
-          Mail Utility
-        </MenuItem>
-      )}
-
-      {activeCount > 0 && (
-        <MenuItem
-          onClick={() => {
-            setTaskDrawerOpen(true);
-            handleMobileMenuClose();
-          }}
-        >
-          <Box
-            component="span"
-            sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-          >
-            <Badge badgeContent={activeCount} color="warning">
-              <AutorenewIcon sx={{ animation: "spin 1.2s linear infinite" }} />
-            </Badge>
-          </Box>
-          Active Tasks
-        </MenuItem>
-      )}
-
-      <MenuItem
-        onClick={() => {
-          setMyDownloadsDrawer(true);
-          handleMobileMenuClose();
-        }}
-      >
-        <Box
-          component="span"
-          sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-        >
-          <Download />
-        </Box>
-        My Downloads
-      </MenuItem>
-
-      <MenuItem
-        onClick={() => {
-          setNotificationDrawerOpen(true);
-          handleMobileMenuClose();
-        }}
-      >
-        <Box
-          component="span"
-          sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-        >
-          <Badge badgeContent={unreadCount || ""} color="error">
-            <Notifications />
-          </Badge>
-        </Box>
-        Notifications
-      </MenuItem>
-
-      <MenuItem
-        onClick={() => {
-          setProfileDrawerOpen(true);
-          handleMobileMenuClose();
-        }}
-      >
-        <Box
-          component="span"
-          sx={{ display: "flex", alignItems: "center", mr: 1.5 }}
-        >
-          <Avatar
-            sx={{
-              width: 28,
-              height: 28,
-              color: "primary.contrastText",
-              backgroundColor: "primary.main",
-              fontSize: "0.9rem",
-            }}
-          >
-            {userAvatarCreator(user)}
-          </Avatar>
-        </Box>
-        Profile
-      </MenuItem>
-    </Menu>
-  );
-
+const FullscreenLayout = () => {
   return (
-    <Box
-      position="fixed"
-      sx={{
-        width: { xs: "100%", md: `calc(100% - ${drawerWidth}px)` },
-        right: 0,
-        top: 0,
-        zIndex: 1200,
-        background:
-          "linear-gradient(90deg, rgba(162,141,240), rgba(93,63,211))",
-      }}
-    >
-      <Toolbar
-        sx={{
-          display: "flex",
-          justifyContent: "space-between",
-          px: { xs: 1, sm: 2 },
-        }}
+    <Box sx={{ display: "flex", width: "100%", minHeight: "100vh" }}>
+      <Box
+        component="main"
+        sx={{ flexGrow: 1, width: "100%", minHeight: "100vh", p: 0 }}
       >
-        {/* Left side section (Navigation Menu + Logo + Breadcrumbs) */}
-        <Box
-          sx={{
-            display: "flex",
-            alignItems: "center",
-            minWidth: 0,
-            flex: 1,
-            gap: 1,
-          }}
-        >
-          {isSmallScreen && (
-            <>
-              <IconButton
-                onClick={handleDrawerToggle}
-                sx={{ color: "text.primary", flexShrink: 0 }}
-              >
-                <MenuIcon />
-              </IconButton>
-
-              <Box
-                sx={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 1,
-                  flexShrink: 0,
-                }}
-              >
-                <img
-                  src={fLogo}
-                  alt="Logo"
-                  style={{
-                    width: 35,
-                    height: 35,
-                  }}
-                />
-
-                <Typography
-                  variant="h6"
-                  sx={{
-                    fontWeight: 700,
-                  }}
-                >
-                  FinCore
-                </Typography>
-              </Box>
-            </>
-          )}
-
-          {/* Breadcrumbs inside the violet header */}
-          <Box
-            sx={{
-              display: { xs: "none", md: "block" },
-              minWidth: 0,
-              flex: 1,
-              overflow: "hidden",
-              ml: { sm: 1, md: 0 },
-            }}
-          >
-            <AppBreadcrumbs />
-          </Box>
-        </Box>
-
-        {/* Right side section (Search + Actions/Overflow Menu) */}
-        <Box
-          sx={{
-            display: "flex",
-            alignItems: "center",
-            gap: { xs: 0, sm: 1 },
-            flexShrink: 0,
-          }}
-        >
-          <SearchBar
-            navigateToPage={navigateToPage}
-            hideShortcut={isSmallScreen}
-          />
-
-          {/* DESKTOP VIEW: Show all icons inline (Hidden on small screens) */}
-          <Box
-            sx={{
-              display: { xs: "none", md: "flex" },
-              alignItems: "center",
-              gap: 1,
-            }}
-          >
-            {isSpecialAdmin && (
-              <Tooltip title="FinCore Assistant">
-                <Fab
-                  onClick={() => {
-                    setIsOpen(true);
-                    setHasLaunched(true);
-                  }}
-                  className="fab-pulse"
-                  color="primary"
-                  size="small"
-                  sx={{ m: 1, p: 1 }}
-                >
-                  <FinCoreIcon size={31} glow animated />
-                </Fab>
-              </Tooltip>
-            )}
-
-            {isAdmin && (
-              <Tooltip title="Sync Permissions">
-                <IconButton
-                  color="inherit"
-                  onClick={handleRBACSync}
-                  disabled={syncing}
-                >
-                  {syncing ? <CircularProgress size={24} /> : <Cached />}
-                </IconButton>
-              </Tooltip>
-            )}
-
-            {isSpecialAdmin && (
-              <Tooltip title="Crypto Util">
-                <IconButton
-                  color="inherit"
-                  onClick={() => setIsCryptoUtilOpen(true)}
-                >
-                  <Terminal />
-                </IconButton>
-              </Tooltip>
-            )}
-
-            {isSpecialAdmin && (
-              <Tooltip title="SMS Util">
-                <IconButton
-                  color="inherit"
-                  onClick={() => setIsSMSUtilOpen(true)}
-                >
-                  <Message />
-                </IconButton>
-              </Tooltip>
-            )}
-
-            {isSpecialAdmin && (
-              <Tooltip title="Mail Util">
-                <IconButton
-                  color="inherit"
-                  onClick={() => setIsMailUtilOpen(true)}
-                >
-                  <Mail />
-                </IconButton>
-              </Tooltip>
-            )}
-
-            {activeCount > 0 && (
-              <IconButton onClick={() => setTaskDrawerOpen(true)}>
-                <Badge badgeContent={activeCount} color="warning">
-                  <Box sx={{ position: "relative" }}>
-                    <AutorenewIcon
-                      sx={{ animation: "spin 1.2s linear infinite" }}
-                    />
-                    <CircularProgress
-                      size={36}
-                      sx={{
-                        position: "absolute",
-                        top: -6,
-                        left: -6,
-                        zIndex: -1,
-                      }}
-                    />
-                  </Box>
-                </Badge>
-              </IconButton>
-            )}
-
-            {showDownloads && (
-              <Tooltip title="My Downloads">
-                <IconButton
-                  color="inherit"
-                  onClick={() => setMyDownloadsDrawer(true)}
-                >
-                  <Download />
-                </IconButton>
-              </Tooltip>
-            )}
-
-            <Tooltip title="Show Notifications">
-              <IconButton
-                color="inherit"
-                onClick={() => setNotificationDrawerOpen(true)}
-              >
-                {unreadCount > 0 ? (
-                  <Badge badgeContent={unreadCount || ""} color="error">
-                    <Notifications />
-                  </Badge>
-                ) : (
-                  <Notifications />
-                )}
-              </IconButton>
-            </Tooltip>
-
-            <Avatar
-              onClick={() => setProfileDrawerOpen(true)}
-              sx={{
-                width: 32,
-                height: 32,
-                color: "primary.contrastText",
-                backgroundColor: "primary.main",
-                cursor: "pointer",
-                ml: 1,
-              }}
-            >
-              {userAvatarCreator(user)}
-            </Avatar>
-          </Box>
-
-          {/* MOBILE VIEW: Show Kebab (Vertical Dots) Menu Icon */}
-          <Box sx={{ display: { xs: "flex", md: "none" } }}>
-            <IconButton
-              size="large"
-              aria-label="show more"
-              aria-controls="primary-search-account-menu-mobile"
-              aria-haspopup="true"
-              onClick={handleMobileMenuOpen}
-              color="inherit"
-            >
-              <MoreVertIcon />
-            </IconButton>
-          </Box>
-        </Box>
-      </Toolbar>
-
-      {/* Render the Mobile Dropdown Menu */}
-      {renderMobileMenu}
-
-      <style>{`@keyframes spin { 100% { transform: rotate(360deg); } }`}</style>
-
-      {/* Drawers and Modals */}
-      {taskDrawerOpen && (
-        <TaskProgressDrawer
-          open={taskDrawerOpen}
-          onClose={() => setTaskDrawerOpen(false)}
-          tasks={tasks}
-        />
-      )}
-
-      <NotificationDrawer
-        notificationDrawerOpen={notificationDrawerOpen}
-        setNotificationDrawerOpen={setNotificationDrawerOpen}
-        notifications={notifications}
-        markAsRead={markAsRead}
-        markAllAsRead={markAllAsRead}
-        loadMore={loadMore}
-        hasMore={hasMore}
-      />
-
-      {showDownloads && (
-        <MyDownloadsDrawer
-          open={myDownloadsDrawerOpen}
-          onClose={() => setMyDownloadsDrawer(false)}
-        />
-      )}
-
-      <ProfileDrawer
-        profileDrawerOpen={profileDrawerOpen}
-        setProfileDrawerOpen={setProfileDrawerOpen}
-      />
-
-      {isAdmin && (
-        <ChatWidget
-          isOpen={isOpen}
-          setIsOpen={setIsOpen}
-          hasLaunched={hasLaunched}
-          setHasLaunched={setHasLaunched}
-        />
-      )}
-
-      {isAdmin && (
-        <CryptoDrawer
-          isOpen={isCryptoUtilOpen}
-          setIsOpen={() => setIsCryptoUtilOpen(false)}
-        />
-      )}
-
-      {isAdmin && (
-        <MailDrawer
-          isOpen={isMailUtilOpen}
-          onClose={() => setIsMailUtilOpen(false)}
-        />
-      )}
-
-      {isAdmin && (
-        <SMSDrawer
-          isOpen={isSMSUtilOpen}
-          setIsOpen={() => setIsSMSUtilOpen(false)}
-        />
-      )}
-
-      {popNotification && (
-        <NotificationPopup
-          popup={popNotification}
-          handleNotificationClick={() => {
-            setNotificationDrawerOpen(true);
-            setPopNotification(null);
-          }}
-          onClose={() => {
-            setPopNotification(null);
-          }}
-        />
-      )}
+        <Outlet />
+      </Box>
     </Box>
   );
 };
 
-export default React.memo(LayoutHeader);
+export default FullscreenLayout;
+import React, { useMemo } from "react";
+import { Breadcrumbs, Link, Typography, Box } from "@mui/material";
+import NavigateNextIcon from "@mui/icons-material/NavigateNext";
+import { useSelector } from "react-redux";
+import { getParentMenu } from "../utils/CommonUtilities";
+import useNavigateToPage from "../hooks/useNavigateToPage";
+import { getIconComponent } from "../utils/IconUtils";
+
+
+const STATIC_BREADCRUMBS = {
+  "/home": {
+    id: "help",
+    title: "Home",
+    icon: "Home",
+    route: "/home",
+  },
+  "/help": {
+    id: "help",
+    title: "Help",
+    icon: "Help",
+    route: "/help",
+  },
+};
+
+const AppBreadcrumbs = () => {
+  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
+  const menus = useSelector((state) => state.menus.menus);
+  const { navigateToPage } = useNavigateToPage();
+  const currentPathname = window.location.pathname;
+
+  const breadcrumbs = useMemo(() => {
+    if (STATIC_BREADCRUMBS[currentPathname]) {
+      return [STATIC_BREADCRUMBS[currentPathname]];
+    }
+
+    if (!selectedMenuItem) return [];
+
+    // If selected menu has children & matches route
+    if (
+      selectedMenuItem.hasChildren &&
+      selectedMenuItem.route === currentPathname
+    ) {
+      const firstChild = selectedMenuItem.children?.[0];
+      return firstChild ? [selectedMenuItem, firstChild] : [selectedMenuItem];
+    }
+
+    // If top-level menu with children
+    if (selectedMenuItem.hasChildren) {
+      return [selectedMenuItem];
+    }
+
+    // If selected menu is child → show parent + child
+    const parentMenu = getParentMenu(selectedMenuItem, menus);
+
+    if (!parentMenu) {
+      return [selectedMenuItem];
+    }
+
+    return [parentMenu, selectedMenuItem];
+  }, [selectedMenuItem, currentPathname, menus]);
+
+  if (!breadcrumbs.length) return null;
+
+  return (
+    <Breadcrumbs
+      separator={<NavigateNextIcon fontSize="small" />}
+      aria-label="breadcrumb"
+    >
+      {breadcrumbs.map((item, index) => {
+        const isLast = index === breadcrumbs.length - 1;
+        const IconComponent = getIconComponent(item.icon || "Apps");
+
+        const label = (
+          <Box display="flex" alignItems="center" gap={0.75}>
+            <IconComponent fontSize="small" />
+            <span>{item.title}</span>
+          </Box>
+        );
+
+        return isLast ? (
+          <Typography key={item.id} color="text.primary" fontWeight={600}>
+            {label}
+          </Typography>
+        ) : (
+          <Link
+            key={item.id}
+            underline="hover"
+            // color="text.secondary" // ← dull/grey parent
+            // color="primary.main"
+            fontWeight={600}
+            sx={{ cursor: "pointer" }}
+            onClick={() => navigateToPage(item)}
+          >
+            {label}
+          </Link>
+        );
+      })}
+    </Breadcrumbs>
+  );
+};
+
+export default AppBreadcrumbs;
+
+
+
+import React, { useMemo, useState, useCallback, useEffect } from "react";
+import { Box, Paper, Typography } from "@mui/material";
+import { Outlet } from "react-router-dom";
+import { useSelector } from "react-redux";
+import LayoutHeader from "../components/LayoutHeader";
+import SideBar from "../components/SideBar/SideBar";
+import { getParentMenu } from "../utils/CommonUtilities";
+import { getIconComponent } from "../utils/IconUtils";
+import useNavigateToPage from "../hooks/useNavigateToPage";
+
+const drawerWidth = 270;
+
+const UnifiedLayout = () => {
+  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
+  const menus = useSelector((state) => state.menus.menus);
+  const isComponentFullscreen = useSelector(
+    (state) => state.ui.isComponentFullscreen
+  );
+
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [showComponentTitle, setShowComponentTitle] = useState(true);
+  const { navigateToPage } = useNavigateToPage();
+
+  const handleDrawerToggle = useCallback(() => {
+    setMobileOpen((prev) => !prev);
+  }, []);
+
+  const title = useMemo(() => {
+    if (!selectedMenuItem) return "";
+
+    if (Object.hasOwn(selectedMenuItem, "hasChildren")) {
+      return selectedMenuItem.title;
+    }
+
+    const parentMenu = getParentMenu(selectedMenuItem, menus);
+    if (!parentMenu) return selectedMenuItem.title;
+
+    return `${parentMenu.title} > ${selectedMenuItem.title}`;
+  }, [menus, selectedMenuItem]);
+
+  useEffect(() => {
+    if (!showComponentTitle) {
+      setShowComponentTitle(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedMenuItem]);
+
+  return (
+    <Box
+      sx={{
+        display: "flex",
+        minHeight: "100vh",
+      }}
+    >
+      {!isComponentFullscreen && (
+        <>
+          <LayoutHeader
+            drawerWidth={drawerWidth}
+            title={title}
+            navigateToPage={navigateToPage}
+            handleDrawerToggle={handleDrawerToggle}
+          />
+
+          <SideBar
+            drawerWidth={drawerWidth}
+            getIconComponent={getIconComponent}
+            mobileOpen={mobileOpen}
+            handleDrawerToggle={handleDrawerToggle}
+          />
+        </>
+      )}
+
+      <Box
+        component="main"
+        sx={{
+          flexGrow: 1,
+          width: isComponentFullscreen
+            ? "100%"
+            : { xs: "100%", md: `calc(100% - ${drawerWidth}px)` },
+          p: isComponentFullscreen ? 0 : 3,
+          pt: isComponentFullscreen ? 0 : 11,
+          minHeight: isComponentFullscreen ? "100vh" : "calc(100vh - 88px)",
+          transition: "all 0.3s ease-in-out",
+        }}
+      >
+        <Box>
+          {showComponentTitle && !isComponentFullscreen && (
+            <Paper
+              elevation={2}
+              sx={{
+                p: 2,
+                mb: 4,
+                borderRadius: 1,
+              }}
+            >
+              <Typography
+                variant="h4"
+                color="textPrimary"
+                sx={{
+                  fontWeight: 700,
+                  letterSpacing: "-0.02em",
+                }}
+              >
+                {title}
+              </Typography>
+            </Paper>
+          )}
+
+          <Box>
+            <Outlet context={{ setShowComponentTitle }} />
+          </Box>
+        </Box>
+      </Box>
+    </Box>
+  );
+};
+
+export default React.memo(UnifiedLayout);
+import React, { useMemo, useState, useCallback, useEffect } from "react";
+import { Box, Paper } from "@mui/material";
+import { Outlet } from "react-router-dom";
+import { useSelector } from "react-redux";
+
+import LayoutHeader from "../components/layout/LayoutHeader";
+import SideBar from "../components/SideBar/SideBar";
+import { getParentMenu } from "../utils/CommonUtilities";
+import { getIconComponent } from "../utils/IconUtils";
+import useNavigateToPage from "../hooks/useNavigateToPage";
+import AppBreadcrumbs from "./AppBreadcrumbs";
+
+const drawerWidth = 270;
+
+const CommonLayout = () => {
+  const selectedMenuItem = useSelector((state) => state.menus.selectedMenuItem);
+  const menus = useSelector((state) => state.menus.menus);
+
+  // Read persistent fullscreen state
+  const isComponentFullscreen = useSelector(
+    (state) => state.ui.isComponentFullscreen,
+  );
+
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [showComponentTitle, setShowComponentTitle] = useState(true);
+  const { navigateToPage } = useNavigateToPage();
+
+  const handleDrawerToggle = useCallback(() => {
+    setMobileOpen((prev) => !prev);
+  }, []);
+
+  const title = useMemo(() => {
+    if (!selectedMenuItem) return "";
+
+    if (Object.hasOwn(selectedMenuItem, "hasChildren")) {
+      return selectedMenuItem.title;
+    }
+
+    const parentMenu = getParentMenu(selectedMenuItem, menus);
+    if (!parentMenu) return selectedMenuItem.title;
+
+    return `${parentMenu.title} > ${selectedMenuItem.title}`;
+  }, [menus, selectedMenuItem]);
+
+  // Reset title component visibility on route switch
+  useEffect(() => {
+    if (!showComponentTitle) {
+      setShowComponentTitle(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedMenuItem]);
+
+  const outletContextValue = useMemo(() => ({ setShowComponentTitle }), []);
+
+  return (
+    <Box
+      sx={{
+        display: "flex",
+        minHeight: "100vh",
+        backgroundColor: (theme) => theme.palette.background.default,
+      }}
+    >
+      {/* Sidebar and Header are cleanly omitted in Fullscreen Mode */}
+      {!isComponentFullscreen && (
+        <>
+          <LayoutHeader
+            drawerWidth={drawerWidth}
+            title={title}
+            navigateToPage={navigateToPage}
+            handleDrawerToggle={handleDrawerToggle}
+          />
+          <SideBar
+            drawerWidth={drawerWidth}
+            getIconComponent={getIconComponent}
+            mobileOpen={mobileOpen}
+            handleDrawerToggle={handleDrawerToggle}
+          />
+        </>
+      )}
+
+      {/* Main Content Area */}
+      <Box
+        component="main"
+        sx={{
+          flexGrow: 1,
+          // Adapts to 100% width and removes top layout padding automatically in Fullscreen
+          width: isComponentFullscreen
+            ? "100%"
+            : { xs: "100%", md: `calc(100% - ${drawerWidth}px)` },
+          p: isComponentFullscreen ? 0 : { xs: 2, sm: 3, md: 4 },
+          pt: isComponentFullscreen ? 0 : { xs: 9, sm: 10, md: 11 },
+          minHeight: isComponentFullscreen ? "100vh" : "calc(100vh - 88px)",
+          transition: "all 0.3s ease-in-out",
+          overflowX: "hidden",
+        }}
+      >
+        <Box sx={{ width: "100%", maxWidth: "100%" }}>
+          {showComponentTitle && !isComponentFullscreen && (
+            <Paper
+              elevation={2}
+              sx={{
+                display: { xs: "block", md: "none" },
+                p: { xs: 1.5, sm: 2 },
+                mb: { xs: 2, md: 4 },
+                borderRadius: 1,
+              }}
+            >
+              <AppBreadcrumbs />
+            </Paper>
+          )}
+
+          <Box
+            sx={{
+              width: "100%",
+              minWidth: 0,
+              overflowX: "hidden",
+              overflowY: "hidden",
+            }}
+          >
+            <Outlet context={outletContextValue} />
+          </Box>
+        </Box>
+      </Box>
+    </Box>
+  );
+};
+
+export default React.memo(CommonLayout);
