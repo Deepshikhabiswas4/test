@@ -1,3 +1,7 @@
 SELECT object_name, object_type, status
 FROM   user_objects
 WHERE  object_name = 'SP_GL_BALANCE_BUCKET';
+BEGIN
+  SP_GL_BALANCE_BUCKET(DATE '2026-04-01', 'N');
+END;
+/
