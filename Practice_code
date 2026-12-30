@@ -1,74 +1,21 @@
-import { configureStore } from "@reduxjs/toolkit";
-import { useDispatch, useSelector } from "react-redux";
-import undoable, { groupByActionTypes } from "redux-undo";
-import templateReducer from "./templateSlice";
-import configReducer from "./configSlice";
-
-const undoableTemplateReducer = undoable(templateReducer, {
-  limit: 5,
-  filter: (action) => {
-    const undoableActions = [
-      "template/updateCell",
-      "template/updateCellRender",
-      "template/updateCellFormat",
-      "template/updateCellSource",
-      "template/addColumn",
-      "template/removeColumn",
-      "template/updateColumn",
-      "template/updateColumnFormat",
-      "template/addRow",
-      "template/removeRow",
-      "template/updateRow",
-      "template/reorderRows",
-      "template/updateDynamicConfig",
-      // "template/setRowHeight",
-    ];
-    return undoableActions.includes(action.type);
-  },
-  groupBy: groupByActionTypes([
-    "template/updateCell", // Typing in a cell
-    "template/updateColumn", // Resizing columns
-    //"template/setRowHeight", // Resizing rows
-  ]),
-});
-
-export const store = configureStore({
-  reducer: {
-    template: undoableTemplateReducer,
-    config: configReducer,
-  },
-  middleware: (getDefaultMiddleware) =>
-    getDefaultMiddleware({
-      serializableCheck: false,
-      immutableCheck: false,
-    }),
-});
-
-export const useAppDispatch = () => useDispatch();
-export const useAppSelector = useSelector;
-import React from "react";
-import { createRoot } from "react-dom/client";
-import { Provider } from "react-redux";
-import { PersistGate } from "redux-persist/integration/react";
-// 1. Import QueryClient and Provider
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { persistor, store } from "./store/store.js";
-import App from "./App";
-import { injectStore } from "./config/axiosConfig.js";
-import { CacheProvider } from "@emotion/react";
-
-injectStore(store);
-
-// 2. Create the client instance
-const queryClient = new QueryClient();
-
-createRoot(document.getElementById("root")).render(
-  <Provider store={store}>
-    <PersistGate loading={null} persistor={persistor}>
-      {/* 3. Wrap App with QueryClientProvider */}
-      <QueryClientProvider client={queryClient}>
-        <App />
-      </QueryClientProvider>
-    </PersistGate>
-  </Provider>,
-);
+ 
+We have moved our redis from a single Redis pod to a Redis Sentinel multi-pod architecture in uat, 
+ 
+We need to perform Functional Integration Testing, High Availability (Failover) Testing, and Data Replication/Consistency Testing.
+ 
+QA Test Plan: Redis Sentinel Multi-Pod Migration
+Objective: Verify application stability, session management, real-time data replication across pods, API permissions, and automatic failover behavior following the migration to Redis Sentinel.
+ 
+2. Types of Testing to Perform
+Smoke & API Functional Testing: Verify basic CRUD operations, authentication, and role-based permissions work without connection errors.
+Session Management & Pod Routing Verification: Confirm where session tokens are written (must be Master) and verify they persist accurately.
+Real-Time Data Replication Testing: Ensure data written to the Master pod immediately reflects on all Replica pods.
+High Availability (Failover) & Chaos Testing: Simulate a Master pod crash to confirm Sentinel promotes a Replica and the app recovers automatically without logging users out.
+Split-Brain & Read-Only Error Testing: Ensure the application never accidentally tries to write data to a Replica pod (which triggers READONLY You can't write against a read only replica errors).
+ 
+ 
+ 
+ 
+ 
+These are the things we have to test, prepare the plan how will you test and Pragati will be there to test in kuberntes in uat environment kubernetes cluster. Prepare test cases and check everything is passed properly.  Do with priority to move the same setup in production before the branch live.
+ 
