@@ -1,11 +1,4 @@
-SELECT line, text
-FROM   user_source
-WHERE  name = 'SP_GL_BALANCE_BUCKET'
-  AND  (line BETWEEN 18 AND 65 OR UPPER(text) LIKE '%GLCC%')
-ORDER  BY line;
-
-
-
+-- A) Exact index / constraint columns for UQ_GL_BUCKET_GLCC
 SELECT i.index_name, i.uniqueness, i.status, e.column_expression, c.column_name
 FROM   user_indexes i
 LEFT   JOIN user_ind_expressions e ON e.index_name = i.index_name
@@ -13,22 +6,34 @@ LEFT   JOIN user_cons_columns c   ON c.constraint_name = 'UQ_GL_BUCKET_GLCC'
 WHERE  i.index_name = 'UQ_GL_BUCKET_GLCC'
    OR  i.table_name = 'GL_BALANCE_BUCKET';
 
+-- B) Any triggers on GL_BALANCE_BUCKET
+SELECT trigger_name, triggering_event, status
+FROM   user_triggers
+WHERE  table_name = 'GL_BALANCE_BUCKET';
 
-
-
-SELECT bucket_id, glcc, cgl, currency, branch_code, last_updated_on
-FROM   (
-    SELECT ROWID AS bucket_id, GLCC, CGL, CURRENCY, BRANCH_CODE, LAST_UPDATED_ON
-    FROM   GL_BALANCE_BUCKET
-    WHERE  REPLACE(UPPER(TRIM(GLCC)), '-', '') IN (
-        SELECT DISTINCT
-               UPPER(TRIM(COALESCE(o.CGL, b.CGL))) ||
-               UPPER(TRIM(COALESCE(o.CURRENCY, b.CURRENCY))) ||
-               UPPER(TRIM(COALESCE(o.BRANCH_CODE, b.BRANCH_CODE)))
-        FROM   GL_BALANCE_YEAR_END o
-        FULL OUTER JOIN GL_BALANCE b
-          ON   o.CGL = b.CGL AND o.CURRENCY = b.CURRENCY AND o.BRANCH_CODE = b.BRANCH_CODE
-        WHERE  TRUNC(o.BALANCE_DATE) = DATE '2026-03-31'
-           OR  TRUNC(b.BALANCE_DATE) = DATE '2026-04-01'
-    )
-);
+-- C) Find the exact colliding row(s) in GL_BALANCE_BUCKET for 2026-04-01
+WITH ob_data AS (
+    SELECT   CGL, CURRENCY, BRANCH_CODE, SUM(NVL(BALANCE, 0)) AS OB
+    FROM     GL_BALANCE_YEAR_END
+    WHERE    TRUNC(BALANCE_DATE) = DATE '2026-03-31'
+    GROUP BY CGL, CURRENCY, BRANCH_CODE
+),
+gl_bal_data AS (
+    SELECT   CGL, CURRENCY, BRANCH_CODE, SUM(NVL(BALANCE, 0)) AS CB
+    FROM     GL_BALANCE
+    WHERE    TRUNC(BALANCE_DATE) = DATE '2026-04-01'
+    GROUP BY CGL, CURRENCY, BRANCH_CODE
+),
+src_keys AS (
+    SELECT DISTINCT
+           UPPER(TRIM(COALESCE(o.CGL, b.CGL))) ||
+           UPPER(TRIM(COALESCE(o.CURRENCY, b.CURRENCY))) ||
+           UPPER(TRIM(COALESCE(o.BRANCH_CODE, b.BRANCH_CODE))) AS norm_key
+    FROM   ob_data o
+    FULL OUTER JOIN gl_bal_data b
+      ON   o.CGL = b.CGL AND o.CURRENCY = b.CURRENCY AND o.BRANCH_CODE = b.BRANCH_CODE
+)
+SELECT t.GLCC, t.CGL, t.CURRENCY, t.BRANCH_CODE, t.LAST_UPDATED_ON
+FROM   GL_BALANCE_BUCKET t
+JOIN   src_keys k
+  ON   REPLACE(UPPER(TRIM(t.GLCC)), '-', '') = k.norm_key;
