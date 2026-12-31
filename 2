@@ -1,103 +1,146 @@
+CREATE OR REPLACE PROCEDURE SP_GL_BALANCE_BUCKET (
+    p_run_date IN DATE     DEFAULT SYSDATE,
+    p_is_rerun IN VARCHAR2 DEFAULT 'N'  -- 'N' = normal daily EOD, 'Y' = EOD re-run
+) AS
+    v_run_date     DATE := TRUNC(p_run_date);
+    v_fy_start     DATE;
+    v_prev_yr_end  DATE;
+    v_month        PLS_INTEGER;
+    v_fy_month     PLS_INTEGER; -- APR=1, MAY=2, ..., DEC=9, JAN=10, FEB=11, MAR=12
 BEGIN
-  SP_GL_BALANCE_BUCKET(DATE '2026-04-30', 'N');
-END;
+    -- 1. Determine Financial Year boundaries (1st April to 31st March)
+    v_month := EXTRACT(MONTH FROM v_run_date);
+
+    IF v_month >= 4 THEN
+        v_fy_start := TRUNC(v_run_date, 'YYYY') + INTERVAL '3' MONTH; -- 01-APR current year
+        v_fy_month := v_month - 3;                                     -- APR(4)->1 ... DEC(12)->9
+    ELSE
+        v_fy_start := ADD_MONTHS(TRUNC(v_run_date, 'YYYY'), -9);       -- 01-APR prior year
+        v_fy_month := v_month + 9;                                     -- JAN(1)->10 ... MAR(3)->12
+    END IF;
+
+    v_prev_yr_end := v_fy_start - 1; -- 31-MAR (Opening Balance date)
+
+    -- 2. Merge GL_BALANCE (CB) + GL_BALANCE_YEAR_END (OB) into GL_BALANCE_BUCKET
+    MERGE INTO GL_BALANCE_BUCKET tgt
+    USING (
+        WITH ob_data AS (
+            SELECT   CGL, CURRENCY, BRANCH_CODE, SUM(NVL(BALANCE, 0)) AS OB
+            FROM     GL_BALANCE_YEAR_END
+            WHERE    TRUNC(BALANCE_DATE) = v_prev_yr_end
+            GROUP BY CGL, CURRENCY, BRANCH_CODE
+        ),
+        gl_bal_data AS (
+            SELECT   CGL, CURRENCY, BRANCH_CODE, SUM(NVL(BALANCE, 0)) AS CB
+            FROM     GL_BALANCE
+            WHERE    TRUNC(BALANCE_DATE) = v_run_date
+            GROUP BY CGL, CURRENCY, BRANCH_CODE
+        ),
+        combined AS (
+            SELECT
+                COALESCE(o.CGL, b.CGL) ||
+                COALESCE(o.CURRENCY, b.CURRENCY) ||
+                COALESCE(o.BRANCH_CODE, b.BRANCH_CODE) AS GLCC,
+                COALESCE(o.CGL, b.CGL)                 AS CGL,
+                COALESCE(o.CURRENCY, b.CURRENCY)       AS CURRENCY,
+                COALESCE(o.BRANCH_CODE, b.BRANCH_CODE) AS BRANCH_CODE,
+                NVL(o.OB, 0)                           AS OB,
+                NVL(b.CB, NVL(o.OB, 0))                AS CB,
+                ROW_NUMBER() OVER (
+                    PARTITION BY
+                        COALESCE(o.CGL, b.CGL) ||
+                        COALESCE(o.CURRENCY, b.CURRENCY) ||
+                        COALESCE(o.BRANCH_CODE, b.BRANCH_CODE)
+                    ORDER BY COALESCE(o.CGL, b.CGL)
+                ) AS rn
+            FROM ob_data o
+            FULL OUTER JOIN gl_bal_data b
+                ON  o.CGL         = b.CGL
+                AND o.CURRENCY    = b.CURRENCY
+                AND o.BRANCH_CODE = b.BRANCH_CODE
+            WHERE COALESCE(o.CGL, b.CGL) IS NOT NULL
+              AND COALESCE(o.CURRENCY, b.CURRENCY) IS NOT NULL
+              AND COALESCE(o.BRANCH_CODE, b.BRANCH_CODE) IS NOT NULL
+        )
+        SELECT GLCC, CGL, CURRENCY, BRANCH_CODE, OB, CB
+        FROM   combined
+        WHERE  rn = 1
+    ) src
+    ON (tgt.GLCC = src.GLCC)
+    WHEN MATCHED THEN
+        UPDATE SET
+            tgt.CGL         = src.CGL,
+            tgt.CURRENCY    = src.CURRENCY,
+            tgt.BRANCH_CODE = src.BRANCH_CODE,
+            tgt.OB          = src.OB,
+            -- v_fy_month > k -> keep prior closed month
+            -- v_fy_month = k -> CB - (OB + sum of prior months)
+            -- v_fy_month < k -> reset to 0 (clears stale future months on rollback re-run)
+            tgt.APR = CASE WHEN v_fy_month > 1  THEN tgt.APR
+                           WHEN v_fy_month = 1  THEN src.CB - src.OB
+                           ELSE 0 END,
+            tgt.MAY = CASE WHEN v_fy_month > 2  THEN tgt.MAY
+                           WHEN v_fy_month = 2  THEN src.CB - (src.OB + tgt.APR)
+                           ELSE 0 END,
+            tgt.JUN = CASE WHEN v_fy_month > 3  THEN tgt.JUN
+                           WHEN v_fy_month = 3  THEN src.CB - (src.OB + tgt.APR + tgt.MAY)
+                           ELSE 0 END,
+            tgt.JUL = CASE WHEN v_fy_month > 4  THEN tgt.JUL
+                           WHEN v_fy_month = 4  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN)
+                           ELSE 0 END,
+            tgt.AUG = CASE WHEN v_fy_month > 5  THEN tgt.AUG
+                           WHEN v_fy_month = 5  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL)
+                           ELSE 0 END,
+            tgt.SEP = CASE WHEN v_fy_month > 6  THEN tgt.SEP
+                           WHEN v_fy_month = 6  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG)
+                           ELSE 0 END,
+            tgt.OCT = CASE WHEN v_fy_month > 7  THEN tgt.OCT
+                           WHEN v_fy_month = 7  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP)
+                           ELSE 0 END,
+            tgt.NOV = CASE WHEN v_fy_month > 8  THEN tgt.NOV
+                           WHEN v_fy_month = 8  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT)
+                           ELSE 0 END,
+            tgt.DEC = CASE WHEN v_fy_month > 9  THEN tgt.DEC
+                           WHEN v_fy_month = 9  THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV)
+                           ELSE 0 END,
+            tgt.JAN = CASE WHEN v_fy_month > 10 THEN tgt.JAN
+                           WHEN v_fy_month = 10 THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV + tgt.DEC)
+                           ELSE 0 END,
+            tgt.FEB = CASE WHEN v_fy_month > 11 THEN tgt.FEB
+                           WHEN v_fy_month = 11 THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV + tgt.DEC + tgt.JAN)
+                           ELSE 0 END,
+            tgt.MAR = CASE WHEN v_fy_month > 12 THEN tgt.MAR
+                           WHEN v_fy_month = 12 THEN src.CB - (src.OB + tgt.APR + tgt.MAY + tgt.JUN + tgt.JUL + tgt.AUG + tgt.SEP + tgt.OCT + tgt.NOV + tgt.DEC + tgt.JAN + tgt.FEB)
+                           ELSE 0 END,
+            tgt.CLOSING_BALANCE = src.CB,
+            tgt.LAST_UPDATED_ON = v_run_date
+        WHERE TRUNC(tgt.LAST_UPDATED_ON) < v_run_date
+           OR UPPER(p_is_rerun) = 'Y'
+    WHEN NOT MATCHED THEN
+        INSERT (
+            GLCC, CGL, CURRENCY, BRANCH_CODE,
+            OB,
+            APR, MAY, JUN, JUL, AUG, SEP, OCT, NOV, DEC, JAN, FEB, MAR,
+            CLOSING_BALANCE, LAST_UPDATED_ON
+        ) VALUES (
+            src.GLCC, src.CGL, src.CURRENCY, src.BRANCH_CODE,
+            src.OB,
+            CASE WHEN v_fy_month = 1  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 2  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 3  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 4  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 5  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 6  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 7  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 8  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 9  THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 10 THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 11 THEN src.CB - src.OB ELSE 0 END,
+            CASE WHEN v_fy_month = 12 THEN src.CB - src.OB ELSE 0 END,
+            src.CB,
+            v_run_date
+        );
+
+    COMMIT;
+END SP_GL_BALANCE_BUCKET;
 /
-
-SELECT CGL, OB, APR, MAY, CLOSING_BALANCE, TO_CHAR(LAST_UPDATED_ON, 'YYYY-MM-DD') AS LAST_UPD
-FROM   GL_BALANCE_BUCKET
-WHERE  GLCC = '1001000000-INR-44400';
-
-
-
-
-
-
-
-UPDATE GL_BALANCE
-   SET BALANCE = 1600
- WHERE BRANCH_CODE = '44400'
-   AND BALANCE_DATE = DATE '2026-04-30';
-COMMIT;
-
--- A) Forced re-run ('Y') MUST overwrite to 1600 / APR = 600
-BEGIN
-  SP_GL_BALANCE_BUCKET(DATE '2026-04-30', 'Y');
-END;
-/
-
-SELECT CGL, OB, APR, CLOSING_BALANCE
-FROM   GL_BALANCE_BUCKET
-WHERE  GLCC = '1001000000-INR-44400';
-
-
-
-
-
-
-
-BEGIN
-  SP_GL_BALANCE_BUCKET(DATE '2026-04-01', 'N');
-END;
-/
-
-SELECT CGL, OB, APR, CLOSING_BALANCE
-FROM   GL_BALANCE_BUCKET
-WHERE  GLCC = '1001000000-INR-44400';
-
-
-
-
-
-
-BEGIN
-  SP_GL_BALANCE_BUCKET(DATE '2026-05-15', 'N');
-END;
-/
-
-SELECT CGL, OB, APR, MAY, CLOSING_BALANCE
-FROM   GL_BALANCE_BUCKET
-WHERE  GLCC = '1001000000-INR-44400';
-
-
-
-
-
-
-
-
-INSERT INTO GL_BALANCE_YEAR_END (BALANCE_DATE, BRANCH_CODE, CURRENCY, CGL, BALANCE)
-VALUES (DATE '2027-03-31', '44400', 'INR', '1001000000', 2000);
-
-INSERT INTO GL_BALANCE (BALANCE_DATE, BRANCH_CODE, CURRENCY, CGL, BALANCE)
-VALUES (DATE '2027-04-05', '44400', 'INR', '1001000000', 2300);
-COMMIT;
-
-BEGIN
-  SP_GL_BALANCE_BUCKET(DATE '2027-04-05', 'Y');
-END;
-/
-
-SELECT CGL, OB, APR, CLOSING_BALANCE
-FROM   GL_BALANCE_BUCKET
-WHERE  GLCC = '1001000000-INR-44400';
-
-
-
-
-
-
-SELECT GLCC,
-       OB + (APR+MAY+JUN+JUL+AUG+SEP+OCT+NOV+DEC+JAN+FEB+MAR) AS CALC_CB,
-       CLOSING_BALANCE,
-       CASE
-         WHEN OB + (APR+MAY+JUN+JUL+AUG+SEP+OCT+NOV+DEC+JAN+FEB+MAR) = CLOSING_BALANCE
-         THEN 'PASS' ELSE 'FAIL'
-       END AS STATUS
-FROM   GL_BALANCE_BUCKET
-WHERE  GLCC = '1001000000-INR-44400';
-
-DELETE FROM GL_BALANCE_BUCKET   WHERE GLCC = '1001000000-INR-44400';
-DELETE FROM GL_BALANCE          WHERE BRANCH_CODE = '44400';
-DELETE FROM GL_BALANCE_YEAR_END WHERE BRANCH_CODE = '44400';
-COMMIT;
-
